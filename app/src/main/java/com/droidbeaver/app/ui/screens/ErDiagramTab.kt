@@ -1,0 +1,234 @@
+package com.droidbeaver.app.ui.screens
+
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.text.TextPaint
+import android.text.TextUtils
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.theme.IdeColors
+import com.droidbeaver.app.ui.theme.LocalIdePalette
+
+/**
+ * Interactive Pan & Zoom ER-Diagram visualizing all tables and Foreign Key relationships.
+ */
+@Composable
+fun ErDiagramTab(
+    state: AppUiState,
+    viewModel: MainViewModel
+) {
+    val palette = LocalIdePalette.current
+    var scale by remember { mutableFloatStateOf(0.9f) }
+    var pan by remember { mutableStateOf(Offset(40f, 40f)) }
+
+    val titlePaint = remember(palette.onSurface) {
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.onSurface.toArgb()
+            textSize = 32f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+    }
+    val colPaint = remember(palette.onSurface) {
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.onSurface.toArgb()
+            textSize = 25f
+            typeface = Typeface.MONOSPACE
+        }
+    }
+    val pkPaint = remember(palette.warning) {
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.warning.toArgb()
+            textSize = 25f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+    }
+    val fkPaint = remember(palette.success) {
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.success.toArgb()
+            textSize = 25f
+            typeface = Typeface.MONOSPACE
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(IdeColors.Background)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(IdeColors.Surface)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "ER-диаграмма: ${state.erNodes.size} табл. • ${state.erRelations.size} связей",
+                color = IdeColors.OnSurface,
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = {
+                    scale = 0.9f
+                    pan = Offset(40f, 40f)
+                },
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(Icons.Default.CenterFocusStrong, contentDescription = "Сбросить зум", tint = IdeColors.OnSurface)
+            }
+            IconButton(onClick = { viewModel.loadErDiagram() }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Refresh, contentDescription = "Обновить ER", tint = IdeColors.OnSurface)
+            }
+        }
+
+        if (state.isLoadingEr) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = IdeColors.Primary)
+        }
+
+        if (state.erNodes.isEmpty() && !state.isLoadingEr) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Button(onClick = { viewModel.loadErDiagram() }) {
+                    Text("Построить ER-диаграмму")
+                }
+            }
+        } else {
+            val cardWidth = 420f
+            val headerH = 56f
+            val rowH = 38f
+            val gapX = 110f
+            val gapY = 90f
+            val colsPerRow = 3
+
+            val positions = remember(state.erNodes) {
+                val map = linkedMapOf<String, Pair<Offset, Size>>()
+                val colHeights = FloatArray(colsPerRow) { 0f }
+                state.erNodes.forEachIndexed { idx, node ->
+                    val gridCol = idx % colsPerRow
+                    val visibleCols = node.columns.take(12)
+                    val h = headerH + (visibleCols.size.coerceAtLeast(1) * rowH) + 20f
+                    val x = gridCol * (cardWidth + gapX)
+                    val y = colHeights[gridCol]
+                    map[node.tableName] = Offset(x, y) to Size(cardWidth, h)
+                    colHeights[gridCol] = y + h + gapY
+                }
+                map
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, gesturePan, gestureZoom, _ ->
+                            scale = (scale * gestureZoom).coerceIn(0.35f, 2.2f)
+                            pan += gesturePan
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    withTransform({
+                        translate(left = pan.x, top = pan.y)
+                        scale(scaleX = scale, scaleY = scale, pivot = Offset.Zero)
+                    }) {
+                        // Draw Foreign Key Bezier connections
+                        state.erRelations.forEach { rel ->
+                            val fromBox = positions[rel.fromTable]
+                            val toBox = positions[rel.toTable]
+                            if (fromBox != null && toBox != null) {
+                                val start = Offset(
+                                    fromBox.first.x + fromBox.second.width,
+                                    fromBox.first.y + headerH * 0.5f
+                                )
+                                val end = Offset(
+                                    toBox.first.x,
+                                    toBox.first.y + headerH * 0.5f
+                                )
+                                val midX = (start.x + end.x) * 0.5f
+                                val path = Path().apply {
+                                    moveTo(start.x, start.y)
+                                    cubicTo(midX, start.y, midX, end.y, end.x, end.y)
+                                }
+                                drawPath(path, color = palette.primary, style = Stroke(width = 4f))
+                                drawCircle(color = palette.success, radius = 8f, center = start)
+                                drawCircle(color = palette.primary, radius = 8f, center = end)
+                            }
+                        }
+
+                        // Draw Table cards
+                        state.erNodes.forEach { node ->
+                            val box = positions[node.tableName] ?: return@forEach
+                            val pos = box.first
+                            val sz = box.second
+
+                            drawRoundRect(
+                                color = palette.surface,
+                                topLeft = pos,
+                                size = sz,
+                                cornerRadius = CornerRadius(16f, 16f)
+                            )
+                            drawRoundRect(
+                                color = palette.primaryContainer,
+                                topLeft = pos,
+                                size = Size(sz.width, headerH),
+                                cornerRadius = CornerRadius(16f, 16f)
+                            )
+                            drawRoundRect(
+                                color = palette.border,
+                                topLeft = pos,
+                                size = sz,
+                                cornerRadius = CornerRadius(16f, 16f),
+                                style = Stroke(width = 2.5f)
+                            )
+
+                            drawIntoCanvas { canvas ->
+                                val nc = canvas.nativeCanvas
+                                val titleClipped = TextUtils.ellipsize(node.tableName, titlePaint, cardWidth - 32f, TextUtils.TruncateAt.END).toString()
+                                nc.drawText(titleClipped, pos.x + 16f, pos.y + 39f, titlePaint)
+
+                                node.columns.take(12).forEachIndexed { cIdx, col ->
+                                    val y = pos.y + headerH + 30f + cIdx * rowH
+                                    val prefix = when {
+                                        col.isPrimaryKey -> "🔑 "
+                                        col.foreignKeyRef != null -> "🔗 "
+                                        else -> "• "
+                                    }
+                                    val paint = when {
+                                        col.isPrimaryKey -> pkPaint
+                                        col.foreignKeyRef != null -> fkPaint
+                                        else -> colPaint
+                                    }
+                                    val line = "$prefix${col.name} : ${col.dataType}"
+                                    val clipped = TextUtils.ellipsize(line, paint, cardWidth - 28f, TextUtils.TruncateAt.END).toString()
+                                    nc.drawText(clipped, pos.x + 14f, y, paint)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,419 @@
+package com.droidbeaver.app.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.droidbeaver.app.model.DatabaseType
+import com.droidbeaver.app.model.TableInfo
+import com.droidbeaver.app.model.TableType
+import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.TableSubTab
+import com.droidbeaver.app.ui.theme.IdeColors
+
+@Composable
+fun NavigatorTab(
+    state: AppUiState,
+    viewModel: MainViewModel
+) {
+    var showCreateTableDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(IdeColors.Background)
+    ) {
+        // Schema chips + Create Table + Refresh
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(IdeColors.Surface)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                state.schemas.forEach { schema ->
+                    FilterChip(
+                        selected = schema == state.selectedSchema,
+                        onClick = { viewModel.selectSchema(schema) },
+                        label = { Text(schema, fontSize = 12.sp, fontFamily = FontFamily.Monospace) }
+                    )
+                }
+            }
+            if (!state.isReadOnly) {
+                FilledTonalIconButton(
+                    onClick = { showCreateTableDialog = true },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Создать таблицу", modifier = Modifier.size(18.dp))
+                }
+            }
+            IconButton(onClick = { viewModel.loadSchemasAndTables() }) {
+                Icon(Icons.Default.Refresh, contentDescription = "Обновить", tint = IdeColors.OnSurface)
+            }
+        }
+
+        // Search filter
+        OutlinedTextField(
+            value = state.tableSearchQuery,
+            onValueChange = { viewModel.updateTableSearch(it) },
+            placeholder = { Text("Поиск таблиц и представлений...", fontSize = 13.sp) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+
+        if (state.isLoadingSchema) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = IdeColors.Primary)
+        }
+
+        state.connectionError?.let { err ->
+            Surface(
+                color = IdeColors.Error.copy(alpha = 0.16f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = err,
+                    color = IdeColors.Error,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        val filtered = state.tables.filter {
+            state.tableSearchQuery.isBlank() || it.name.contains(state.tableSearchQuery, ignoreCase = true)
+        }
+        val onlyTables = filtered.filter { it.type == TableType.TABLE }
+        val onlyViews = filtered.filter { it.type == TableType.VIEW }
+        val activeTableName = state.activeTableTab?.table?.name
+
+        if (filtered.isEmpty() && !state.isLoadingSchema) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Таблицы не найдены.\nНажмите «+» сверху, чтобы создать таблицу.",
+                    color = IdeColors.OnSurfaceMuted,
+                    fontSize = 14.sp
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (onlyTables.isNotEmpty()) {
+                    item { SectionHeader("ТАБЛИЦЫ (${onlyTables.size})") }
+                    items(onlyTables, key = { "T_${it.schema}_${it.name}" }) { table ->
+                        TableListCard(
+                            table = table,
+                            isSelected = activeTableName == table.name,
+                            onOpenData = { viewModel.openTable(table, TableSubTab.DATA) },
+                            onOpenStructure = { viewModel.openTable(table, TableSubTab.STRUCTURE) },
+                            onOpenSql = { viewModel.openTableInSql(table) }
+                        )
+                    }
+                }
+
+                if (onlyViews.isNotEmpty()) {
+                    item {
+                        Spacer(Modifier.height(6.dp))
+                        SectionHeader("ПРЕДСТАВЛЕНИЯ / VIEWS (${onlyViews.size})")
+                    }
+                    items(onlyViews, key = { "V_${it.schema}_${it.name}" }) { view ->
+                        TableListCard(
+                            table = view,
+                            isSelected = activeTableName == view.name,
+                            onOpenData = { viewModel.openTable(view, TableSubTab.DATA) },
+                            onOpenStructure = { viewModel.openTable(view, TableSubTab.STRUCTURE) },
+                            onOpenSql = { viewModel.openTableInSql(view) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateTableDialog) {
+        CreateTableWizardDialog(
+            dbType = state.activeConnection?.type ?: DatabaseType.SQLITE,
+            schema = state.selectedSchema,
+            onDismiss = { showCreateTableDialog = false },
+            onCreate = { sql, onError ->
+                viewModel.createTableFromGui(sql) { res ->
+                    if (res.isSuccess) showCreateTableDialog = false
+                    else onError(res.exceptionOrNull()?.localizedMessage ?: "Ошибка")
+                }
+            }
+        )
+    }
+}
+
+private data class DraftColumn(
+    val name: String,
+    val type: String,
+    val isPk: Boolean,
+    val notNull: Boolean
+)
+
+@Composable
+private fun CreateTableWizardDialog(
+    dbType: DatabaseType,
+    schema: String?,
+    onDismiss: () -> Unit,
+    onCreate: (sql: String, onError: (String) -> Unit) -> Unit
+) {
+    var tableName by remember { mutableStateOf("") }
+    var columns by remember {
+        mutableStateOf(
+            listOf(
+                DraftColumn("id", if (dbType == DatabaseType.POSTGRESQL) "SERIAL" else "INTEGER", isPk = true, notNull = true),
+                DraftColumn("name", if (dbType == DatabaseType.SQLITE) "TEXT" else "VARCHAR(255)", isPk = false, notNull = true)
+            )
+        )
+    }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    fun buildCreateSql(): String {
+        val q = if (dbType == DatabaseType.MYSQL || dbType == DatabaseType.MARIADB) "`" else "\""
+        val fullName = if (!schema.isNullOrBlank() && dbType != DatabaseType.SQLITE) {
+            "$q$schema$q.$q${tableName.trim()}$q"
+        } else {
+            "$q${tableName.trim()}$q"
+        }
+        val defs = columns.filter { it.name.isNotBlank() }.map { col ->
+            val nn = if (col.notNull && !col.isPk) " NOT NULL" else ""
+            val pk = when {
+                col.isPk && dbType == DatabaseType.SQLITE && col.type.equals("INTEGER", true) -> " PRIMARY KEY AUTOINCREMENT"
+                col.isPk && (dbType == DatabaseType.MYSQL || dbType == DatabaseType.MARIADB) && col.type.uppercase().contains("INT") -> " PRIMARY KEY AUTO_INCREMENT"
+                col.isPk -> " PRIMARY KEY"
+                else -> ""
+            }
+            "  $q${col.name.trim()}$q ${col.type.trim()}$pk$nn"
+        }
+        return "CREATE TABLE $fullName (\n${defs.joinToString(",\n")}\n);"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = IdeColors.Surface,
+        title = { Text("Конструктор таблицы (CREATE TABLE)", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = tableName,
+                    onValueChange = { tableName = it },
+                    label = { Text("Имя таблицы") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("Колонки:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IdeColors.OnSurfaceMuted)
+
+                columns.forEachIndexed { idx, col ->
+                    Surface(
+                        color = IdeColors.Background,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = col.name,
+                                    onValueChange = { v ->
+                                        columns = columns.toMutableList().also { it[idx] = col.copy(name = v) }
+                                    },
+                                    label = { Text("Имя", fontSize = 10.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = col.type,
+                                    onValueChange = { v ->
+                                        columns = columns.toMutableList().also { it[idx] = col.copy(type = v) }
+                                    },
+                                    label = { Text("Тип", fontSize = 10.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (columns.size > 1) {
+                                    IconButton(
+                                        onClick = { columns = columns.toMutableList().also { it.removeAt(idx) } },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Убрать", tint = IdeColors.Error, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = col.isPk,
+                                    onCheckedChange = { v ->
+                                        columns = columns.toMutableList().also { it[idx] = col.copy(isPk = v) }
+                                    }
+                                )
+                                Text("PK", fontSize = 11.sp)
+                                Spacer(Modifier.width(10.dp))
+                                Checkbox(
+                                    checked = col.notNull,
+                                    onCheckedChange = { v ->
+                                        columns = columns.toMutableList().also { it[idx] = col.copy(notNull = v) }
+                                    }
+                                )
+                                Text("NOT NULL", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        columns = columns + DraftColumn("col_${columns.size + 1}", if (dbType == DatabaseType.SQLITE) "TEXT" else "VARCHAR(255)", false, false)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Добавить колонку", fontSize = 12.sp)
+                }
+
+                errorMsg?.let { Text(it, color = IdeColors.Error, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = tableName.isNotBlank() && columns.any { it.name.isNotBlank() },
+                onClick = {
+                    errorMsg = null
+                    onCreate(buildCreateSql()) { err -> errorMsg = err }
+                }
+            ) { Text("Создать") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title,
+        color = IdeColors.OnSurfaceMuted,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 0.8.sp,
+        modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)
+    )
+}
+
+@Composable
+private fun TableListCard(
+    table: TableInfo,
+    isSelected: Boolean,
+    onOpenData: () -> Unit,
+    onOpenStructure: () -> Unit,
+    onOpenSql: () -> Unit
+) {
+    val borderColor = if (isSelected) IdeColors.Primary else IdeColors.Border
+    Surface(
+        color = IdeColors.Surface,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .clickable(onClick = onOpenData)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = if (table.type == TableType.VIEW) Icons.Default.Visibility else Icons.Default.TableChart,
+                contentDescription = null,
+                tint = if (table.type == TableType.VIEW) IdeColors.SqlFunction else IdeColors.Primary,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = table.name,
+                    color = IdeColors.OnSurface,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                table.rowCount?.let { count ->
+                    Text(
+                        text = "$count строк",
+                        color = IdeColors.OnSurfaceMuted,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
+            IconButton(onClick = onOpenStructure, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    Icons.Default.Info,
+                    contentDescription = "Структура",
+                    tint = IdeColors.OnSurfaceMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(onClick = onOpenSql, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    Icons.Default.Code,
+                    contentDescription = "SELECT в SQL",
+                    tint = IdeColors.Success,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,517 @@
+package com.droidbeaver.app.engine
+
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import com.droidbeaver.app.model.ColumnInfo
+import com.droidbeaver.app.model.ColumnStats
+import com.droidbeaver.app.model.ConnectionConfig
+import com.droidbeaver.app.model.IndexInfo
+import com.droidbeaver.app.model.QueryResult
+import com.droidbeaver.app.model.TableInfo
+import com.droidbeaver.app.model.TableType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+class SqliteDatabaseSession(
+    override val config: ConnectionConfig
+) : DatabaseSession {
+
+    private var db: SQLiteDatabase? = null
+
+    private fun quote(identifier: String): String = "\"${identifier.replace("\"", "\"\"")}\""
+
+    private fun requireDb(): SQLiteDatabase {
+        val current = db
+        if (current != null && current.isOpen) return current
+        val file = File(config.filePath)
+        if (!file.exists()) {
+            throw IllegalStateException("Файл базы данных не найден: ${config.filePath}")
+        }
+        val opened = SQLiteDatabase.openDatabase(
+            file.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READWRITE
+        )
+        opened.execSQL("PRAGMA foreign_keys = ON;")
+        db = opened
+        return opened
+    }
+
+    override suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = File(config.filePath)
+            if (!file.exists()) error("Файл не найден: ${config.filePath}")
+            val tempDb = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+            try {
+                tempDb.rawQuery("SELECT sqlite_version()", null).use { c ->
+                    if (c.moveToFirst()) "SQLite ${c.getString(0)}" else "SQLite"
+                }
+            } finally {
+                tempDb.close()
+            }
+        }
+    }
+
+    override suspend fun connect(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireDb()
+            Unit
+        }
+    }
+
+    override fun disconnect() {
+        try {
+            db?.close()
+        } catch (_: Exception) {
+        }
+        db = null
+    }
+
+    override fun isConnected(): Boolean = db?.isOpen == true
+
+    override suspend fun getSchemas(): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching { listOf("main") }
+    }
+
+    override suspend fun getTables(schema: String?): Result<List<TableInfo>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val database = requireDb()
+            val tables = mutableListOf<TableInfo>()
+            val sql = """
+                SELECT name, type FROM sqlite_master
+                WHERE type IN ('table', 'view')
+                  AND name NOT LIKE 'sqlite_%'
+                ORDER BY type ASC, name ASC
+            """.trimIndent()
+            database.rawQuery(sql, null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0)
+                    val type = if (cursor.getString(1).equals("view", ignoreCase = true)) {
+                        TableType.VIEW
+                    } else {
+                        TableType.TABLE
+                    }
+                    val count = runCatching {
+                        database.rawQuery("SELECT COUNT(*) FROM ${quote(name)}", null).use { c2 ->
+                            if (c2.moveToFirst()) c2.getLong(0) else null
+                        }
+                    }.getOrNull()
+                    tables.add(TableInfo(schema = "main", name = name, type = type, rowCount = count))
+                }
+            }
+            tables
+        }
+    }
+
+    override suspend fun getTableColumns(schema: String?, table: String): Result<List<ColumnInfo>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val database = requireDb()
+                val fkMap = mutableMapOf<String, String>()
+                runCatching {
+                    database.rawQuery("PRAGMA foreign_key_list(${quote(table)})", null).use { fk ->
+                        val fromIdx = fk.getColumnIndex("from")
+                        val tableIdx = fk.getColumnIndex("table")
+                        val toIdx = fk.getColumnIndex("to")
+                        while (fk.moveToNext()) {
+                            if (fromIdx >= 0 && tableIdx >= 0 && toIdx >= 0) {
+                                fkMap[fk.getString(fromIdx)] = "${fk.getString(tableIdx)}(${fk.getString(toIdx)})"
+                            }
+                        }
+                    }
+                }
+
+                val cols = mutableListOf<ColumnInfo>()
+                database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(1)
+                        val type = cursor.getString(2).ifBlank { "ANY" }
+                        val notNull = cursor.getInt(3) == 1
+                        val defaultVal = cursor.getString(4)
+                        val pk = cursor.getInt(5) > 0
+                        cols.add(
+                            ColumnInfo(
+                                name = name,
+                                dataType = type,
+                                nullable = !notNull,
+                                isPrimaryKey = pk,
+                                defaultValue = defaultVal,
+                                foreignKeyRef = fkMap[name]
+                            )
+                        )
+                    }
+                }
+                cols
+            }
+        }
+
+    override suspend fun getTableIndexes(schema: String?, table: String): Result<List<IndexInfo>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val database = requireDb()
+                val indexes = mutableListOf<IndexInfo>()
+                database.rawQuery("PRAGMA index_list(${quote(table)})", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val idxName = cursor.getString(1)
+                        val unique = cursor.getInt(2) == 1
+                        val idxCols = mutableListOf<String>()
+                        database.rawQuery("PRAGMA index_info(${quote(idxName)})", null).use { ic ->
+                            while (ic.moveToNext()) {
+                                val colName = ic.getString(2)
+                                if (colName != null) idxCols.add(colName)
+                            }
+                        }
+                        indexes.add(IndexInfo(name = idxName, columns = idxCols, unique = unique))
+                    }
+                }
+                indexes
+            }
+        }
+
+    override suspend fun getTableDdl(schema: String?, table: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val database = requireDb()
+                val ddlParts = mutableListOf<String>()
+                database.rawQuery(
+                    "SELECT sql FROM sqlite_master WHERE name = ? AND sql IS NOT NULL",
+                    arrayOf(table)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        ddlParts.add(c.getString(0).trimEnd(';') + ";")
+                    }
+                }
+                database.rawQuery(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+                    arrayOf(table)
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        ddlParts.add(c.getString(0).trimEnd(';') + ";")
+                    }
+                }
+                if (ddlParts.isEmpty()) "-- DDL недоступен" else ddlParts.joinToString("\n\n")
+            }
+        }
+
+    override suspend fun getTableData(
+        schema: String?,
+        table: String,
+        limit: Int,
+        offset: Int,
+        orderBy: String?,
+        ascending: Boolean,
+        filterWhere: String?,
+        searchQuery: String?,
+        searchColumns: List<String>
+    ): Result<QueryResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val database = requireDb()
+            val whereParts = mutableListOf<String>()
+            val bindArgs = mutableListOf<String>()
+
+            if (!filterWhere.isNullOrBlank()) {
+                whereParts.add("(${filterWhere.trim()})")
+            }
+
+            val trimmedSearch = searchQuery?.trim().orEmpty()
+            if (trimmedSearch.isNotEmpty() && searchColumns.isNotEmpty()) {
+                val pattern = "%$trimmedSearch%"
+                val orExpr = searchColumns.joinToString(" OR ") { col ->
+                    bindArgs.add(pattern)
+                    "CAST(${quote(col)} AS TEXT) LIKE ?"
+                }
+                whereParts.add("($orExpr)")
+            }
+
+            val whereSql = if (whereParts.isNotEmpty()) " WHERE ${whereParts.joinToString(" AND ")}" else ""
+            val totalCount = runCatching {
+                database.rawQuery(
+                    "SELECT COUNT(*) FROM ${quote(table)}$whereSql",
+                    if (bindArgs.isEmpty()) null else bindArgs.toTypedArray()
+                ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+            }.getOrNull()
+
+            val sb = StringBuilder("SELECT * FROM ${quote(table)}").append(whereSql)
+            if (!orderBy.isNullOrBlank()) {
+                sb.append(" ORDER BY ").append(quote(orderBy)).append(if (ascending) " ASC" else " DESC")
+            }
+            sb.append(" LIMIT ").append(limit).append(" OFFSET ").append(offset)
+
+            val start = System.currentTimeMillis()
+            database.rawQuery(
+                sb.toString(),
+                if (bindArgs.isEmpty()) null else bindArgs.toTypedArray()
+            ).use { cursor ->
+                val cols = cursor.columnNames.toList()
+                val rows = mutableListOf<List<String?>>()
+                val colTypes = MutableList(cols.size) { "" }
+                while (cursor.moveToNext()) {
+                    val row = ArrayList<String?>(cols.size)
+                    for (i in cols.indices) {
+                        val type = cursor.getType(i)
+                        if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
+                            colTypes[i] = when (type) {
+                                Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
+                                Cursor.FIELD_TYPE_FLOAT -> "REAL"
+                                Cursor.FIELD_TYPE_STRING -> "TEXT"
+                                Cursor.FIELD_TYPE_BLOB -> "BLOB"
+                                else -> ""
+                            }
+                        }
+                        row.add(readCursorValue(cursor, i, type))
+                    }
+                    rows.add(row)
+                }
+                val elapsed = System.currentTimeMillis() - start
+                QueryResult(
+                    columns = cols,
+                    columnTypes = colTypes,
+                    rows = rows,
+                    affectedRows = rows.size,
+                    totalCount = totalCount,
+                    executionTimeMs = elapsed,
+                    isTabular = true,
+                    message = "Найдено строк: ${totalCount ?: rows.size}"
+                )
+            }
+        }
+    }
+
+    override suspend fun executeQuery(sql: String): Result<QueryResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val database = requireDb()
+            val trimmed = sql.trim()
+            if (trimmed.isEmpty()) {
+                return@runCatching QueryResult(
+                    columns = emptyList(),
+                    rows = emptyList(),
+                    isTabular = false,
+                    message = "Пустой запрос"
+                )
+            }
+
+            val start = System.currentTimeMillis()
+            val upper = trimmed.uppercase()
+            val returnsRows = upper.startsWith("SELECT") ||
+                upper.startsWith("PRAGMA") ||
+                upper.startsWith("WITH") ||
+                upper.startsWith("EXPLAIN")
+
+            if (returnsRows) {
+                database.rawQuery(trimmed, null).use { cursor ->
+                    val cols = cursor.columnNames.toList()
+                    val rows = mutableListOf<List<String?>>()
+                    val colTypes = MutableList(cols.size) { "" }
+                    while (cursor.moveToNext()) {
+                        val row = ArrayList<String?>(cols.size)
+                        for (i in cols.indices) {
+                            val type = cursor.getType(i)
+                            if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
+                                colTypes[i] = when (type) {
+                                    Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
+                                    Cursor.FIELD_TYPE_FLOAT -> "REAL"
+                                    Cursor.FIELD_TYPE_STRING -> "TEXT"
+                                    Cursor.FIELD_TYPE_BLOB -> "BLOB"
+                                    else -> ""
+                                }
+                            }
+                            row.add(readCursorValue(cursor, i, type))
+                        }
+                        rows.add(row)
+                    }
+                    val elapsed = System.currentTimeMillis() - start
+                    QueryResult(
+                        columns = cols,
+                        columnTypes = colTypes,
+                        rows = rows,
+                        affectedRows = rows.size,
+                        executionTimeMs = elapsed,
+                        isTabular = true,
+                        message = "Найдено строк: ${rows.size}"
+                    )
+                }
+            } else {
+                val stmt = database.compileStatement(trimmed)
+                val affected = try {
+                    if (upper.startsWith("INSERT")) {
+                        stmt.executeInsert()
+                        1
+                    } else if (upper.startsWith("UPDATE") || upper.startsWith("DELETE")) {
+                        stmt.executeUpdateDelete()
+                    } else {
+                        stmt.execute()
+                        0
+                    }
+                } finally {
+                    stmt.close()
+                }
+                val elapsed = System.currentTimeMillis() - start
+                QueryResult(
+                    columns = emptyList(),
+                    rows = emptyList(),
+                    affectedRows = affected,
+                    executionTimeMs = elapsed,
+                    isTabular = false,
+                    message = if (affected > 0) "Успешно. Затронуто строк: $affected" else "Команда выполнена успешно"
+                )
+            }
+        }
+    }
+
+    private fun readCursorValue(cursor: Cursor, index: Int, type: Int): String? {
+        return when (type) {
+            Cursor.FIELD_TYPE_NULL -> null
+            Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(index).toString()
+            Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(index).toString()
+            Cursor.FIELD_TYPE_STRING -> cursor.getString(index)
+            Cursor.FIELD_TYPE_BLOB -> {
+                val bytes = cursor.getBlob(index)
+                "<BLOB ${bytes.size} bytes>"
+            }
+            else -> cursor.getString(index)
+        }
+    }
+
+    override suspend fun explainQuery(sql: String): Result<QueryResult> {
+        return executeQuery("EXPLAIN QUERY PLAN ${sql.trim().trimEnd(';')}")
+    }
+
+    override fun cancelCurrentQuery() {
+        // SQLite queries are local & fast; cancellation is handled by coroutine cancellation
+    }
+
+    override suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val database = requireDb()
+                val qCol = quote(column)
+                val qTbl = quote(table)
+                val sql = """
+                    SELECT
+                        COUNT(*),
+                        COUNT($qCol),
+                        COUNT(DISTINCT $qCol),
+                        MIN($qCol),
+                        MAX($qCol),
+                        AVG(CASE WHEN typeof($qCol) IN ('integer','real') THEN $qCol ELSE NULL END)
+                    FROM $qTbl
+                """.trimIndent()
+                database.rawQuery(sql, null).use { c ->
+                    if (c.moveToFirst()) {
+                        val total = c.getLong(0)
+                        val nonNull = c.getLong(1)
+                        val distinct = c.getLong(2)
+                        val minV = if (c.isNull(3)) null else c.getString(3)
+                        val maxV = if (c.isNull(4)) null else c.getString(4)
+                        val avgV = if (c.isNull(5)) null else String.format("%.4f", c.getDouble(5)).trimEnd('0').trimEnd('.')
+                        ColumnStats(
+                            columnName = column,
+                            totalRows = total,
+                            nonNullRows = nonNull,
+                            nullRows = (total - nonNull).coerceAtLeast(0),
+                            distinctValues = distinct,
+                            minValue = minV,
+                            maxValue = maxV,
+                            avgValue = avgV
+                        )
+                    } else {
+                        ColumnStats(column, 0, 0, 0, 0, null, null, null)
+                    }
+                }
+            }
+        }
+
+    override suspend fun updateCell(
+        schema: String?,
+        table: String,
+        pkValues: Map<String, String?>,
+        column: String,
+        newValue: String?
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val database = requireDb()
+            require(pkValues.isNotEmpty()) { "Невозможно обновить строку без первичного ключа" }
+            val whereParts = mutableListOf<String>()
+            val args = mutableListOf<Any?>()
+            args.add(newValue)
+            pkValues.forEach { (k, v) ->
+                if (v == null) {
+                    whereParts.add("${quote(k)} IS NULL")
+                } else {
+                    whereParts.add("${quote(k)} = ?")
+                    args.add(v)
+                }
+            }
+            val sql = "UPDATE ${quote(table)} SET ${quote(column)} = ? WHERE ${whereParts.joinToString(" AND ")}"
+            val stmt = database.compileStatement(sql)
+            try {
+                args.forEachIndexed { idx, value ->
+                    if (value == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, value.toString())
+                }
+                stmt.executeUpdateDelete()
+            } finally {
+                stmt.close()
+            }
+        }
+    }
+
+    override suspend fun insertRow(
+        schema: String?,
+        table: String,
+        values: Map<String, String?>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val database = requireDb()
+            val nonEmpty = values.filterValues { it != null }
+            val cols = nonEmpty.keys.toList()
+            val sql = if (cols.isEmpty()) {
+                "INSERT INTO ${quote(table)} DEFAULT VALUES"
+            } else {
+                val colList = cols.joinToString(", ") { quote(it) }
+                val placeholders = cols.joinToString(", ") { "?" }
+                "INSERT INTO ${quote(table)} ($colList) VALUES ($placeholders)"
+            }
+            val stmt = database.compileStatement(sql)
+            try {
+                cols.forEachIndexed { idx, col ->
+                    val v = nonEmpty[col]
+                    if (v == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, v)
+                }
+                stmt.executeInsert()
+                1
+            } finally {
+                stmt.close()
+            }
+        }
+    }
+
+    override suspend fun deleteRow(
+        schema: String?,
+        table: String,
+        pkValues: Map<String, String?>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val database = requireDb()
+            require(pkValues.isNotEmpty()) { "Невозможно удалить строку без первичного ключа" }
+            val whereParts = mutableListOf<String>()
+            val args = mutableListOf<String>()
+            pkValues.forEach { (k, v) ->
+                if (v == null) {
+                    whereParts.add("${quote(k)} IS NULL")
+                } else {
+                    whereParts.add("${quote(k)} = ?")
+                    args.add(v)
+                }
+            }
+            val sql = "DELETE FROM ${quote(table)} WHERE ${whereParts.joinToString(" AND ")}"
+            val stmt = database.compileStatement(sql)
+            try {
+                args.forEachIndexed { idx, value -> stmt.bindString(idx + 1, value) }
+                stmt.executeUpdateDelete()
+            } finally {
+                stmt.close()
+            }
+        }
+    }
+}

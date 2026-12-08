@@ -1,0 +1,159 @@
+package com.droidbeaver.app.model
+
+import java.util.UUID
+
+enum class DatabaseType(
+    val displayName: String,
+    val shortLabel: String,
+    val defaultPort: Int,
+    val accentColor: Long
+) {
+    SQLITE("SQLite", "SQLite", 0, 0xFF4CAF50),
+    POSTGRESQL("PostgreSQL", "PG", 5432, 0xFF336791),
+    MYSQL("MySQL", "MySQL", 3306, 0xFF00758F),
+    MARIADB("MariaDB", "Maria", 3306, 0xFFC0765A)
+}
+
+enum class EnvironmentTag(val label: String, val colorHex: Long) {
+    NONE("Без метки", 0x00000000),
+    PROD("PROD", 0xFFE53935),
+    STAGING("STAGING", 0xFFFB8C00),
+    DEV("DEV", 0xFF43A047),
+    LOCAL("LOCAL", 0xFF1E88E5)
+}
+
+data class ConnectionConfig(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val type: DatabaseType,
+    val host: String = "10.0.2.2",
+    val port: Int = type.defaultPort,
+    val database: String = "",
+    val username: String = "",
+    val password: String = "",
+    val filePath: String = "",
+    val useSsl: Boolean = false,
+    // Protection & visual tag
+    val readOnly: Boolean = false,
+    val envTag: EnvironmentTag = EnvironmentTag.NONE,
+    // SSH Tunnel
+    val useSsh: Boolean = false,
+    val sshHost: String = "",
+    val sshPort: Int = 22,
+    val sshUsername: String = "",
+    val sshPassword: String = "",
+    val sshPrivateKey: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    fun subtitle(): String = when (type) {
+        DatabaseType.SQLITE -> filePath.substringAfterLast('/').ifBlank { "Локальный файл" }
+        else -> {
+            val dbPart = if (database.isNotBlank()) "/$database" else ""
+            val sshBadge = if (useSsh) " [SSH]" else ""
+            val roBadge = if (readOnly) " [RO]" else ""
+            "$host:$port$dbPart$sshBadge$roBadge"
+        }
+    }
+}
+
+data class TableInfo(
+    val schema: String?,
+    val name: String,
+    val type: TableType = TableType.TABLE,
+    val rowCount: Long? = null
+)
+
+enum class TableType {
+    TABLE, VIEW
+}
+
+data class ColumnInfo(
+    val name: String,
+    val dataType: String,
+    val nullable: Boolean,
+    val isPrimaryKey: Boolean,
+    val defaultValue: String? = null,
+    val foreignKeyRef: String? = null
+)
+
+data class IndexInfo(
+    val name: String,
+    val columns: List<String>,
+    val unique: Boolean
+)
+
+data class ColumnStats(
+    val columnName: String,
+    val totalRows: Long,
+    val nonNullRows: Long,
+    val nullRows: Long,
+    val distinctValues: Long,
+    val minValue: String?,
+    val maxValue: String?,
+    val avgValue: String?
+)
+
+data class QueryResult(
+    val columns: List<String>,
+    val columnTypes: List<String> = emptyList(),
+    val rows: List<List<String?>>,
+    val affectedRows: Int = 0,
+    val totalCount: Long? = null,
+    val executionTimeMs: Long = 0,
+    val isTabular: Boolean = true,
+    val message: String? = null,
+    val title: String = "Result"
+)
+
+data class QueryHistoryItem(
+    val id: String = UUID.randomUUID().toString(),
+    val connectionId: String,
+    val sql: String,
+    val timestamp: Long = System.currentTimeMillis(),
+    val executionTimeMs: Long = 0,
+    val success: Boolean = true,
+    val summary: String = ""
+)
+
+data class SavedScript(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val sql: String,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class AppSettings(
+    val darkTheme: Boolean = true,
+    val fontSizeSp: Int = 12,
+    val lockEnabled: Boolean = false,
+    val pinCode: String = ""
+)
+
+data class ErTableNode(
+    val tableName: String,
+    val columns: List<ColumnInfo>
+)
+
+data class ErRelation(
+    val fromTable: String,
+    val fromColumn: String,
+    val toTable: String,
+    val toColumn: String
+)
+
+enum class AuditActionType {
+    UPDATE, INSERT, DELETE
+}
+
+data class AuditLogEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val timestamp: Long = System.currentTimeMillis(),
+    val schema: String?,
+    val tableName: String,
+    val action: AuditActionType,
+    val summary: String,
+    val pkValues: Map<String, String?> = emptyMap(),
+    val oldRowValues: Map<String, String?> = emptyMap(),
+    val newValues: Map<String, String?> = emptyMap(),
+    val reverted: Boolean = false
+)

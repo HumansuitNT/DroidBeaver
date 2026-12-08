@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Database cylinder top -->
+    <path
+        android:fillColor="#3574F0"
+        android:pathData="M54,28 C68.36,28 80,32.48 80,38 C80,43.52 68.36,48 54,48 C39.64,48 28,43.52 28,38 C28,32.48 39.64,28 54,28 Z" />
+    <!-- Middle band -->
+    <path
+        android:fillColor="#4E8BF5"
+        android:pathData="M28,43 L28,56 C28,61.52 39.64,66 54,66 C68.36,66 80,61.52 80,56 L80,43 C80,48.52 68.36,53 54,53 C39.64,53 28,48.52 28,43 Z" />
+    <!-- Bottom band -->
+    <path
+        android:fillColor="#2A5DC2"
+        android:pathData="M28,61 L28,74 C28,79.52 39.64,84 54,84 C68.36,84 80,79.52 80,74 L80,61 C80,66.52 68.36,71 54,71 C39.64,71 28,66.52 28,61 Z" />
+    <!-- Accent highlight -->
+    <path
+        android:fillColor="#90CAF9"
+        android:pathData="M54,32 C64,32 72,34.7 72,38 C72,41.3 64,44 54,44 C44,44 36,41.3 36,38 C36,34.7 44,32 54,32 Z" />
+</vector>
