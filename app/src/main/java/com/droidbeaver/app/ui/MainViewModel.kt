@@ -260,7 +260,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkForUpdates(manual: Boolean = false) {
         viewModelScope.launch {
             if (manual) _uiState.update { it.copy(isCheckingUpdate = true) }
-            val res = AppUpdater.checkForUpdate(storage.getLastInstalledReleaseTag())
+            val res = AppUpdater.checkForUpdate(getApplication(), storage.getLastInstalledReleaseTag())
             res.onSuccess { info ->
                 _uiState.update {
                     it.copy(

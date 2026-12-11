@@ -17,7 +17,18 @@ object AppUpdater {
     const val CURRENT_VERSION = "4.0.0"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
 
-    suspend fun checkForUpdate(lastKnownTag: String = ""): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
+    fun getInstalledVersionName(context: Context): String {
+        return runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: CURRENT_VERSION
+        }.getOrDefault(CURRENT_VERSION)
+    }
+
+    suspend fun checkForUpdate(
+        context: Context? = null,
+        lastKnownTag: String = ""
+    ): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
+        val currentVersion = context?.let { getInstalledVersionName(it) } ?: CURRENT_VERSION
         runCatching {
             val conn = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -55,7 +66,7 @@ object AppUpdater {
                 val releaseIdKey = "$tag|$publishedAt"
                 if (lastKnownTag == releaseIdKey) return@runCatching null
 
-                if (isNewerRelease(tag, CURRENT_VERSION, publishedAt, lastKnownTag)) {
+                if (isNewerRelease(tag, currentVersion, publishedAt, lastKnownTag)) {
                     AppUpdateInfo(
                         tagName = tag,
                         releaseName = name,

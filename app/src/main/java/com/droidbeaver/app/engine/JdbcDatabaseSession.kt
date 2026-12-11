@@ -364,8 +364,16 @@ class JdbcDatabaseSession(
             runCatching {
                 val conn = requireConnection()
                 val meta = conn.metaData
-                val catalog = if (config.type == DatabaseType.POSTGRESQL) null else (schema ?: conn.catalog)
-                val schemaPattern = if (config.type == DatabaseType.POSTGRESQL) (schema ?: "public") else null
+                val catalog = when (config.type) {
+                    DatabaseType.POSTGRESQL -> null
+                    DatabaseType.MSSQL -> config.database.ifBlank { conn.catalog }
+                    else -> schema ?: conn.catalog
+                }
+                val schemaPattern = when (config.type) {
+                    DatabaseType.POSTGRESQL -> schema ?: "public"
+                    DatabaseType.MSSQL -> schema ?: "dbo"
+                    else -> null
+                }
 
                 val pkSet = mutableSetOf<String>()
                 runCatching {
@@ -449,8 +457,16 @@ class JdbcDatabaseSession(
             runCatching {
                 val conn = requireConnection()
                 val meta = conn.metaData
-                val catalog = if (config.type == DatabaseType.POSTGRESQL) null else (schema ?: conn.catalog)
-                val schemaPattern = if (config.type == DatabaseType.POSTGRESQL) (schema ?: "public") else null
+                val catalog = when (config.type) {
+                    DatabaseType.POSTGRESQL -> null
+                    DatabaseType.MSSQL -> config.database.ifBlank { conn.catalog }
+                    else -> schema ?: conn.catalog
+                }
+                val schemaPattern = when (config.type) {
+                    DatabaseType.POSTGRESQL -> schema ?: "public"
+                    DatabaseType.MSSQL -> schema ?: "dbo"
+                    else -> null
+                }
 
                 val grouped = linkedMapOf<String, Pair<Boolean, MutableList<String>>>()
                 meta.getIndexInfo(catalog, schemaPattern, table, false, true).use { rs ->
@@ -563,11 +579,15 @@ class JdbcDatabaseSession(
                 } else null
 
                 val sb = if (config.type == DatabaseType.MSSQL) {
-                    StringBuilder("SELECT TOP $limit * FROM $qualified").append(whereSql).apply {
-                        if (!orderBy.isNullOrBlank()) {
-                            append(" ORDER BY ").append(quote(orderBy)).append(if (ascending) " ASC" else " DESC")
-                        }
+                    val orderClause = if (!orderBy.isNullOrBlank()) {
+                        " ORDER BY ${quote(orderBy)} ${if (ascending) "ASC" else "DESC"}"
+                    } else {
+                        " ORDER BY (SELECT NULL)"
                     }
+                    StringBuilder("SELECT * FROM $qualified")
+                        .append(whereSql)
+                        .append(orderClause)
+                        .append(" OFFSET ").append(offset).append(" ROWS FETCH NEXT ").append(limit).append(" ROWS ONLY")
                 } else {
                     StringBuilder("SELECT * FROM $qualified").append(whereSql).apply {
                         if (!orderBy.isNullOrBlank()) {

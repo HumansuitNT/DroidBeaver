@@ -444,12 +444,14 @@ class RedisDatabaseSession(
                     1
                 }
                 else -> {
-                    if (column == "ttl_sec") {
-                        val sec = newValue?.toIntOrNull() ?: -1
-                        if (sec < 0) sendCommand(listOf("PERSIST", table))
-                        else sendCommand(listOf("EXPIRE", table, sec.toString()))
-                    } else {
-                        sendCommand(listOf("SET", table, newValue ?: ""))
+                    when (column) {
+                        "ttl_sec" -> {
+                            val sec = newValue?.toIntOrNull() ?: -1
+                            if (sec < 0) sendCommand(listOf("PERSIST", table))
+                            else sendCommand(listOf("EXPIRE", table, sec.toString()))
+                        }
+                        "value" -> sendCommand(listOf("SET", table, newValue ?: ""))
+                        else -> error("В Redis можно редактировать только поля 'value' или 'ttl_sec'")
                     }
                     1
                 }

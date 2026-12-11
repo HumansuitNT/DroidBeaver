@@ -11,9 +11,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
@@ -75,7 +75,7 @@ fun NavigatorTab(
             }
             if (state.tables.size >= 2) {
                 IconButton(onClick = { showDiffDialog = true }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.CompareArrows, contentDescription = "Сравнить таблицы (Schema Diff)", tint = IdeColors.Primary)
+                    Icon(Icons.AutoMirrored.Filled.CompareArrows, contentDescription = "Сравнить таблицы (Schema Diff)", tint = IdeColors.Primary)
                 }
             }
             if (!state.isReadOnly) {

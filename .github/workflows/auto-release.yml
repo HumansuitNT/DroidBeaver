@@ -28,7 +28,10 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Release APK
-        run: gradle assembleRelease --no-daemon
+        run: |
+          V_NAME="4.0.0-build.${GITHUB_RUN_NUMBER}"
+          V_CODE=$((4 + GITHUB_RUN_NUMBER))
+          gradle assembleRelease -PappVersionName="${V_NAME}" -PappVersionCode="${V_CODE}" --no-daemon
 
       - name: Prepare Versioned APK
         id: meta
