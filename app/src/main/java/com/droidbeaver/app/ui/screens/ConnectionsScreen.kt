@@ -40,10 +40,12 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droidbeaver.app.data.ConnectionUriParser
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
@@ -54,6 +56,7 @@ fun ConnectionsScreen(
     state: AppUiState,
     viewModel: MainViewModel
 ) {
+    val str = L10n
     var editingConfig by remember { mutableStateOf<ConnectionConfig?>(null) }
     var showEditor by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<ConnectionConfig?>(null) }
@@ -77,7 +80,7 @@ fun ConnectionsScreen(
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text("DroidBeaver Pro", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Text(str.appTitle, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     Icons.Default.Lock,
@@ -87,7 +90,7 @@ fun ConnectionsScreen(
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    "Keystore AES-256 • Подключения",
+                                    str.connectionsSubtitle,
                                     fontSize = 11.sp,
                                     color = IdeColors.OnSurfaceMuted
                                 )
@@ -122,7 +125,7 @@ fun ConnectionsScreen(
                 containerColor = IdeColors.Primary,
                 contentColor = Color.White,
                 icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                text = { Text("Новое подключение") }
+                text = { Text(str.newConnection) }
             )
         }
     ) { padding ->
@@ -468,6 +471,8 @@ private fun ConnectionEditorDialog(
             )
         },
         text = {
+            val str = L10n
+            var uriInput by remember { mutableStateOf("") }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -475,6 +480,48 @@ private fun ConnectionEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Quick Connection URI Parser (from .env / Supabase / Railway / Render)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = uriInput,
+                        onValueChange = { uriInput = it },
+                        label = { Text(str.pasteUriHint, fontSize = 11.sp) },
+                        singleLine = true,
+                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        enabled = uriInput.isNotBlank(),
+                        onClick = {
+                            ConnectionUriParser.parse(uriInput).onSuccess { parsed ->
+                                type = parsed.type
+                                host = parsed.host
+                                port = parsed.port.toString()
+                                database = parsed.database
+                                username = parsed.username
+                                password = parsed.password
+                                useSsl = parsed.useSsl
+                                if (name.isBlank()) {
+                                    name = "${parsed.type.displayName} (${parsed.database.ifBlank { parsed.host }})"
+                                }
+                                testSuccess = true
+                                testMessage = "URI успешно распознан (${parsed.type.displayName})"
+                                uriInput = ""
+                            }.onFailure { err ->
+                                testSuccess = false
+                                testMessage = err.localizedMessage
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Text("URI", fontSize = 12.sp)
+                    }
+                }
+
                 Text("Драйвер СУБД", fontSize = 12.sp, color = IdeColors.OnSurfaceMuted)
                 Row(
                     modifier = Modifier

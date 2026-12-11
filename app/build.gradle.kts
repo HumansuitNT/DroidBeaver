@@ -18,8 +18,8 @@ android {
         applicationId = "com.droidbeaver.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 4
-        versionName = project.findProperty("appVersionName")?.toString() ?: "4.0.0"
+        versionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 20
+        versionName = project.findProperty("appVersionName")?.toString() ?: "5.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

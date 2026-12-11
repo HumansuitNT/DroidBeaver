@@ -1,5 +1,6 @@
 package com.droidbeaver.app
 
+import com.droidbeaver.app.data.ConnectionUriParser
 import com.droidbeaver.app.data.DataExporter
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.data.ExportFormat
@@ -96,5 +97,23 @@ class SqlHighlighterTest {
         val html = DataImporter.smartPreview("<div>Hello<br>World</div>")
         assertEquals("HTML", html.badge)
         assertEquals("Hello\nWorld", html.formattedText)
+    }
+
+    @Test
+    fun parsesConnectionUris() {
+        val pg = ConnectionUriParser.parse("postgresql://admin:s%40cret@db.example.com:5433/prod?sslmode=require").getOrThrow()
+        assertEquals(DatabaseType.POSTGRESQL, pg.type)
+        assertEquals("admin", pg.username)
+        assertEquals("s@cret", pg.password)
+        assertEquals("db.example.com", pg.host)
+        assertEquals(5433, pg.port)
+        assertEquals("prod", pg.database)
+        assertTrue(pg.useSsl)
+
+        val redis = ConnectionUriParser.parse("rediss://:myPass@cache.local:6380/2").getOrThrow()
+        assertEquals(DatabaseType.REDIS, redis.type)
+        assertEquals("myPass", redis.password)
+        assertEquals("2", redis.database)
+        assertTrue(redis.useSsl)
     }
 }

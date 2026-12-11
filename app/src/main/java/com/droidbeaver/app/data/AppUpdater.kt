@@ -14,7 +14,7 @@ import java.net.URL
 object AppUpdater {
     const val REPO_OWNER = "HumansuitNT"
     const val REPO_NAME = "DroidBeaver"
-    const val CURRENT_VERSION = "4.0.0"
+    const val CURRENT_VERSION = "5.0.0"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
 
     fun getInstalledVersionName(context: Context): String {

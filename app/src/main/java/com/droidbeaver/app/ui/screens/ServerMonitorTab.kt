@@ -22,16 +22,29 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.model.ServerProcessInfo
 import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
+import kotlinx.coroutines.delay
 
 @Composable
 fun ServerMonitorTab(
     state: AppUiState,
     viewModel: MainViewModel
 ) {
+    val str = L10n
     var killCandidate by remember { mutableStateOf<ServerProcessInfo?>(null) }
+
+    LaunchedEffect(state.monitorAutoRefreshSec) {
+        val sec = state.monitorAutoRefreshSec
+        if (sec > 0) {
+            while (true) {
+                delay(sec * 1000L)
+                viewModel.loadServerMonitor()
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -42,20 +55,39 @@ fun ServerMonitorTab(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(IdeColors.Surface)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(Icons.Default.Memory, contentDescription = null, tint = IdeColors.Primary, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "Монитор сервера",
+                text = str.serverMonitorTitle,
                 color = IdeColors.OnSurface,
                 fontWeight = FontWeight.Bold,
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f)
             )
+            // Live Auto-Refresh cycle chip (Off -> 5s -> 10s -> 30s)
+            FilterChip(
+                selected = state.monitorAutoRefreshSec > 0,
+                onClick = {
+                    val next = when (state.monitorAutoRefreshSec) {
+                        0 -> 5
+                        5 -> 10
+                        10 -> 30
+                        else -> 0
+                    }
+                    viewModel.setMonitorAutoRefresh(next)
+                },
+                label = {
+                    Text(
+                        if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s",
+                        fontSize = 10.sp
+                    )
+                }
+            )
             IconButton(onClick = { viewModel.loadServerMonitor() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Refresh, contentDescription = "Обновить", tint = IdeColors.OnSurface)
+                Icon(Icons.Default.Refresh, contentDescription = str.refresh, tint = IdeColors.OnSurface)
             }
         }
 

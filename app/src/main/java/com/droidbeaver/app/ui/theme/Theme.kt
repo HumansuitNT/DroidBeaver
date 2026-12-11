@@ -9,7 +9,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import com.droidbeaver.app.model.AccentPreset
+import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.ThemeMode
+import com.droidbeaver.app.ui.LocalAppStrings
+import com.droidbeaver.app.ui.stringsFor
 
 data class IdePalette(
     val background: Color,
@@ -107,6 +110,7 @@ object IdeColors {
 fun DroidBeaverTheme(
     themeMode: ThemeMode = ThemeMode.DARK,
     accentPreset: AccentPreset = AccentPreset.BLUE,
+    language: AppLanguage = AppLanguage.RU,
     content: @Composable () -> Unit
 ) {
     val darkTheme = when (themeMode) {
@@ -159,7 +163,10 @@ fun DroidBeaverTheme(
         )
     }
 
-    CompositionLocalProvider(LocalIdePalette provides palette) {
+    CompositionLocalProvider(
+        LocalIdePalette provides palette,
+        LocalAppStrings provides stringsFor(language)
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             content = content

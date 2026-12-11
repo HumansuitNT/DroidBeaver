@@ -13,7 +13,9 @@ import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.model.QueryHistoryItem
 import com.droidbeaver.app.model.RowDensity
+import com.droidbeaver.app.model.SavedFilterPreset
 import com.droidbeaver.app.model.SavedScript
+import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ThemeMode
 import org.json.JSONArray
 import org.json.JSONObject
@@ -189,6 +191,48 @@ class ConnectionStorage(private val context: Context) {
         prefs.edit().putString(KEY_SCRIPTS, arr.toString()).apply()
     }
 
+    fun loadFilterPresets(): List<SavedFilterPreset> {
+        val raw = prefs.getString(KEY_FILTER_PRESETS, null) ?: return emptyList()
+        val out = mutableListOf<SavedFilterPreset>()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val colsArr = o.optJSONArray("searchColumns") ?: JSONArray()
+            val cols = (0 until colsArr.length()).mapNotNull { colsArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            out.add(
+                SavedFilterPreset(
+                    id = o.optString("id"),
+                    tableName = o.optString("tableName", ""),
+                    title = o.optString("title", "Пресет"),
+                    searchText = o.optString("searchText", ""),
+                    searchColumns = cols,
+                    searchOperator = runCatching { SearchOperator.valueOf(o.optString("searchOperator", "CONTAINS")) }
+                        .getOrDefault(SearchOperator.CONTAINS),
+                    filterWhere = o.optString("filterWhere", "")
+                )
+            )
+        }
+        return out
+    }
+
+    fun saveFilterPresets(presets: List<SavedFilterPreset>) {
+        val arr = JSONArray()
+        presets.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("tableName", p.tableName)
+                    put("title", p.title)
+                    put("searchText", p.searchText)
+                    put("searchColumns", JSONArray(p.searchColumns))
+                    put("searchOperator", p.searchOperator.name)
+                    put("filterWhere", p.filterWhere)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_FILTER_PRESETS, arr.toString()).apply()
+    }
+
     fun loadSettings(): AppSettings {
         val legacyDark = prefs.getBoolean("settings_dark_theme", true)
         val themeMode = runCatching {
@@ -281,6 +325,7 @@ class ConnectionStorage(private val context: Context) {
         private const val KEY_CONNECTIONS = "connections_json"
         private const val KEY_HISTORY = "history_json"
         private const val KEY_SCRIPTS = "saved_scripts_json"
+        private const val KEY_FILTER_PRESETS = "filter_presets_json"
         private const val KEY_THEME_MODE = "settings_theme_mode"
         private const val KEY_ACCENT = "settings_accent"
         private const val KEY_LANGUAGE = "settings_lang"

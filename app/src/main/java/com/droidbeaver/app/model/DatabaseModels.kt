@@ -158,6 +158,16 @@ data class SavedScript(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+data class SavedFilterPreset(
+    val id: String = UUID.randomUUID().toString(),
+    val tableName: String,
+    val title: String,
+    val searchText: String = "",
+    val searchColumns: List<String> = emptyList(),
+    val searchOperator: SearchOperator = SearchOperator.CONTAINS,
+    val filterWhere: String = ""
+)
+
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val accentPreset: AccentPreset = AccentPreset.BLUE,

@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.model.AuditActionType
 import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.OpenWorkspaceTab
 import com.droidbeaver.app.ui.WorkspaceTab
@@ -52,6 +53,7 @@ fun WorkspaceScreen(
     viewModel: MainViewModel
 ) {
     val active = state.activeConnection ?: return
+    val str = L10n
     var showAuditDialog by remember { mutableStateOf(false) }
 
     BackHandler(enabled = true) {
@@ -259,31 +261,31 @@ fun WorkspaceScreen(
                     selected = state.currentTab == WorkspaceTab.NAVIGATOR,
                     onClick = { viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR) },
                     icon = { Icon(Icons.Default.AccountTree, contentDescription = null) },
-                    label = { Text("Навигатор", fontSize = 10.sp) }
+                    label = { Text(str.navNavigator, fontSize = 10.sp) }
                 )
                 NavigationBarItem(
                     selected = state.currentTab == WorkspaceTab.DATA,
                     onClick = { viewModel.selectWorkspaceSection(WorkspaceTab.DATA) },
                     icon = { Icon(Icons.Default.TableChart, contentDescription = null) },
-                    label = { Text("Таблица", fontSize = 10.sp) }
+                    label = { Text(str.navTable, fontSize = 10.sp) }
                 )
                 NavigationBarItem(
                     selected = state.currentTab == WorkspaceTab.SQL,
                     onClick = { viewModel.selectWorkspaceSection(WorkspaceTab.SQL) },
                     icon = { Icon(Icons.Default.Code, contentDescription = null) },
-                    label = { Text("SQL", fontSize = 10.sp) }
+                    label = { Text(str.navSql, fontSize = 10.sp) }
                 )
                 NavigationBarItem(
                     selected = state.currentTab == WorkspaceTab.ER_DIAGRAM,
                     onClick = { viewModel.selectWorkspaceSection(WorkspaceTab.ER_DIAGRAM) },
                     icon = { Icon(Icons.Default.Hub, contentDescription = null) },
-                    label = { Text("ER", fontSize = 10.sp) }
+                    label = { Text(str.navEr, fontSize = 10.sp) }
                 )
                 NavigationBarItem(
                     selected = state.currentTab == WorkspaceTab.MONITOR,
                     onClick = { viewModel.selectWorkspaceSection(WorkspaceTab.MONITOR) },
                     icon = { Icon(Icons.Default.Memory, contentDescription = null) },
-                    label = { Text("Монитор", fontSize = 10.sp) }
+                    label = { Text(str.navMonitor, fontSize = 10.sp) }
                 )
             }
         }

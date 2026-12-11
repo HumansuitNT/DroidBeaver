@@ -27,6 +27,7 @@ import com.droidbeaver.app.model.ErTableNode
 import com.droidbeaver.app.model.IndexInfo
 import com.droidbeaver.app.model.QueryHistoryItem
 import com.droidbeaver.app.model.QueryResult
+import com.droidbeaver.app.model.SavedFilterPreset
 import com.droidbeaver.app.model.SavedScript
 import com.droidbeaver.app.model.SchemaDiffResult
 import com.droidbeaver.app.model.SearchOperator
@@ -78,6 +79,8 @@ sealed class OpenWorkspaceTab {
         // Freeze & Hide columns
         val freezeFirstColumn: Boolean = false,
         val hiddenColumns: Set<String> = emptySet(),
+        // Live Auto-Refresh interval in seconds (0 = off, 5, 10, 30)
+        val autoRefreshSec: Int = 0,
         // Multi-select
         val multiSelectMode: Boolean = false,
         val selectedRowIndices: Set<Int> = emptySet()
@@ -128,9 +131,10 @@ data class AppUiState(
     val tableSearchQuery: String = "",
     val allKnownColumns: List<String> = emptyList(),
 
-    // History, Saved SQL scripts, Audit/Undo Log
+    // History, Saved SQL scripts, Filter Presets, Audit/Undo Log
     val queryHistory: List<QueryHistoryItem> = emptyList(),
     val savedScripts: List<SavedScript> = emptyList(),
+    val filterPresets: List<SavedFilterPreset> = emptyList(),
     val auditLog: List<AuditLogEntry> = emptyList(),
 
     // ER Diagram
@@ -140,7 +144,8 @@ data class AppUiState(
 
     // Server Monitor
     val serverMonitor: ServerMonitorData? = null,
-    val isLoadingMonitor: Boolean = false
+    val isLoadingMonitor: Boolean = false,
+    val monitorAutoRefreshSec: Int = 0
 ) {
     val isReadOnly: Boolean get() = activeConnection?.readOnly == true
 
@@ -182,7 +187,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isAppLocked = loadedSettings.lockEnabled,
                 connections = storage.loadConnections(),
                 queryHistory = storage.loadHistory(),
-                savedScripts = storage.loadSavedScripts()
+                savedScripts = storage.loadSavedScripts(),
+                filterPresets = storage.loadFilterPresets()
             )
         }
     }
@@ -700,6 +706,182 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setHiddenColumns(hidden: Set<String>) {
         val tab = _uiState.value.activeTableTab ?: return
         updateTableTab(tab.id) { it.copy(hiddenColumns = hidden) }
+    }
+
+    fun setTableAutoRefresh(seconds: Int) {
+        val tab = _uiState.value.activeTableTab ?: return
+        updateTableTab(tab.id) { it.copy(autoRefreshSec = seconds) }
+    }
+
+    fun setMonitorAutoRefresh(seconds: Int) {
+        _uiState.update { it.copy(monitorAutoRefreshSec = seconds) }
+    }
+
+    fun silentRefreshActiveTable() {
+        val tab = _uiState.value.activeTableTab ?: return
+        if (!tab.isLoading) loadTableTabDataOnly(tab.id)
+    }
+
+    // 1-Tap Foreign Key Jump (e.g. foreignKeyRef = "products(id)", value = "6")
+    fun jumpToForeignKey(foreignKeyRef: String, value: String) {
+        val refTableName = foreignKeyRef.substringBefore("(").trim()
+        val refColName = foreignKeyRef.substringAfter("(", "").substringBefore(")").trim()
+        if (refTableName.isBlank() || refColName.isBlank()) return
+
+        val matchedTable = _uiState.value.tables.firstOrNull {
+            it.name.equals(refTableName, ignoreCase = true)
+        } ?: TableInfo(schema = _uiState.value.selectedSchema, name = refTableName)
+
+        val existing = _uiState.value.openTabs
+            .filterIsInstance<OpenWorkspaceTab.TableTab>()
+            .firstOrNull { it.table.name.equals(matchedTable.name, ignoreCase = true) }
+
+        val targetTabId = if (existing != null) {
+            updateTableTab(existing.id) {
+                it.copy(
+                    subTab = TableSubTab.DATA,
+                    searchText = value,
+                    searchColumns = setOf(refColName),
+                    searchOperator = SearchOperator.EQUALS,
+                    filterWhere = "",
+                    pageOffset = 0
+                )
+            }
+            _uiState.update { it.copy(activeTabId = existing.id, currentTab = WorkspaceTab.DATA) }
+            existing.id
+        } else {
+            val newTab = OpenWorkspaceTab.TableTab(
+                table = matchedTable,
+                subTab = TableSubTab.DATA,
+                pageSize = _uiState.value.settings.defaultPageSize,
+                searchText = value,
+                searchColumns = setOf(refColName),
+                searchOperator = SearchOperator.EQUALS
+            )
+            _uiState.update {
+                it.copy(openTabs = it.openTabs + newTab, activeTabId = newTab.id, currentTab = WorkspaceTab.DATA)
+            }
+            newTab.id
+        }
+        loadTableTabAll(targetTabId)
+        showBanner("Переход по FK → $refTableName($refColName = $value)")
+    }
+
+    // Filter Presets
+    fun saveCurrentFilterPreset(title: String) {
+        val tab = _uiState.value.activeTableTab ?: return
+        val preset = SavedFilterPreset(
+            tableName = tab.table.name,
+            title = title.ifBlank { tab.searchText.ifBlank { tab.filterWhere.ifBlank { "Пресет" } } },
+            searchText = tab.searchText,
+            searchColumns = tab.searchColumns.toList(),
+            searchOperator = tab.searchOperator,
+            filterWhere = tab.filterWhere
+        )
+        val updated = listOf(preset) + _uiState.value.filterPresets
+        storage.saveFilterPresets(updated)
+        _uiState.update { it.copy(filterPresets = updated, statusBanner = "Пресет «${preset.title}» сохранён") }
+    }
+
+    fun applyFilterPreset(preset: SavedFilterPreset) {
+        val tab = _uiState.value.activeTableTab ?: return
+        updateTableTab(tab.id) {
+            it.copy(
+                searchText = preset.searchText,
+                searchColumns = preset.searchColumns.toSet(),
+                searchOperator = preset.searchOperator,
+                filterWhere = preset.filterWhere,
+                pageOffset = 0
+            )
+        }
+        loadTableTabDataOnly(tab.id)
+    }
+
+    fun deleteFilterPreset(presetId: String) {
+        val updated = _uiState.value.filterPresets.filterNot { it.id == presetId }
+        storage.saveFilterPresets(updated)
+        _uiState.update { it.copy(filterPresets = updated) }
+    }
+
+    // GUI ALTER TABLE (Add / Rename / Drop Column)
+    private fun quoteIdent(ident: String): String {
+        return when (_uiState.value.activeConnection?.type) {
+            DatabaseType.MYSQL, DatabaseType.MARIADB -> "`${ident.replace("`", "``")}`"
+            DatabaseType.MSSQL -> "[${ident.replace("]", "]]")}]"
+            else -> "\"${ident.replace("\"", "\"\"")}\""
+        }
+    }
+
+    private fun qualifiedActiveTable(tab: OpenWorkspaceTab.TableTab): String {
+        val type = _uiState.value.activeConnection?.type
+        val schema = tab.table.schema
+        return if (!schema.isNullOrBlank() && type != DatabaseType.SQLITE) {
+            "${quoteIdent(schema)}.${quoteIdent(tab.table.name)}"
+        } else {
+            quoteIdent(tab.table.name)
+        }
+    }
+
+    fun alterAddColumn(name: String, dataType: String, notNull: Boolean, defaultValue: String) {
+        if (_uiState.value.isReadOnly) {
+            showBanner("Режим «Только чтение» — изменение структуры заблокировано")
+            return
+        }
+        val activeSession = session ?: return
+        val tab = _uiState.value.activeTableTab ?: return
+        val nn = if (notNull) " NOT NULL" else ""
+        val def = if (defaultValue.isNotBlank()) " DEFAULT $defaultValue" else ""
+        val sql = "ALTER TABLE ${qualifiedActiveTable(tab)} ADD COLUMN ${quoteIdent(name.trim())} ${dataType.trim()}$nn$def;"
+        viewModelScope.launch {
+            val res = activeSession.executeQuery(sql)
+            if (res.isSuccess) {
+                showBanner("Колонка «${name.trim()}» добавлена")
+                loadTableTabAll(tab.id)
+            } else {
+                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка ALTER TABLE") }
+            }
+        }
+    }
+
+    fun alterRenameColumn(oldName: String, newName: String) {
+        if (_uiState.value.isReadOnly) {
+            showBanner("Режим «Только чтение» — изменение структуры заблокировано")
+            return
+        }
+        val activeSession = session ?: return
+        val tab = _uiState.value.activeTableTab ?: return
+        val sql = when (_uiState.value.activeConnection?.type) {
+            DatabaseType.MSSQL -> "EXEC sp_rename '${tab.table.name}.$oldName', '${newName.trim()}', 'COLUMN';"
+            else -> "ALTER TABLE ${qualifiedActiveTable(tab)} RENAME COLUMN ${quoteIdent(oldName)} TO ${quoteIdent(newName.trim())};"
+        }
+        viewModelScope.launch {
+            val res = activeSession.executeQuery(sql)
+            if (res.isSuccess) {
+                showBanner("Колонка переименована: $oldName → ${newName.trim()}")
+                loadTableTabAll(tab.id)
+            } else {
+                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка переименования") }
+            }
+        }
+    }
+
+    fun alterDropColumn(colName: String) {
+        if (_uiState.value.isReadOnly) {
+            showBanner("Режим «Только чтение» — удаление колонки заблокировано")
+            return
+        }
+        val activeSession = session ?: return
+        val tab = _uiState.value.activeTableTab ?: return
+        val sql = "ALTER TABLE ${qualifiedActiveTable(tab)} DROP COLUMN ${quoteIdent(colName)};"
+        viewModelScope.launch {
+            val res = activeSession.executeQuery(sql)
+            if (res.isSuccess) {
+                showBanner("Колонка «$colName» удалена")
+                loadTableTabAll(tab.id)
+            } else {
+                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка удаления колонки") }
+            }
+        }
     }
 
     fun loadServerMonitor() {

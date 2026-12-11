@@ -48,7 +48,8 @@ class MainActivity : FragmentActivity() {
 
             DroidBeaverTheme(
                 themeMode = state.settings.themeMode,
-                accentPreset = state.settings.accentPreset
+                accentPreset = state.settings.accentPreset,
+                language = state.settings.language
             ) {
                 when {
                     state.isAppLocked -> LockScreen(

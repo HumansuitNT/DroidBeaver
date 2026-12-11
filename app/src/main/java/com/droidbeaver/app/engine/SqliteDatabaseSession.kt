@@ -486,6 +486,12 @@ class SqliteDatabaseSession(
                     if (value == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, value.toString())
                 }
                 stmt.executeUpdateDelete()
+            } catch (e: android.database.sqlite.SQLiteConstraintException) {
+                val msg = e.message.orEmpty()
+                if (msg.contains("FOREIGN KEY", ignoreCase = true) || msg.contains("787")) {
+                    throw IllegalStateException("Нарушение внешнего ключа (FK): значение «${newValue ?: "NULL"}» отсутствует в связанной таблице для колонки $column.")
+                }
+                throw e
             } finally {
                 stmt.close()
             }
