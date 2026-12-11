@@ -381,10 +381,53 @@ fun SettingsScreen(
                     }
                 }
                 Text(
-                    "DroidBeaver Pro v${AppUpdater.CURRENT_VERSION} • Kotlin + Jetpack Compose",
+                    "DroidBeaver Pro v${AppUpdater.getInstalledVersionName(context)} • Kotlin + Jetpack Compose",
                     color = IdeColors.OnSurfaceMuted,
                     fontSize = 11.sp
                 )
+                state.updateCheckMessage?.let { msg ->
+                    val color = when {
+                        state.isCheckingUpdate -> IdeColors.OnSurfaceMuted
+                        state.updateCheckIsError -> IdeColors.Error
+                        state.availableUpdate != null -> IdeColors.Primary
+                        else -> IdeColors.Success
+                    }
+                    Surface(
+                        color = color.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = msg,
+                            color = color,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        state.statusBanner?.let { banner ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Snackbar(
+                    modifier = Modifier.padding(12.dp),
+                    containerColor = IdeColors.SurfaceVariant,
+                    contentColor = IdeColors.OnSurface,
+                    action = {
+                        TextButton(onClick = { viewModel.clearBanner() }) {
+                            Text("OK", color = IdeColors.Primary)
+                        }
+                    }
+                ) {
+                    Text(banner, fontSize = 12.sp)
+                }
             }
         }
     }

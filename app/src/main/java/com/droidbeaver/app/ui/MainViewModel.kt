@@ -109,6 +109,8 @@ data class AppUiState(
     val availableUpdate: AppUpdateInfo? = null,
     val updateDownloadProgress: Int? = null,
     val isCheckingUpdate: Boolean = false,
+    val updateCheckMessage: String? = null,
+    val updateCheckIsError: Boolean = false,
     val connections: List<ConnectionConfig> = emptyList(),
     val activeConnection: ConnectionConfig? = null,
     val isConnecting: Boolean = false,
@@ -265,21 +267,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkForUpdates(manual: Boolean = false) {
         viewModelScope.launch {
-            if (manual) _uiState.update { it.copy(isCheckingUpdate = true) }
+            val installedVer = AppUpdater.getInstalledVersionName(getApplication())
+            if (manual) {
+                _uiState.update {
+                    it.copy(
+                        isCheckingUpdate = true,
+                        updateCheckMessage = "Проверка обновлений на GitHub...",
+                        updateCheckIsError = false
+                    )
+                }
+            }
             val res = AppUpdater.checkForUpdate(getApplication(), storage.getLastInstalledReleaseTag())
             res.onSuccess { info ->
+                val msg = when {
+                    info != null -> "⬆ Найдено обновление: ${info.tagName}"
+                    manual -> "✓ Обновлений не найдено (у вас последняя версия v$installedVer)"
+                    else -> _uiState.value.updateCheckMessage
+                }
                 _uiState.update {
                     it.copy(
                         isCheckingUpdate = false,
                         availableUpdate = info,
-                        statusBanner = if (manual && info == null) "У вас установлена последняя версия (v${AppUpdater.CURRENT_VERSION})" else it.statusBanner
+                        updateCheckMessage = msg,
+                        updateCheckIsError = false
                     )
                 }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
                         isCheckingUpdate = false,
-                        statusBanner = if (manual) "Ошибка проверки обновлений: ${err.localizedMessage}" else it.statusBanner
+                        updateCheckMessage = if (manual) "✕ Ошибка проверки: ${err.localizedMessage ?: "нет связи с GitHub"}" else it.updateCheckMessage,
+                        updateCheckIsError = manual
                     )
                 }
             }
