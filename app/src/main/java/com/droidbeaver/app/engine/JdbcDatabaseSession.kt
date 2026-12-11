@@ -66,6 +66,7 @@ class JdbcDatabaseSession(
                 "jdbc:mysql://$effectiveHost:$effectivePort$dbPart" +
                     "?connectTimeout=${connectTimeoutSec * 1000}&socketTimeout=${queryTimeoutSec * 1000}&useUnicode=true&characterEncoding=UTF-8" +
                     "&zeroDateTimeBehavior=convertToNull&autoReconnect=true&tinyInt1isBit=false" +
+                    "&useTimezone=true&serverTimezone=UTC&useLegacyDatetimeCode=false&useServerPrepStmts=false" +
                     "&allowPublicKeyRetrieval=true$sslParam"
             }
             DatabaseType.MSSQL -> {

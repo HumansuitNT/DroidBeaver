@@ -472,12 +472,18 @@ private fun ConnectionEditorDialog(
         },
         text = {
             val str = L10n
+            val dialogScroll = rememberScrollState()
             var uriInput by remember { mutableStateOf("") }
+            LaunchedEffect(testMessage, testing) {
+                if (testMessage != null || testing) {
+                    dialogScroll.animateScrollTo(dialogScroll.maxValue)
+                }
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(dialogScroll),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // Quick Connection URI Parser (from .env / Supabase / Railway / Render)
@@ -727,6 +733,25 @@ private fun ConnectionEditorDialog(
                     }
                 }
 
+                testMessage?.let { msg ->
+                    val color = if (testSuccess) IdeColors.Success else IdeColors.Error
+                    Surface(
+                        color = color.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                    ) {
+                        Text(
+                            text = msg,
+                            color = color,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
@@ -734,32 +759,41 @@ private fun ConnectionEditorDialog(
                     OutlinedButton(
                         enabled = !testing,
                         onClick = {
+                            if (type != DatabaseType.SQLITE && host.isBlank()) {
+                                testSuccess = false
+                                testMessage = "Укажите хост / IP сервера"
+                                return@OutlinedButton
+                            }
                             testing = true
-                            testMessage = null
+                            testMessage = "Подключение к ${if (type == DatabaseType.SQLITE) filePath.substringAfterLast('/') else "$host:$port"}..."
+                            testSuccess = true
                             viewModel.testConnection(buildConfig()) { res ->
                                 testing = false
                                 res.onSuccess { version ->
                                     testSuccess = true
-                                    testMessage = "OK: $version"
+                                    testMessage = "✓ Успешно: $version"
                                 }.onFailure { err ->
                                     testSuccess = false
-                                    val msg = err.localizedMessage ?: err.cause?.localizedMessage ?: "Ошибка подключения"
-                                    testMessage = "${err::class.java.simpleName}: $msg"
+                                    val msg = err.localizedMessage ?: "Ошибка подключения"
+                                    val cause = err.cause?.localizedMessage
+                                    val extra = if (!cause.isNullOrBlank() && cause != msg) "\nПричина: $cause" else ""
+                                    testMessage = "✕ ${err::class.java.simpleName}: $msg$extra"
                                 }
                             }
-                        }
+                        },
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (testing) "Проверка..." else "Тест подключения")
+                        if (testing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(str.testing)
+                        } else {
+                            Text(str.testConnection)
+                        }
                     }
-                }
-
-                testMessage?.let { msg ->
-                    Text(
-                        text = msg,
-                        color = if (testSuccess) IdeColors.Success else IdeColors.Error,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
                 }
             }
         },

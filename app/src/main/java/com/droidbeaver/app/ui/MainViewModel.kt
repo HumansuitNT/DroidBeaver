@@ -374,7 +374,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testConnection(config: ConnectionConfig, onResult: (Result<String>) -> Unit) {
         viewModelScope.launch {
-            onResult(SessionFactory.create(config).testConnection())
+            val s = _uiState.value.settings
+            val tempSession = SessionFactory.create(config).also {
+                it.applyRuntimeSettings(s.connectTimeoutSec, s.queryTimeoutSec, s.sqlMaxRows)
+            }
+            onResult(tempSession.testConnection())
         }
     }
 
@@ -426,8 +430,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val detailed = buildString {
                     if (ex != null) {
                         append(ex::class.java.simpleName)
-                        val msg = ex.localizedMessage ?: ex.cause?.localizedMessage
+                        val msg = ex.localizedMessage
+                        val causeMsg = ex.cause?.localizedMessage
                         if (!msg.isNullOrBlank()) append(": ").append(msg)
+                        if (!causeMsg.isNullOrBlank() && causeMsg != msg) append("\nПричина: ").append(causeMsg)
                     } else {
                         append("Ошибка подключения")
                     }
