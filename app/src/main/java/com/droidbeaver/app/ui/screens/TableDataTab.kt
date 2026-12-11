@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,10 +27,12 @@ import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.ViewColumn
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -47,6 +50,8 @@ import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.data.ExportFormat
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
+import com.droidbeaver.app.model.DatabaseType
+import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.TableType
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.MainViewModel
@@ -86,6 +91,7 @@ fun TableDataTab(
     var showSelectedExportMenu by remember { mutableStateOf(false) }
     var showPageSizeMenu by remember { mutableStateOf(false) }
     var showSearchColsDialog by remember { mutableStateOf(false) }
+    var showHideColsDialog by remember { mutableStateOf(false) }
 
     var editingCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var inspectingRowIndex by remember { mutableStateOf<Int?>(null) }
@@ -127,13 +133,36 @@ fun TableDataTab(
             )
             if (tab.subTab == TableSubTab.DATA && tab.data != null) {
                 IconButton(
+                    onClick = { viewModel.toggleFreezeFirstColumn() },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        Icons.Default.PushPin,
+                        contentDescription = "Закрепить 1-ю колонку",
+                        tint = if (tab.freezeFirstColumn) IdeColors.Primary else IdeColors.OnSurfaceMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { showHideColsDialog = true },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        Icons.Default.VisibilityOff,
+                        contentDescription = "Скрыть колонки",
+                        tint = if (tab.hiddenColumns.isNotEmpty()) IdeColors.Warning else IdeColors.OnSurfaceMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
                     onClick = { viewModel.toggleMultiSelectMode() },
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
                         Icons.Default.CheckBox,
                         contentDescription = "Массовый выбор",
-                        tint = if (tab.multiSelectMode) IdeColors.Primary else IdeColors.OnSurfaceMuted
+                        tint = if (tab.multiSelectMode) IdeColors.Primary else IdeColors.OnSurfaceMuted,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -325,26 +354,44 @@ fun TableDataTab(
                     }
                 }
 
-                if (tab.searchColumns.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(IdeColors.SurfaceVariant)
-                            .padding(start = 10.dp, end = 10.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Поиск только по: ${tab.searchColumns.joinToString(", ")}",
-                            color = IdeColors.Primary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "Сбросить",
-                            color = IdeColors.OnSurfaceMuted,
-                            fontSize = 11.sp,
-                            modifier = Modifier.clickable { viewModel.setSearchColumns(emptySet()) }
+                // Quick 1-tap Column + Operator Search strip (e.g. search purely by id or nickname!)
+                val quickCols = remember(tab.columns, tab.data) {
+                    tab.columns.map { it.name }.ifEmpty { tab.data?.columns.orEmpty() }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(IdeColors.SurfaceVariant)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Operator selector chip (cycles Contains -> Equals -> Starts With)
+                    AssistChip(
+                        onClick = {
+                            val ops = SearchOperator.entries
+                            val next = ops[(tab.searchOperator.ordinal + 1) % ops.size]
+                            viewModel.setSearchOperator(next)
+                        },
+                        label = { Text(tab.searchOperator.labelRu, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+                    )
+
+                    FilterChip(
+                        selected = tab.searchColumns.isEmpty(),
+                        onClick = { viewModel.setSearchColumns(emptySet()) },
+                        label = { Text("Все", fontSize = 11.sp) }
+                    )
+                    quickCols.take(12).forEach { col ->
+                        val isOnlyThis = tab.searchColumns.size == 1 && col in tab.searchColumns
+                        val isIncluded = col in tab.searchColumns
+                        FilterChip(
+                            selected = isIncluded,
+                            onClick = {
+                                if (isOnlyThis) viewModel.setSearchColumns(emptySet())
+                                else viewModel.setSearchColumns(setOf(col))
+                            },
+                            label = { Text(col, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
                         )
                     }
                 }
@@ -393,8 +440,12 @@ fun TableDataTab(
                         editable = isEditable,
                         multiSelectMode = tab.multiSelectMode,
                         selectedRowIndices = tab.selectedRowIndices,
+                        freezeFirstColumn = tab.freezeFirstColumn,
+                        hiddenColumns = tab.hiddenColumns,
+                        rowDensity = state.settings.rowDensity,
+                        nullDisplayText = state.settings.nullDisplayText,
                         rowNumberOffset = tab.pageOffset,
-                        fontSizeSp = state.settings.fontSizeSp,
+                        fontSizeSp = state.settings.tableFontSizeSp,
                         onHeaderClick = { col -> viewModel.toggleSort(col) },
                         onHeaderLongClick = { col ->
                             columnStatsLoading = col
@@ -566,8 +617,8 @@ fun TableDataTab(
                         Text(
                             text = SqlHighlighter.highlight(tab.ddl),
                             fontFamily = FontFamily.Monospace,
-                            fontSize = state.settings.fontSizeSp.sp,
-                            lineHeight = (state.settings.fontSizeSp + 7).sp
+                            fontSize = state.settings.sqlFontSizeSp.sp,
+                            lineHeight = (state.settings.sqlFontSizeSp + 7).sp
                         )
                     }
                 }
@@ -911,11 +962,68 @@ fun TableDataTab(
         )
     }
 
+    // Hide/Show Columns Dialog
+    if (showHideColsDialog) {
+        val availableCols = tab.columns.map { it.name }.ifEmpty { tab.data?.columns.orEmpty() }
+        var draftHidden by remember(tab.id, tab.hiddenColumns) { mutableStateOf(tab.hiddenColumns) }
+        AlertDialog(
+            onDismissRequest = { showHideColsDialog = false },
+            containerColor = IdeColors.Surface,
+            title = { Text("Видимость колонок", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    TextButton(onClick = { draftHidden = emptySet() }) {
+                        Text("Показать все колонки", fontSize = 12.sp)
+                    }
+                    availableCols.forEach { col ->
+                        val visible = col !in draftHidden
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    draftHidden = if (visible) draftHidden + col else draftHidden - col
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = visible,
+                                onCheckedChange = { show ->
+                                    draftHidden = if (show) draftHidden - col else draftHidden + col
+                                }
+                            )
+                            Text(col, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = IdeColors.OnSurface)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.setHiddenColumns(draftHidden)
+                        showHideColsDialog = false
+                    }
+                ) { Text("Применить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showHideColsDialog = false }) { Text("Отмена") }
+            }
+        )
+    }
+
     // 3-Step Delete Single Row Confirmation
+    val isLocalSqlite = state.activeConnection?.type == DatabaseType.SQLITE
     deletingRowIndex?.let { rowIdx ->
         TripleConfirmDeleteDialog(
             title = "Удалить строку #${tab.pageOffset + rowIdx + 1}",
             description = "Запись #${tab.pageOffset + rowIdx + 1} будет удалена из таблицы «${table.name}» (после удаления доступен откат ↩).",
+            confirmMode = state.settings.deleteConfirmMode,
+            allowSkipForLocal = isLocalSqlite,
             onConfirmFinal = {
                 viewModel.deleteRow(rowIdx)
                 deletingRowIndex = null
@@ -929,6 +1037,8 @@ fun TableDataTab(
         TripleConfirmDeleteDialog(
             title = "Удалить ${tab.selectedRowIndices.size} строк",
             description = "Выбранные ${tab.selectedRowIndices.size} записей будут удалены из таблицы «${table.name}» (после удаления доступен откат ↩).",
+            confirmMode = state.settings.deleteConfirmMode,
+            allowSkipForLocal = isLocalSqlite,
             onConfirmFinal = {
                 showBulkDeleteConfirm = false
                 viewModel.deleteSelectedRows()

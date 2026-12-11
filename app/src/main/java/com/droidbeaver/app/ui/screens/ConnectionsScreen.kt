@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -101,10 +103,10 @@ fun ConnectionsScreen(
                             tint = if (state.settings.lockEnabled) IdeColors.Success else IdeColors.OnSurfaceMuted
                         )
                     }
-                    IconButton(onClick = { viewModel.toggleDarkTheme() }) {
+                    IconButton(onClick = { viewModel.openSettings() }) {
                         Icon(
-                            imageVector = if (state.settings.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Сменить тему",
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Настройки",
                             tint = IdeColors.OnSurface
                         )
                     }
@@ -475,7 +477,9 @@ private fun ConnectionEditorDialog(
             ) {
                 Text("Драйвер СУБД", fontSize = 12.sp, color = IdeColors.OnSurfaceMuted)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     DatabaseType.entries.forEach { dbType ->
@@ -486,8 +490,7 @@ private fun ConnectionEditorDialog(
                                 if (dbType.defaultPort > 0) port = dbType.defaultPort.toString()
                                 testMessage = null
                             },
-                            label = { Text(dbType.shortLabel, fontSize = 11.sp) },
-                            modifier = Modifier.weight(1f)
+                            label = { Text(dbType.shortLabel, fontSize = 11.sp) }
                         )
                     }
                 }

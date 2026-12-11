@@ -11,7 +11,9 @@ enum class DatabaseType(
     SQLITE("SQLite", "SQLite", 0, 0xFF4CAF50),
     POSTGRESQL("PostgreSQL", "PG", 5432, 0xFF336791),
     MYSQL("MySQL", "MySQL", 3306, 0xFF00758F),
-    MARIADB("MariaDB", "Maria", 3306, 0xFFC0765A)
+    MARIADB("MariaDB", "Maria", 3306, 0xFFC0765A),
+    MSSQL("MS SQL Server", "MSSQL", 1433, 0xFFCC2927),
+    REDIS("Redis", "Redis", 6379, 0xFFD82C20)
 }
 
 enum class EnvironmentTag(val label: String, val colorHex: Long) {
@@ -20,6 +22,42 @@ enum class EnvironmentTag(val label: String, val colorHex: Long) {
     STAGING("STAGING", 0xFFFB8C00),
     DEV("DEV", 0xFF43A047),
     LOCAL("LOCAL", 0xFF1E88E5)
+}
+
+enum class ThemeMode(val labelRu: String, val labelEn: String) {
+    DARK("Тёмная IDE", "Dark IDE"),
+    LIGHT("Светлая", "Light"),
+    SYSTEM("Как в системе", "System")
+}
+
+enum class AccentPreset(val labelRu: String, val labelEn: String, val hex: Long) {
+    BLUE("Синий", "Blue", 0xFF3574F0),
+    EMERALD("Изумруд", "Emerald", 0xFF10B981),
+    PURPLE("Фиолет", "Purple", 0xFF8B5CF6),
+    AMBER("Янтарь", "Amber", 0xFFF59E0B)
+}
+
+enum class RowDensity(val labelRu: String, val labelEn: String, val extraPaddingDp: Float) {
+    COMPACT("Компакт", "Compact", 4f),
+    NORMAL("Обычная", "Normal", 10f),
+    COMFORTABLE("Свободная", "Comfortable", 18f)
+}
+
+enum class DeleteConfirmMode(val labelRu: String, val labelEn: String) {
+    TRIPLE("Тройное (3 шага)", "Triple (3 steps)"),
+    SINGLE("Одиночное (1 шаг)", "Single (1 step)"),
+    OFF("Выкл (только SQLite)", "Off (SQLite only)")
+}
+
+enum class AppLanguage(val label: String) {
+    RU("Русский"),
+    EN("English")
+}
+
+enum class SearchOperator(val labelRu: String, val labelEn: String) {
+    CONTAINS("Содержит", "Contains"),
+    EQUALS("Равно (=)", "Equals (=)"),
+    STARTS_WITH("Начинается", "Starts with")
 }
 
 data class ConnectionConfig(
@@ -33,10 +71,8 @@ data class ConnectionConfig(
     val password: String = "",
     val filePath: String = "",
     val useSsl: Boolean = false,
-    // Protection & visual tag
     val readOnly: Boolean = false,
     val envTag: EnvironmentTag = EnvironmentTag.NONE,
-    // SSH Tunnel
     val useSsh: Boolean = false,
     val sshHost: String = "",
     val sshPort: Int = 22,
@@ -123,10 +159,25 @@ data class SavedScript(
 )
 
 data class AppSettings(
-    val darkTheme: Boolean = true,
-    val fontSizeSp: Int = 12,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val accentPreset: AccentPreset = AccentPreset.BLUE,
+    val language: AppLanguage = AppLanguage.RU,
+    val tableFontSizeSp: Int = 12,
+    val sqlFontSizeSp: Int = 13,
+    val rowDensity: RowDensity = RowDensity.NORMAL,
+    val highRefreshRate: Boolean = true,
+    val defaultPageSize: Int = 100,
+    val nullDisplayText: String = "NULL",
+    val deleteConfirmMode: DeleteConfirmMode = DeleteConfirmMode.TRIPLE,
+    val connectTimeoutSec: Int = 10,
+    val queryTimeoutSec: Int = 45,
+    val sqlMaxRows: Int = 1000,
+    val sqlAutocomplete: Boolean = true,
+    val historyLimit: Int = 100,
     val lockEnabled: Boolean = false,
-    val pinCode: String = ""
+    val pinCode: String = "",
+    val autoLockSeconds: Int = 60,
+    val autoCheckUpdates: Boolean = true
 )
 
 data class ErTableNode(
@@ -156,4 +207,44 @@ data class AuditLogEntry(
     val oldRowValues: Map<String, String?> = emptyMap(),
     val newValues: Map<String, String?> = emptyMap(),
     val reverted: Boolean = false
+)
+
+data class ServerProcessInfo(
+    val id: String,
+    val user: String,
+    val host: String,
+    val db: String,
+    val state: String,
+    val timeSec: String,
+    val query: String
+)
+
+data class TableSizeInfo(
+    val tableName: String,
+    val sizeMb: Double,
+    val rowCount: Long?
+)
+
+data class ServerMonitorData(
+    val serverInfo: String,
+    val totalSizeMb: Double?,
+    val processes: List<ServerProcessInfo>,
+    val largestTables: List<TableSizeInfo>
+)
+
+data class AppUpdateInfo(
+    val tagName: String,
+    val releaseName: String,
+    val body: String,
+    val apkDownloadUrl: String,
+    val publishedAt: String
+)
+
+data class SchemaDiffResult(
+    val sourceTable: String,
+    val targetTable: String,
+    val missingInTarget: List<ColumnInfo>,
+    val extraInTarget: List<ColumnInfo>,
+    val typeMismatches: List<Triple<String, String, String>>,
+    val alterSql: String
 )

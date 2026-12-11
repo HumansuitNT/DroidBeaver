@@ -245,7 +245,7 @@ fun SqlEditorTab(
         }
 
         // Autocomplete bar
-        if (suggestions.isNotEmpty()) {
+        if (state.settings.sqlAutocomplete && suggestions.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -327,7 +327,7 @@ fun SqlEditorTab(
                     text = "-- Введите один или несколько SQL-запросов через ;\n-- Выделите часть текста, чтобы выполнить только её",
                     color = IdeColors.SqlComment,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = state.settings.fontSizeSp.sp
+                    fontSize = state.settings.sqlFontSizeSp.sp
                 )
             }
             BasicTextField(
@@ -339,8 +339,8 @@ fun SqlEditorTab(
                 textStyle = TextStyle(
                     color = IdeColors.OnSurface,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = state.settings.fontSizeSp.sp,
-                    lineHeight = (state.settings.fontSizeSp + 6).sp
+                    fontSize = state.settings.sqlFontSizeSp.sp,
+                    lineHeight = (state.settings.sqlFontSizeSp + 6).sp
                 ),
                 cursorBrush = SolidColor(IdeColors.Primary),
                 visualTransformation = SqlHighlighter.visualTransformation,
@@ -424,7 +424,9 @@ fun SqlEditorTab(
                     DatabaseDataGrid(
                         result = result,
                         editable = false,
-                        fontSizeSp = state.settings.fontSizeSp,
+                        rowDensity = state.settings.rowDensity,
+                        nullDisplayText = state.settings.nullDisplayText,
+                        fontSizeSp = state.settings.tableFontSizeSp,
                         onCellClick = { r, c ->
                             val col = result.columns.getOrNull(c) ?: "value"
                             val valStr = result.rows.getOrNull(r)?.getOrNull(c)
@@ -480,6 +482,7 @@ fun SqlEditorTab(
         TripleConfirmDeleteDialog(
             title = "Опасный SQL-запрос",
             description = "Запрос содержит DELETE / DROP / TRUNCATE:\n\n${sql.take(180)}",
+            confirmMode = state.settings.deleteConfirmMode,
             onConfirmFinal = {
                 pendingDestructiveSql = null
                 viewModel.executeSql(sql)

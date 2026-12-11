@@ -1,0 +1,214 @@
+package com.droidbeaver.app.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.droidbeaver.app.model.ServerProcessInfo
+import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
+import com.droidbeaver.app.ui.theme.IdeColors
+
+@Composable
+fun ServerMonitorTab(
+    state: AppUiState,
+    viewModel: MainViewModel
+) {
+    var killCandidate by remember { mutableStateOf<ServerProcessInfo?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(IdeColors.Background)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(IdeColors.Surface)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Memory, contentDescription = null, tint = IdeColors.Primary, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Монитор сервера",
+                color = IdeColors.OnSurface,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = { viewModel.loadServerMonitor() }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Refresh, contentDescription = "Обновить", tint = IdeColors.OnSurface)
+            }
+        }
+
+        if (state.isLoadingMonitor) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = IdeColors.Primary)
+        }
+
+        val monitor = state.serverMonitor
+        if (monitor == null && !state.isLoadingMonitor) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Button(onClick = { viewModel.loadServerMonitor() }) {
+                    Text("Загрузить состояние сервера")
+                }
+            }
+        } else if (monitor != null) {
+            LazyColumn(
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Summary Card
+                item {
+                    Surface(
+                        color = IdeColors.Surface,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(10.dp))
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(monitor.serverInfo, color = IdeColors.OnSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            monitor.totalSizeMb?.let { mb ->
+                                val sizeText = if (mb >= 1024.0) String.format("%.2f ГБ", mb / 1024.0) else String.format("%.2f МБ", mb)
+                                Text("Общий размер БД / памяти: $sizeText", color = IdeColors.Success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Text(
+                                "Активных процессов: ${monitor.processes.size} • Таблиц в топе: ${monitor.largestTables.size}",
+                                color = IdeColors.OnSurfaceMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+
+                // Active Processes
+                if (monitor.processes.isNotEmpty()) {
+                    item {
+                        Text(
+                            "АКТИВНЫЕ ПРОЦЕССЫ (${monitor.processes.size})",
+                            color = IdeColors.OnSurfaceMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    items(monitor.processes, key = { "P_${it.id}_${it.host}" }) { proc ->
+                        Surface(
+                            color = IdeColors.Surface,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "#${proc.id} • ${proc.user}@${proc.host} • ${proc.timeSec}s [${proc.state}]",
+                                        color = IdeColors.Primary,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (proc.db.isNotBlank()) {
+                                        Text("DB: ${proc.db}", color = IdeColors.OnSurfaceMuted, fontSize = 10.sp)
+                                    }
+                                    if (proc.query.isNotBlank()) {
+                                        Text(
+                                            proc.query,
+                                            color = IdeColors.OnSurface,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (!state.isReadOnly && proc.id.isNotBlank()) {
+                                    FilledTonalIconButton(
+                                        onClick = { killCandidate = proc },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "KILL", tint = IdeColors.Error, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Top Largest Tables
+                if (monitor.largestTables.isNotEmpty()) {
+                    item {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "САМЫЕ ТЯЖЁЛЫЕ ТАБЛИЦЫ (${monitor.largestTables.size})",
+                            color = IdeColors.OnSurfaceMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    items(monitor.largestTables) { tbl ->
+                        Surface(
+                            color = IdeColors.Surface,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Storage, contentDescription = null, tint = IdeColors.Warning, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(tbl.tableName, color = IdeColors.OnSurface, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    tbl.rowCount?.let { r ->
+                                        Text("~$r строк", color = IdeColors.OnSurfaceMuted, fontSize = 10.sp)
+                                    }
+                                }
+                                if (tbl.sizeMb > 0.0) {
+                                    val lbl = if (tbl.sizeMb >= 1024.0) String.format("%.2f ГБ", tbl.sizeMb / 1024.0) else String.format("%.2f МБ", tbl.sizeMb)
+                                    Text(lbl, color = IdeColors.Primary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    killCandidate?.let { proc ->
+        TripleConfirmDeleteDialog(
+            title = "Завершить процесс #${proc.id} (KILL)",
+            description = "Вы уверены, что хотите принудительно убить процесс #${proc.id} (${proc.user})?\n\n${proc.query.take(120)}",
+            confirmMode = state.settings.deleteConfirmMode,
+            onConfirmFinal = {
+                viewModel.killServerProcess(proc.id)
+                killCandidate = null
+            },
+            onDismiss = { killCandidate = null }
+        )
+    }
+}

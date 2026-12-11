@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.*
@@ -51,12 +52,11 @@ fun WorkspaceScreen(
     viewModel: MainViewModel
 ) {
     val active = state.activeConnection ?: return
-    var showSettingsDialog by remember { mutableStateOf(false) }
     var showAuditDialog by remember { mutableStateOf(false) }
 
     BackHandler(enabled = true) {
         when (state.currentTab) {
-            WorkspaceTab.DATA, WorkspaceTab.SQL, WorkspaceTab.ER_DIAGRAM ->
+            WorkspaceTab.DATA, WorkspaceTab.SQL, WorkspaceTab.ER_DIAGRAM, WorkspaceTab.MONITOR ->
                 viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR)
             WorkspaceTab.NAVIGATOR -> viewModel.disconnect()
         }
@@ -159,7 +159,7 @@ fun WorkspaceScreen(
                                 tint = if (state.auditLog.isNotEmpty()) IdeColors.Primary else IdeColors.OnSurfaceMuted
                             )
                         }
-                        IconButton(onClick = { showSettingsDialog = true }) {
+                        IconButton(onClick = { viewModel.openSettings() }) {
                             Icon(Icons.Default.Settings, contentDescription = "Настройки", tint = IdeColors.OnSurface)
                         }
                     }
@@ -277,7 +277,13 @@ fun WorkspaceScreen(
                     selected = state.currentTab == WorkspaceTab.ER_DIAGRAM,
                     onClick = { viewModel.selectWorkspaceSection(WorkspaceTab.ER_DIAGRAM) },
                     icon = { Icon(Icons.Default.Hub, contentDescription = null) },
-                    label = { Text("ER-схема", fontSize = 10.sp) }
+                    label = { Text("ER", fontSize = 10.sp) }
+                )
+                NavigationBarItem(
+                    selected = state.currentTab == WorkspaceTab.MONITOR,
+                    onClick = { viewModel.selectWorkspaceSection(WorkspaceTab.MONITOR) },
+                    icon = { Icon(Icons.Default.Memory, contentDescription = null) },
+                    label = { Text("Монитор", fontSize = 10.sp) }
                 )
             }
         }
@@ -292,6 +298,7 @@ fun WorkspaceScreen(
                 WorkspaceTab.DATA -> TableDataTab(state = state, viewModel = viewModel)
                 WorkspaceTab.SQL -> SqlEditorTab(state = state, viewModel = viewModel)
                 WorkspaceTab.ER_DIAGRAM -> ErDiagramTab(state = state, viewModel = viewModel)
+                WorkspaceTab.MONITOR -> ServerMonitorTab(state = state, viewModel = viewModel)
             }
 
             state.statusBanner?.let { banner ->
@@ -392,45 +399,6 @@ fun WorkspaceScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showAuditDialog = false }) { Text("Закрыть") }
-            }
-        )
-    }
-
-    if (showSettingsDialog) {
-        AlertDialog(
-            onDismissRequest = { showSettingsDialog = false },
-            containerColor = IdeColors.Surface,
-            title = { Text("Настройки интерфейса", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Тёмная тема IDE", modifier = Modifier.weight(1f), color = IdeColors.OnSurface)
-                        Switch(
-                            checked = state.settings.darkTheme,
-                            onCheckedChange = { viewModel.toggleDarkTheme() }
-                        )
-                    }
-                    Text(
-                        "Размер шрифта таблицы и SQL: ${state.settings.fontSizeSp} sp",
-                        color = IdeColors.OnSurface,
-                        fontSize = 13.sp
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(10, 12, 14, 16).forEach { sp ->
-                            FilterChip(
-                                selected = state.settings.fontSizeSp == sp,
-                                onClick = { viewModel.setFontSize(sp) },
-                                label = { Text("${sp}sp", fontSize = 12.sp) }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSettingsDialog = false }) { Text("Готово") }
             }
         )
     }

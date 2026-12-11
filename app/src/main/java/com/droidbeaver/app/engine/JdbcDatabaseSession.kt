@@ -6,7 +6,11 @@ import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.IndexInfo
 import com.droidbeaver.app.model.QueryResult
+import com.droidbeaver.app.model.SearchOperator
+import com.droidbeaver.app.model.ServerMonitorData
+import com.droidbeaver.app.model.ServerProcessInfo
 import com.droidbeaver.app.model.TableInfo
+import com.droidbeaver.app.model.TableSizeInfo
 import com.droidbeaver.app.model.TableType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,9 +28,19 @@ class JdbcDatabaseSession(
     private val sshTunnel = SshTunnelManager()
     @Volatile
     private var activeStatement: java.sql.Statement? = null
+    private var connectTimeoutSec: Int = 10
+    private var queryTimeoutSec: Int = 45
+    private var sqlMaxRows: Int = 1000
+
+    override fun applyRuntimeSettings(connectTimeoutSec: Int, queryTimeoutSec: Int, maxRows: Int) {
+        this.connectTimeoutSec = connectTimeoutSec.coerceIn(3, 60)
+        this.queryTimeoutSec = queryTimeoutSec.coerceIn(5, 300)
+        this.sqlMaxRows = maxRows.coerceIn(100, 10000)
+    }
 
     private fun quote(identifier: String): String = when (config.type) {
         DatabaseType.POSTGRESQL -> "\"${identifier.replace("\"", "\"\"")}\""
+        DatabaseType.MSSQL -> "[${identifier.replace("]", "]]")}]"
         else -> "`${identifier.replace("`", "``")}`"
     }
 
@@ -40,7 +54,7 @@ class JdbcDatabaseSession(
             DatabaseType.POSTGRESQL -> {
                 val base = "jdbc:postgresql://$effectiveHost:$effectivePort/${dbName.ifBlank { "postgres" }}"
                 val ssl = if (config.useSsl) "&sslmode=require" else ""
-                "$base?connectTimeout=8&socketTimeout=30&stringtype=unspecified$ssl"
+                "$base?connectTimeout=$connectTimeoutSec&socketTimeout=$queryTimeoutSec&stringtype=unspecified$ssl"
             }
             DatabaseType.MYSQL, DatabaseType.MARIADB -> {
                 val dbPart = if (dbName.isNotBlank()) "/$dbName" else ""
@@ -50,11 +64,16 @@ class JdbcDatabaseSession(
                     "&useSSL=false"
                 }
                 "jdbc:mysql://$effectiveHost:$effectivePort$dbPart" +
-                    "?connectTimeout=8000&socketTimeout=30000&useUnicode=true&characterEncoding=UTF-8" +
+                    "?connectTimeout=${connectTimeoutSec * 1000}&socketTimeout=${queryTimeoutSec * 1000}&useUnicode=true&characterEncoding=UTF-8" +
                     "&zeroDateTimeBehavior=convertToNull&autoReconnect=true&tinyInt1isBit=false" +
                     "&allowPublicKeyRetrieval=true$sslParam"
             }
-            DatabaseType.SQLITE -> error("Use SqliteDatabaseSession for SQLite")
+            DatabaseType.MSSQL -> {
+                val dbPart = if (dbName.isNotBlank()) "/$dbName" else ""
+                val sslParam = if (config.useSsl) ";ssl=require" else ""
+                "jdbc:jtds:sqlserver://$effectiveHost:$effectivePort$dbPart;loginTimeout=$connectTimeoutSec;socketTimeout=$queryTimeoutSec$sslParam"
+            }
+            DatabaseType.SQLITE, DatabaseType.REDIS -> error("Not JDBC")
         }
     }
 
@@ -84,7 +103,12 @@ class JdbcDatabaseSession(
                 driver.connect(url, props)
                     ?: throw IllegalStateException("MySQL драйвер не смог установить соединение")
             }
-            DatabaseType.SQLITE -> error("Not JDBC")
+            DatabaseType.MSSQL -> {
+                val driver = net.sourceforge.jtds.jdbc.Driver()
+                driver.connect(url, props)
+                    ?: throw IllegalStateException("MS SQL драйвер не смог установить соединение")
+            }
+            DatabaseType.SQLITE, DatabaseType.REDIS -> error("Not JDBC")
         }
     }
 
@@ -198,7 +222,14 @@ class JdbcDatabaseSession(
                     }
                     schemas.addAll(found)
                 }
-                DatabaseType.SQLITE -> schemas.add("main")
+                DatabaseType.MSSQL -> {
+                    conn.createStatement().use { st ->
+                        st.executeQuery("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME NOT IN ('INFORMATION_SCHEMA','sys') ORDER BY CASE WHEN SCHEMA_NAME='dbo' THEN 0 ELSE 1 END, SCHEMA_NAME").use { rs ->
+                            while (rs.next()) schemas.add(rs.getString(1))
+                        }
+                    }
+                }
+                DatabaseType.SQLITE, DatabaseType.REDIS -> schemas.add("main")
             }
             schemas
         }
@@ -308,7 +339,21 @@ class JdbcDatabaseSession(
                         }
                     }
                 }
-                DatabaseType.SQLITE -> Unit
+                DatabaseType.MSSQL -> {
+                    val targetSchema = schema ?: "dbo"
+                    val sql = "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_TYPE, TABLE_NAME"
+                    conn.prepareStatement(sql).use { ps ->
+                        ps.setString(1, targetSchema)
+                        ps.executeQuery().use { rs ->
+                            while (rs.next()) {
+                                val name = rs.getString(1)
+                                val type = if (rs.getString(2).contains("VIEW", true)) TableType.VIEW else TableType.TABLE
+                                tables.add(TableInfo(schema = targetSchema, name = name, type = type))
+                            }
+                        }
+                    }
+                }
+                DatabaseType.SQLITE, DatabaseType.REDIS -> Unit
             }
             tables
         }
@@ -433,7 +478,7 @@ class JdbcDatabaseSession(
                             }
                         }
                     }
-                    DatabaseType.POSTGRESQL -> {
+                    DatabaseType.POSTGRESQL, DatabaseType.MSSQL -> {
                         val cols = getTableColumns(schema, table).getOrThrow()
                         val lines = cols.map { col ->
                             val nn = if (!col.nullable) " NOT NULL" else ""
@@ -446,7 +491,7 @@ class JdbcDatabaseSession(
                         }
                         "CREATE TABLE ${qualifiedTable(schema, table)} (\n${lines.joinToString(",\n")}\n);"
                     }
-                    DatabaseType.SQLITE -> "-- SQLite"
+                    DatabaseType.SQLITE, DatabaseType.REDIS -> "-- N/A"
                 }
             }
         }
@@ -460,7 +505,8 @@ class JdbcDatabaseSession(
         ascending: Boolean,
         filterWhere: String?,
         searchQuery: String?,
-        searchColumns: List<String>
+        searchColumns: List<String>,
+        searchOperator: SearchOperator
     ): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
             withRetryConnection { conn ->
@@ -474,12 +520,32 @@ class JdbcDatabaseSession(
 
                 val trimmedSearch = searchQuery?.trim().orEmpty()
                 if (trimmedSearch.isNotEmpty() && searchColumns.isNotEmpty()) {
-                    val pattern = "%$trimmedSearch%"
                     val orExpr = searchColumns.joinToString(" OR ") { col ->
-                        bindArgs.add(pattern)
-                        when (config.type) {
-                            DatabaseType.POSTGRESQL -> "CAST(${quote(col)} AS TEXT) ILIKE ?"
-                            else -> "LOWER(CAST(${quote(col)} AS CHAR)) LIKE LOWER(?)"
+                        when (searchOperator) {
+                            SearchOperator.CONTAINS -> {
+                                bindArgs.add("%$trimmedSearch%")
+                                when (config.type) {
+                                    DatabaseType.POSTGRESQL -> "CAST(${quote(col)} AS TEXT) ILIKE ?"
+                                    DatabaseType.MSSQL -> "CAST(${quote(col)} AS NVARCHAR(MAX)) LIKE ?"
+                                    else -> "LOWER(CAST(${quote(col)} AS CHAR)) LIKE LOWER(?)"
+                                }
+                            }
+                            SearchOperator.EQUALS -> {
+                                bindArgs.add(trimmedSearch)
+                                when (config.type) {
+                                    DatabaseType.POSTGRESQL -> "CAST(${quote(col)} AS TEXT) = ?"
+                                    DatabaseType.MSSQL -> "CAST(${quote(col)} AS NVARCHAR(MAX)) = ?"
+                                    else -> "CAST(${quote(col)} AS CHAR) = ?"
+                                }
+                            }
+                            SearchOperator.STARTS_WITH -> {
+                                bindArgs.add("$trimmedSearch%")
+                                when (config.type) {
+                                    DatabaseType.POSTGRESQL -> "CAST(${quote(col)} AS TEXT) ILIKE ?"
+                                    DatabaseType.MSSQL -> "CAST(${quote(col)} AS NVARCHAR(MAX)) LIKE ?"
+                                    else -> "LOWER(CAST(${quote(col)} AS CHAR)) LIKE LOWER(?)"
+                                }
+                            }
                         }
                     }
                     whereParts.add("($orExpr)")
@@ -487,7 +553,6 @@ class JdbcDatabaseSession(
 
                 val whereSql = if (whereParts.isNotEmpty()) " WHERE ${whereParts.joinToString(" AND ")}" else ""
 
-                // Count total matching rows across the entire table (especially useful when searching)
                 val totalCount = if (whereSql.isNotEmpty()) {
                     runCatching {
                         conn.prepareStatement("SELECT COUNT(*) FROM $qualified$whereSql").use { ps ->
@@ -495,19 +560,27 @@ class JdbcDatabaseSession(
                             ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
                         }
                     }.getOrNull()
-                } else {
-                    null
-                }
+                } else null
 
-                val sb = StringBuilder("SELECT * FROM $qualified").append(whereSql)
-                if (!orderBy.isNullOrBlank()) {
-                    sb.append(" ORDER BY ").append(quote(orderBy)).append(if (ascending) " ASC" else " DESC")
+                val sb = if (config.type == DatabaseType.MSSQL) {
+                    StringBuilder("SELECT TOP $limit * FROM $qualified").append(whereSql).apply {
+                        if (!orderBy.isNullOrBlank()) {
+                            append(" ORDER BY ").append(quote(orderBy)).append(if (ascending) " ASC" else " DESC")
+                        }
+                    }
+                } else {
+                    StringBuilder("SELECT * FROM $qualified").append(whereSql).apply {
+                        if (!orderBy.isNullOrBlank()) {
+                            append(" ORDER BY ").append(quote(orderBy)).append(if (ascending) " ASC" else " DESC")
+                        }
+                        append(" LIMIT ").append(limit).append(" OFFSET ").append(offset)
+                    }
                 }
-                sb.append(" LIMIT ").append(limit).append(" OFFSET ").append(offset)
 
                 val start = System.currentTimeMillis()
                 conn.prepareStatement(sb.toString()).use { ps ->
                     ps.maxRows = limit
+                    ps.queryTimeout = queryTimeoutSec
                     bindArgs.forEachIndexed { idx, arg -> ps.setString(idx + 1, arg) }
                     ps.executeQuery().use { rs ->
                         val elapsed = System.currentTimeMillis() - start
@@ -534,8 +607,8 @@ class JdbcDatabaseSession(
                 conn.createStatement().use { st ->
                     activeStatement = st
                     try {
-                        st.maxRows = 1000
-                        st.queryTimeout = 45
+                        st.maxRows = sqlMaxRows
+                        st.queryTimeout = queryTimeoutSec
                         val hasResultSet = st.execute(trimmed)
                         val elapsed = System.currentTimeMillis() - start
                         if (hasResultSet) {
@@ -650,6 +723,156 @@ class JdbcDatabaseSession(
                 }
             }
         }
+
+    override suspend fun getServerMonitorData(): Result<ServerMonitorData> = withContext(Dispatchers.IO) {
+        runCatching {
+            withRetryConnection { conn ->
+                val meta = conn.metaData
+                val serverInfo = "${meta.databaseProductName} ${meta.databaseProductVersion}"
+                val processes = mutableListOf<ServerProcessInfo>()
+                val largestTables = mutableListOf<TableSizeInfo>()
+                var totalSizeMb: Double? = null
+
+                when (config.type) {
+                    DatabaseType.MYSQL, DatabaseType.MARIADB -> {
+                        runCatching {
+                            conn.createStatement().use { st ->
+                                st.executeQuery("SHOW FULL PROCESSLIST").use { rs ->
+                                    while (rs.next()) {
+                                        processes.add(
+                                            ServerProcessInfo(
+                                                id = rs.getObject("Id")?.toString().orEmpty(),
+                                                user = rs.getObject("User")?.toString().orEmpty(),
+                                                host = rs.getObject("Host")?.toString().orEmpty(),
+                                                db = rs.getObject("db")?.toString().orEmpty(),
+                                                state = rs.getObject("Command")?.toString().orEmpty(),
+                                                timeSec = rs.getObject("Time")?.toString().orEmpty(),
+                                                query = rs.getObject("Info")?.toString().orEmpty()
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        runCatching {
+                            val sizeSql = """
+                                SELECT table_schema, table_name,
+                                       ROUND((data_length + index_length) / 1048576, 2) AS size_mb,
+                                       table_rows
+                                FROM information_schema.tables
+                                WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys')
+                                ORDER BY (data_length + index_length) DESC
+                                LIMIT 25
+                            """.trimIndent()
+                            var sum = 0.0
+                            conn.createStatement().use { st ->
+                                st.executeQuery(sizeSql).use { rs ->
+                                    while (rs.next()) {
+                                        val sz = rs.getDouble(3)
+                                        sum += sz
+                                        largestTables.add(
+                                            TableSizeInfo(
+                                                tableName = "${rs.getString(1)}.${rs.getString(2)}",
+                                                sizeMb = sz,
+                                                rowCount = rs.getObject(4)?.toString()?.toLongOrNull()
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            totalSizeMb = sum
+                        }
+                    }
+                    DatabaseType.POSTGRESQL -> {
+                        runCatching {
+                            val procSql = "SELECT pid, usename, COALESCE(client_addr::text,'local'), datname, COALESCE(state,''), COALESCE(EXTRACT(EPOCH FROM (now()-query_start))::int,0), COALESCE(query,'') FROM pg_stat_activity ORDER BY query_start DESC LIMIT 50"
+                            conn.createStatement().use { st ->
+                                st.executeQuery(procSql).use { rs ->
+                                    while (rs.next()) {
+                                        processes.add(
+                                            ServerProcessInfo(
+                                                id = rs.getString(1).orEmpty(),
+                                                user = rs.getString(2).orEmpty(),
+                                                host = rs.getString(3).orEmpty(),
+                                                db = rs.getString(4).orEmpty(),
+                                                state = rs.getString(5).orEmpty(),
+                                                timeSec = rs.getString(6).orEmpty(),
+                                                query = rs.getString(7).orEmpty()
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        runCatching {
+                            conn.createStatement().use { st ->
+                                st.executeQuery("SELECT pg_database_size(current_database()) / 1048576.0").use { rs ->
+                                    if (rs.next()) totalSizeMb = rs.getDouble(1)
+                                }
+                            }
+                            val tblSql = """
+                                SELECT schemaname || '.' || relname,
+                                       ROUND(pg_total_relation_size(relid) / 1048576.0, 2),
+                                       n_live_tup
+                                FROM pg_stat_user_tables
+                                ORDER BY pg_total_relation_size(relid) DESC
+                                LIMIT 25
+                            """.trimIndent()
+                            conn.createStatement().use { st ->
+                                st.executeQuery(tblSql).use { rs ->
+                                    while (rs.next()) {
+                                        largestTables.add(
+                                            TableSizeInfo(rs.getString(1), rs.getDouble(2), rs.getLong(3))
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DatabaseType.MSSQL -> {
+                        runCatching {
+                            val procSql = "SELECT session_id, login_name, COALESCE(host_name,''), DB_NAME(database_id), status, total_elapsed_time/1000, '' FROM sys.dm_exec_sessions WHERE is_user_process = 1"
+                            conn.createStatement().use { st ->
+                                st.executeQuery(procSql).use { rs ->
+                                    while (rs.next()) {
+                                        processes.add(
+                                            ServerProcessInfo(
+                                                id = rs.getString(1).orEmpty(),
+                                                user = rs.getString(2).orEmpty(),
+                                                host = rs.getString(3).orEmpty(),
+                                                db = rs.getString(4).orEmpty(),
+                                                state = rs.getString(5).orEmpty(),
+                                                timeSec = rs.getString(6).orEmpty(),
+                                                query = rs.getString(7).orEmpty()
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+                ServerMonitorData(serverInfo, totalSizeMb, processes, largestTables)
+            }
+        }
+    }
+
+    override suspend fun killProcess(processId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val numericId = processId.trim().toLongOrNull() ?: error("Некорректный ID процесса: $processId")
+            withRetryConnection { conn ->
+                val sql = when (config.type) {
+                    DatabaseType.MYSQL, DatabaseType.MARIADB -> "KILL $numericId"
+                    DatabaseType.POSTGRESQL -> "SELECT pg_terminate_backend($numericId)"
+                    DatabaseType.MSSQL -> "KILL $numericId"
+                    else -> error("Не поддерживается")
+                }
+                conn.createStatement().use { st -> st.execute(sql) }
+            }
+            Unit
+        }
+    }
 
     override suspend fun updateCell(
         schema: String?,

@@ -1,5 +1,6 @@
 package com.droidbeaver.app.ui.theme
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -7,6 +8,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import com.droidbeaver.app.model.AccentPreset
+import com.droidbeaver.app.model.ThemeMode
 
 data class IdePalette(
     val background: Color,
@@ -92,7 +95,6 @@ object IdeColors {
     val NullText: Color @Composable get() = LocalIdePalette.current.nullText
     val EditorBg: Color @Composable get() = LocalIdePalette.current.editorBg
 
-    // Static fallback constants for non-composable highlighter
     val SqlKeyword = Color(0xFFCF8E6D)
     val SqlFunction = Color(0xFF56A8F5)
     val SqlString = Color(0xFF6AAB73)
@@ -103,16 +105,28 @@ object IdeColors {
 
 @Composable
 fun DroidBeaverTheme(
-    darkTheme: Boolean = true,
+    themeMode: ThemeMode = ThemeMode.DARK,
+    accentPreset: AccentPreset = AccentPreset.BLUE,
     content: @Composable () -> Unit
 ) {
-    val palette = if (darkTheme) DarkIdePalette else LightIdePalette
+    val darkTheme = when (themeMode) {
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    val accent = Color(accentPreset.hex)
+    val base = if (darkTheme) DarkIdePalette else LightIdePalette
+    val palette = base.copy(
+        primary = accent,
+        primaryContainer = accent.copy(alpha = if (darkTheme) 0.28f else 0.16f)
+    )
+
     val colorScheme = if (darkTheme) {
         darkColorScheme(
             primary = palette.primary,
             onPrimary = Color.White,
             primaryContainer = palette.primaryContainer,
-            onPrimaryContainer = Color(0xFFD6E4FF),
+            onPrimaryContainer = Color(0xFFE6EEFF),
             secondary = palette.success,
             onSecondary = Color.White,
             background = palette.background,
@@ -130,7 +144,7 @@ fun DroidBeaverTheme(
             primary = palette.primary,
             onPrimary = Color.White,
             primaryContainer = palette.primaryContainer,
-            onPrimaryContainer = Color(0xFF1E3A8A),
+            onPrimaryContainer = Color(0xFF1E293B),
             secondary = palette.success,
             onSecondary = Color.White,
             background = palette.background,

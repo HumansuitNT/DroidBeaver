@@ -7,7 +7,10 @@ import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.IndexInfo
 import com.droidbeaver.app.model.QueryResult
+import com.droidbeaver.app.model.SearchOperator
+import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.TableInfo
+import com.droidbeaver.app.model.TableSizeInfo
 import com.droidbeaver.app.model.TableType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -203,7 +206,8 @@ class SqliteDatabaseSession(
         ascending: Boolean,
         filterWhere: String?,
         searchQuery: String?,
-        searchColumns: List<String>
+        searchColumns: List<String>,
+        searchOperator: SearchOperator
     ): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
             val database = requireDb()
@@ -216,10 +220,21 @@ class SqliteDatabaseSession(
 
             val trimmedSearch = searchQuery?.trim().orEmpty()
             if (trimmedSearch.isNotEmpty() && searchColumns.isNotEmpty()) {
-                val pattern = "%$trimmedSearch%"
                 val orExpr = searchColumns.joinToString(" OR ") { col ->
-                    bindArgs.add(pattern)
-                    "CAST(${quote(col)} AS TEXT) LIKE ?"
+                    when (searchOperator) {
+                        SearchOperator.CONTAINS -> {
+                            bindArgs.add("%$trimmedSearch%")
+                            "CAST(${quote(col)} AS TEXT) LIKE ?"
+                        }
+                        SearchOperator.EQUALS -> {
+                            bindArgs.add(trimmedSearch)
+                            "CAST(${quote(col)} AS TEXT) = ?"
+                        }
+                        SearchOperator.STARTS_WITH -> {
+                            bindArgs.add("$trimmedSearch%")
+                            "CAST(${quote(col)} AS TEXT) LIKE ?"
+                        }
+                    }
                 }
                 whereParts.add("($orExpr)")
             }
@@ -421,6 +436,27 @@ class SqliteDatabaseSession(
                 }
             }
         }
+
+    override suspend fun getServerMonitorData(): Result<ServerMonitorData> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = File(config.filePath)
+            val sizeMb = if (file.exists()) file.length() / (1024.0 * 1024.0) else 0.0
+            val tables = getTables("main").getOrDefault(emptyList())
+            val tableSizes = tables.map { t ->
+                TableSizeInfo(tableName = t.name, sizeMb = 0.0, rowCount = t.rowCount)
+            }.sortedByDescending { it.rowCount ?: 0L }
+            val ver = testConnection().getOrDefault("SQLite")
+            ServerMonitorData(
+                serverInfo = "$ver (${file.name})",
+                totalSizeMb = sizeMb,
+                processes = emptyList(),
+                largestTables = tableSizes
+            )
+        }
+    }
+
+    override suspend fun killProcess(processId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("SQLite — локальный файл без серверных процессов"))
 
     override suspend fun updateCell(
         schema: String?,

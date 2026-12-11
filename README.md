@@ -5,17 +5,17 @@
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **A full-featured, native Android database manager & SQL client inspired by DBeaver** — supporting **MySQL, MariaDB, PostgreSQL, and local SQLite** with SSH tunneling, a 120Hz Skia Canvas data grid, ER diagrams, full CRUD with Undo/Audit Log, CSV/JSON/SQL import & export, and hardware-backed Android Keystore encryption.
+> **A full-featured, native Android database manager & SQL client inspired by DBeaver** — supporting **MySQL, MariaDB, PostgreSQL, MS SQL Server, Redis, and local SQLite** with SSH tunneling, a 120Hz Skia Canvas data grid (with Freeze & Hide columns), Server Monitor (`PROCESSLIST` + `KILL`), Schema Diff, ER diagrams, full CRUD with Undo/Audit Log, CSV/JSON/SQL import & export, Full Settings, 1-tap GitHub Auto-Update, and hardware-backed Android Keystore encryption.
 >
-> **Полноценный мобильный аналог DBeaver для Android** — нативный клиент баз данных с поддержкой **MySQL, MariaDB, PostgreSQL и локальных SQLite**, SSH-туннелированием, плавной таблицей на 120 Гц, ER-диаграммами, откатом изменений (Undo), импортом/экспортом CSV/JSON/SQL и шифрованием паролей в Android Keystore.
+> **Полноценный мобильный аналог DBeaver для Android** — нативный клиент баз данных с поддержкой **MySQL, MariaDB, PostgreSQL, MS SQL Server, Redis и локальных SQLite**, SSH-туннелированием, плавной таблицей 120 Гц (с закреплением и скрытием колонок), Монитором сервера (`PROCESSLIST` + `KILL`), Schema Diff, ER-диаграммами, откатом изменений (Undo), полноценными Настройками, автообновлением в 1 клик с GitHub и шифрованием паролей в Android Keystore.
 
 ---
 
 ## Download APK / Скачать готовый APK
 
-Download the latest signed APK directly from **[GitHub Releases](https://github.com/HumansuitNT/DroidBeaver/releases/latest)** (`DroidBeaver-v3.0.0.apk`, Android 8.0+).
+Download the latest signed APK directly from **[GitHub Releases](https://github.com/HumansuitNT/DroidBeaver/releases/latest)** (`DroidBeaver-v4.0.0.apk`, Android 8.0+).
 
-Скачать готовый APK для установки на телефон можно в разделе **[GitHub Releases](https://github.com/HumansuitNT/DroidBeaver/releases/latest)** (`DroidBeaver-v3.0.0.apk`, Android 8.0+).
+Скачать готовый APK для установки на телефон можно в разделе **[GitHub Releases](https://github.com/HumansuitNT/DroidBeaver/releases/latest)** (`DroidBeaver-v4.0.0.apk`, Android 8.0+).
 
 ---
 

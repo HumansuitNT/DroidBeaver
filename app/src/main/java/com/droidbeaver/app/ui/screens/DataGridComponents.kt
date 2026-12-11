@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -28,6 +29,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.model.QueryResult
+import com.droidbeaver.app.model.RowDensity
 import com.droidbeaver.app.ui.theme.LocalIdePalette
 
 private val ROW_NUM_WIDTH = 48.dp
@@ -35,7 +37,8 @@ private val ACTION_COL_WIDTH = 42.dp
 
 /**
  * Ultra-fast hardware-accelerated Skia Canvas DataGrid (locked 120 FPS).
- * Supports multi-select checkboxes, tap-to-edit, long-press Row Inspector, and long-press header Column Stats.
+ * Supports Freeze First Column, Hidden Columns, Row Density, custom NULL display,
+ * Multi-Select checkboxes, tap-to-edit, long-press Row Inspector, and long-press header Column Stats.
  */
 @Composable
 fun DatabaseDataGrid(
@@ -46,6 +49,10 @@ fun DatabaseDataGrid(
     editable: Boolean = false,
     multiSelectMode: Boolean = false,
     selectedRowIndices: Set<Int> = emptySet(),
+    freezeFirstColumn: Boolean = false,
+    hiddenColumns: Set<String> = emptySet(),
+    rowDensity: RowDensity = RowDensity.NORMAL,
+    nullDisplayText: String = "NULL",
     rowNumberOffset: Int = 0,
     fontSizeSp: Int = 12,
     onHeaderClick: ((String) -> Unit)? = null,
@@ -62,14 +69,21 @@ fun DatabaseDataGrid(
     val listState = rememberLazyListState()
     val showDeleteCol = editable && !multiSelectMode && onDeleteRow != null
 
-    val rowHeight = remember(fontSizeSp) { (fontSizeSp * 2.5f + 8f).dp }
+    // Map visible column slot -> original result column index
+    val visibleColIndices: List<Int> = remember(result.columns, hiddenColumns) {
+        result.columns.indices.filter { result.columns[it] !in hiddenColumns }
+            .ifEmpty { result.columns.indices.toList() }
+    }
+
+    val rowHeight = remember(fontSizeSp, rowDensity) { (fontSizeSp * 2.1f + rowDensity.extraPaddingDp).dp }
     val headerHeight = remember(fontSizeSp) { (fontSizeSp * 2.7f + 12f).dp }
 
-    val colWidthsDp: List<Dp> = remember(result.columns, result.rows, fontSizeSp) {
+    val colWidthsDp: List<Dp> = remember(result.columns, result.rows, visibleColIndices, fontSizeSp) {
         val charFactor = fontSizeSp * 0.72f
-        result.columns.mapIndexed { idx, colName ->
+        visibleColIndices.map { origIdx ->
+            val colName = result.columns[origIdx]
             val sampleMax = result.rows.take(25).maxOfOrNull { row ->
-                (row.getOrNull(idx) ?: "NULL").length
+                (row.getOrNull(origIdx) ?: nullDisplayText).length
             } ?: 0
             val chars = maxOf(colName.length + 3, sampleMax).coerceIn(10, 28)
             (chars * charFactor + 22f).dp
@@ -161,6 +175,8 @@ fun DatabaseDataGrid(
 
     val gridLineColor = palette.border.copy(alpha = 0.65f)
     val selectedBg = palette.primaryContainer.copy(alpha = 0.55f)
+    val canFreeze = freezeFirstColumn && visibleColIndices.isNotEmpty()
+    val frozenWidthPx = if (canFreeze) rowNumPx + colWidthsPx[0] else 0f
 
     Box(
         modifier = modifier
@@ -178,24 +194,34 @@ fun DatabaseDataGrid(
                     .width(totalWidthDp)
                     .height(headerHeight)
                     .background(palette.surfaceVariant)
-                    .pointerInput(result.columns, onHeaderClick, onHeaderLongClick) {
+                    .pointerInput(visibleColIndices, canFreeze, onHeaderClick, onHeaderLongClick) {
                         detectTapGestures(
                             onLongPress = { offset ->
                                 if (onHeaderLongClick == null) return@detectTapGestures
+                                val sx = hScroll.value.toFloat()
                                 val tapX = offset.x
-                                for (i in result.columns.indices) {
-                                    if (tapX >= colStartsPx[i] && tapX < colStartsPx[i + 1]) {
-                                        onHeaderLongClick(result.columns[i])
+                                if (canFreeze && tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
+                                    onHeaderLongClick(result.columns[visibleColIndices[0]])
+                                    return@detectTapGestures
+                                }
+                                for (vIdx in visibleColIndices.indices) {
+                                    if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
+                                        onHeaderLongClick(result.columns[visibleColIndices[vIdx]])
                                         break
                                     }
                                 }
                             },
                             onTap = { offset ->
                                 if (onHeaderClick == null) return@detectTapGestures
+                                val sx = hScroll.value.toFloat()
                                 val tapX = offset.x
-                                for (i in result.columns.indices) {
-                                    if (tapX >= colStartsPx[i] && tapX < colStartsPx[i + 1]) {
-                                        onHeaderClick(result.columns[i])
+                                if (canFreeze && tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
+                                    onHeaderClick(result.columns[visibleColIndices[0]])
+                                    return@detectTapGestures
+                                }
+                                for (vIdx in visibleColIndices.indices) {
+                                    if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
+                                        onHeaderClick(result.columns[visibleColIndices[vIdx]])
                                         break
                                     }
                                 }
@@ -204,18 +230,24 @@ fun DatabaseDataGrid(
                     }
             ) {
                 val h = size.height
+                val sx = hScroll.value.toFloat()
                 drawLine(palette.border, Offset(0f, h - 1f), Offset(size.width, h - 1f), strokeWidth = 2f)
 
                 drawIntoCanvas { canvas ->
                     val nc = canvas.nativeCanvas
                     val baseline1 = h * 0.48f
                     val baseline2 = h * 0.82f
-                    nc.drawText(if (multiSelectMode) "☑" else "#", padPx * 1.4f, h * 0.62f, mutedPaint)
 
-                    for (i in result.columns.indices) {
-                        val x = colStartsPx[i]
+                    if (!canFreeze) {
+                        nc.drawText(if (multiSelectMode) "☑" else "#", padPx * 1.4f, h * 0.62f, mutedPaint)
+                    }
+
+                    val startSlot = if (canFreeze) 1 else 0
+                    for (vIdx in startSlot until visibleColIndices.size) {
+                        val origIdx = visibleColIndices[vIdx]
+                        val x = colStartsPx[vIdx]
                         drawLine(gridLineColor, Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
-                        val colName = result.columns[i]
+                        val colName = result.columns[origIdx]
                         val isPk = colName in primaryKeyColumns
                         val sortArrow = when {
                             sortColumn == colName && sortAscending -> " ▲"
@@ -223,10 +255,10 @@ fun DatabaseDataGrid(
                             else -> ""
                         }
                         val label = (if (isPk) "🔑 " else "") + colName + sortArrow
-                        val maxW = (colWidthsPx[i] - padPx * 2f).coerceAtLeast(10f)
+                        val maxW = (colWidthsPx[vIdx] - padPx * 2f).coerceAtLeast(10f)
                         val paint = if (isPk) pkPaint else headerPaint
                         val clipped = TextUtils.ellipsize(label, paint, maxW, TextUtils.TruncateAt.END).toString()
-                        val colType = result.columnTypes.getOrNull(i).orEmpty()
+                        val colType = result.columnTypes.getOrNull(origIdx).orEmpty()
                         if (colType.isNotBlank()) {
                             nc.drawText(clipped, x + padPx, baseline1, paint)
                             val clippedType = TextUtils.ellipsize(colType, typePaint, maxW, TextUtils.TruncateAt.END).toString()
@@ -235,9 +267,36 @@ fun DatabaseDataGrid(
                             nc.drawText(clipped, x + padPx, h * 0.62f, paint)
                         }
                     }
+
                     if (showDeleteCol) {
-                        val delX = colStartsPx[result.columns.size]
+                        val delX = colStartsPx[visibleColIndices.size]
                         drawLine(gridLineColor, Offset(delX, 0f), Offset(delX, h), strokeWidth = 1f)
+                    }
+
+                    // Draw frozen left overlay (# + Col 0)
+                    if (canFreeze) {
+                        drawRect(palette.surfaceVariant, topLeft = Offset(sx, 0f), size = Size(frozenWidthPx, h - 1f))
+                        nc.drawText(if (multiSelectMode) "☑" else "#", sx + padPx * 1.4f, h * 0.62f, mutedPaint)
+                        val origIdx0 = visibleColIndices[0]
+                        val colX = sx + rowNumPx
+                        drawLine(gridLineColor, Offset(colX, 0f), Offset(colX, h), strokeWidth = 1f)
+                        val colName = result.columns[origIdx0]
+                        val isPk = colName in primaryKeyColumns
+                        val sortArrow = when {
+                            sortColumn == colName && sortAscending -> " ▲"
+                            sortColumn == colName && !sortAscending -> " ▼"
+                            else -> ""
+                        }
+                        val label = "📌 " + (if (isPk) "🔑 " else "") + colName + sortArrow
+                        val maxW = (colWidthsPx[0] - padPx * 2f).coerceAtLeast(10f)
+                        val paint = if (isPk) pkPaint else headerPaint
+                        val clipped = TextUtils.ellipsize(label, paint, maxW, TextUtils.TruncateAt.END).toString()
+                        nc.drawText(clipped, colX + padPx, baseline1, paint)
+                        val colType = result.columnTypes.getOrNull(origIdx0).orEmpty()
+                        if (colType.isNotBlank()) {
+                            nc.drawText(TextUtils.ellipsize(colType, typePaint, maxW, TextUtils.TruncateAt.END).toString(), colX + padPx, baseline2, typePaint)
+                        }
+                        drawLine(palette.primary, Offset(sx + frozenWidthPx, 0f), Offset(sx + frozenWidthPx, h), strokeWidth = 2.5f)
                     }
                 }
             }
@@ -250,11 +309,7 @@ fun DatabaseDataGrid(
                         .padding(24.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
-                    Text(
-                        text = "Нет строк для отображения",
-                        color = palette.onSurfaceMuted,
-                        fontSize = 13.sp
-                    )
+                    Text("Нет строк для отображения", color = palette.onSurfaceMuted, fontSize = 13.sp)
                 }
             } else {
                 LazyColumn(
@@ -281,7 +336,8 @@ fun DatabaseDataGrid(
                                 .background(rowBg)
                                 .pointerInput(
                                     rowIndex,
-                                    result.columns,
+                                    visibleColIndices,
+                                    canFreeze,
                                     multiSelectMode,
                                     showDeleteCol,
                                     onCellClick,
@@ -290,16 +346,25 @@ fun DatabaseDataGrid(
                                     onDeleteRow
                                 ) {
                                     detectTapGestures(
-                                        onLongPress = {
-                                            onRowLongClick?.invoke(rowIndex)
-                                        },
+                                        onLongPress = { onRowLongClick?.invoke(rowIndex) },
                                         onTap = { offset ->
                                             if (multiSelectMode) {
                                                 onToggleRowSelect?.invoke(rowIndex)
                                                 return@detectTapGestures
                                             }
+                                            val sx = hScroll.value.toFloat()
                                             val tapX = offset.x
-                                            if (showDeleteCol && tapX >= colStartsPx[result.columns.size]) {
+                                            if (canFreeze) {
+                                                if (tapX >= sx && tapX < sx + rowNumPx) {
+                                                    onRowLongClick?.invoke(rowIndex)
+                                                    return@detectTapGestures
+                                                }
+                                                if (tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
+                                                    onCellClick?.invoke(rowIndex, visibleColIndices[0])
+                                                    return@detectTapGestures
+                                                }
+                                            }
+                                            if (showDeleteCol && tapX >= colStartsPx[visibleColIndices.size]) {
                                                 onDeleteRow?.invoke(rowIndex)
                                                 return@detectTapGestures
                                             }
@@ -307,9 +372,9 @@ fun DatabaseDataGrid(
                                                 onRowLongClick?.invoke(rowIndex)
                                                 return@detectTapGestures
                                             }
-                                            for (i in result.columns.indices) {
-                                                if (tapX >= colStartsPx[i] && tapX < colStartsPx[i + 1]) {
-                                                    onCellClick?.invoke(rowIndex, i)
+                                            for (vIdx in visibleColIndices.indices) {
+                                                if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
+                                                    onCellClick?.invoke(rowIndex, visibleColIndices[vIdx])
                                                     break
                                                 }
                                             }
@@ -318,25 +383,30 @@ fun DatabaseDataGrid(
                                 }
                         ) {
                             val h = size.height
+                            val sx = hScroll.value.toFloat()
                             val textY = h * 0.5f - (cellPaint.descent() + cellPaint.ascent()) * 0.5f
 
                             drawLine(gridLineColor, Offset(0f, h - 1f), Offset(size.width, h - 1f), strokeWidth = 1f)
 
                             drawIntoCanvas { canvas ->
                                 val nc = canvas.nativeCanvas
-                                if (multiSelectMode) {
-                                    nc.drawText(if (isSelected) "☑" else "☐", rowNumPx * 0.5f, textY, checkPaint)
-                                } else {
-                                    nc.drawText("${rowNumberOffset + rowIndex + 1}", padPx, textY, mutedPaint)
+                                if (!canFreeze) {
+                                    if (multiSelectMode) {
+                                        nc.drawText(if (isSelected) "☑" else "☐", rowNumPx * 0.5f, textY, checkPaint)
+                                    } else {
+                                        nc.drawText("${rowNumberOffset + rowIndex + 1}", padPx, textY, mutedPaint)
+                                    }
                                 }
 
-                                for (colIdx in result.columns.indices) {
-                                    val x = colStartsPx[colIdx]
+                                val startSlot = if (canFreeze) 1 else 0
+                                for (vIdx in startSlot until visibleColIndices.size) {
+                                    val origIdx = visibleColIndices[vIdx]
+                                    val x = colStartsPx[vIdx]
                                     drawLine(gridLineColor, Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
-                                    val rawVal = row.getOrNull(colIdx)
-                                    val maxW = (colWidthsPx[colIdx] - padPx * 2f).coerceAtLeast(10f)
+                                    val rawVal = row.getOrNull(origIdx)
+                                    val maxW = (colWidthsPx[vIdx] - padPx * 2f).coerceAtLeast(10f)
                                     if (rawVal == null) {
-                                        nc.drawText("NULL", x + padPx, textY, nullPaint)
+                                        if (nullDisplayText.isNotEmpty()) nc.drawText(nullDisplayText, x + padPx, textY, nullPaint)
                                     } else {
                                         val singleLine = if (rawVal.contains('\n')) rawVal.replace('\n', ' ') else rawVal
                                         val display = if (singleLine.length <= 8) {
@@ -349,9 +419,31 @@ fun DatabaseDataGrid(
                                 }
 
                                 if (showDeleteCol) {
-                                    val delX = colStartsPx[result.columns.size]
+                                    val delX = colStartsPx[visibleColIndices.size]
                                     drawLine(gridLineColor, Offset(delX, 0f), Offset(delX, h), strokeWidth = 1f)
                                     nc.drawText("✕", delX + actionPx * 0.5f, textY, deletePaint)
+                                }
+
+                                // Frozen left strip (# + Col 0)
+                                if (canFreeze) {
+                                    drawRect(rowBg, topLeft = Offset(sx, 0f), size = Size(frozenWidthPx, h - 1f))
+                                    if (multiSelectMode) {
+                                        nc.drawText(if (isSelected) "☑" else "☐", sx + rowNumPx * 0.5f, textY, checkPaint)
+                                    } else {
+                                        nc.drawText("${rowNumberOffset + rowIndex + 1}", sx + padPx, textY, mutedPaint)
+                                    }
+                                    val colX = sx + rowNumPx
+                                    drawLine(gridLineColor, Offset(colX, 0f), Offset(colX, h), strokeWidth = 1f)
+                                    val rawVal0 = row.getOrNull(visibleColIndices[0])
+                                    val maxW0 = (colWidthsPx[0] - padPx * 2f).coerceAtLeast(10f)
+                                    if (rawVal0 == null) {
+                                        if (nullDisplayText.isNotEmpty()) nc.drawText(nullDisplayText, colX + padPx, textY, nullPaint)
+                                    } else {
+                                        val s0 = if (rawVal0.contains('\n')) rawVal0.replace('\n', ' ') else rawVal0
+                                        val d0 = TextUtils.ellipsize(s0, cellPaint, maxW0, TextUtils.TruncateAt.END).toString()
+                                        nc.drawText(d0, colX + padPx, textY, cellPaint)
+                                    }
+                                    drawLine(palette.primary.copy(alpha = 0.7f), Offset(sx + frozenWidthPx, 0f), Offset(sx + frozenWidthPx, h), strokeWidth = 2f)
                                 }
                             }
                         }

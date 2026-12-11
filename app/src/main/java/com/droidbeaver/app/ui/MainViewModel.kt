@@ -5,6 +5,8 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.droidbeaver.app.data.AppUpdater
+import com.droidbeaver.app.data.BackupManager
 import com.droidbeaver.app.data.ConnectionStorage
 import com.droidbeaver.app.data.DataExporter
 import com.droidbeaver.app.data.DataImporter
@@ -13,6 +15,7 @@ import com.droidbeaver.app.engine.DatabaseSession
 import com.droidbeaver.app.engine.DemoDatabaseSeeder
 import com.droidbeaver.app.engine.SessionFactory
 import com.droidbeaver.app.model.AppSettings
+import com.droidbeaver.app.model.AppUpdateInfo
 import com.droidbeaver.app.model.AuditActionType
 import com.droidbeaver.app.model.AuditLogEntry
 import com.droidbeaver.app.model.ColumnInfo
@@ -25,7 +28,11 @@ import com.droidbeaver.app.model.IndexInfo
 import com.droidbeaver.app.model.QueryHistoryItem
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SavedScript
+import com.droidbeaver.app.model.SchemaDiffResult
+import com.droidbeaver.app.model.SearchOperator
+import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.TableInfo
+import com.droidbeaver.app.model.ThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,7 +45,7 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 enum class WorkspaceTab {
-    NAVIGATOR, DATA, SQL, ER_DIAGRAM
+    NAVIGATOR, DATA, SQL, ER_DIAGRAM, MONITOR
 }
 
 enum class TableSubTab {
@@ -67,6 +74,10 @@ sealed class OpenWorkspaceTab {
         val searchText: String = "",
         // Empty set = search across ALL columns; non-empty = search ONLY these columns
         val searchColumns: Set<String> = emptySet(),
+        val searchOperator: SearchOperator = SearchOperator.CONTAINS,
+        // Freeze & Hide columns
+        val freezeFirstColumn: Boolean = false,
+        val hiddenColumns: Set<String> = emptySet(),
         // Multi-select
         val multiSelectMode: Boolean = false,
         val selectedRowIndices: Set<Int> = emptySet()
@@ -90,7 +101,11 @@ sealed class OpenWorkspaceTab {
 
 data class AppUiState(
     val settings: AppSettings = AppSettings(),
+    val showSettingsScreen: Boolean = false,
     val isAppLocked: Boolean = false,
+    val availableUpdate: AppUpdateInfo? = null,
+    val updateDownloadProgress: Int? = null,
+    val isCheckingUpdate: Boolean = false,
     val connections: List<ConnectionConfig> = emptyList(),
     val activeConnection: ConnectionConfig? = null,
     val isConnecting: Boolean = false,
@@ -121,7 +136,11 @@ data class AppUiState(
     // ER Diagram
     val erNodes: List<ErTableNode> = emptyList(),
     val erRelations: List<ErRelation> = emptyList(),
-    val isLoadingEr: Boolean = false
+    val isLoadingEr: Boolean = false,
+
+    // Server Monitor
+    val serverMonitor: ServerMonitorData? = null,
+    val isLoadingMonitor: Boolean = false
 ) {
     val isReadOnly: Boolean get() = activeConnection?.readOnly == true
 
@@ -143,12 +162,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var session: DatabaseSession? = null
     private var sqlTabCounter = 1
     private var sqlJob: Job? = null
+    private var backgroundTimestamp: Long = 0L
 
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     init {
         refreshSavedData()
+        if (_uiState.value.settings.autoCheckUpdates) {
+            checkForUpdates(manual = false)
+        }
     }
 
     private fun refreshSavedData() {
@@ -164,31 +187,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onAppBackgrounded() {
+        backgroundTimestamp = System.currentTimeMillis()
+    }
+
+    fun onAppResumed() {
+        val s = _uiState.value.settings
+        if (s.lockEnabled && s.autoLockSeconds >= 0 && backgroundTimestamp > 0L) {
+            val elapsedSec = (System.currentTimeMillis() - backgroundTimestamp) / 1000L
+            if (elapsedSec >= s.autoLockSeconds) {
+                _uiState.update { it.copy(isAppLocked = true) }
+            }
+        }
+        backgroundTimestamp = 0L
+    }
+
+    fun openSettings() {
+        _uiState.update { it.copy(showSettingsScreen = true) }
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(showSettingsScreen = false) }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val next = transform(_uiState.value.settings)
+        storage.saveSettings(next)
+        session?.applyRuntimeSettings(next.connectTimeoutSec, next.queryTimeoutSec, next.sqlMaxRows)
+        _uiState.update { it.copy(settings = next) }
+    }
+
+    fun clearQueryHistory() {
+        storage.clearHistory()
+        _uiState.update { it.copy(queryHistory = emptyList(), statusBanner = "История запросов очищена") }
+    }
+
+    fun exportEncryptedBackup(masterPassword: String) {
+        val res = runCatching {
+            val enc = BackupManager.encryptBackup(_uiState.value.connections, _uiState.value.savedScripts, masterPassword)
+            BackupManager.shareEncryptedBackup(getApplication(), enc).getOrThrow()
+        }
+        if (res.isSuccess) showBanner("Зашифрованный бэкап готов к сохранению")
+        else showBanner("Ошибка бэкапа: ${res.exceptionOrNull()?.localizedMessage}")
+    }
+
+    fun importEncryptedBackup(uri: Uri, masterPassword: String) {
+        viewModelScope.launch {
+            val contentRes = withContext(Dispatchers.IO) { readUriTextWithName(uri) }
+            if (contentRes.isFailure) {
+                showBanner("Не удалось прочитать файл бэкапа")
+                return@launch
+            }
+            val dec = BackupManager.decryptBackup(contentRes.getOrThrow().second, masterPassword)
+            dec.onSuccess { (conns, scripts) ->
+                val mergedConns = (_uiState.value.connections + conns).distinctBy { it.id }
+                val mergedScripts = (_uiState.value.savedScripts + scripts).distinctBy { it.id }
+                storage.saveConnections(mergedConns)
+                storage.saveScripts(mergedScripts)
+                _uiState.update {
+                    it.copy(
+                        connections = mergedConns,
+                        savedScripts = mergedScripts,
+                        statusBanner = "Восстановлено: ${conns.size} подключений, ${scripts.size} скриптов"
+                    )
+                }
+            }.onFailure { err ->
+                showBanner("Неверный мастер-пароль или файл: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean = false) {
+        viewModelScope.launch {
+            if (manual) _uiState.update { it.copy(isCheckingUpdate = true) }
+            val res = AppUpdater.checkForUpdate(storage.getLastInstalledReleaseTag())
+            res.onSuccess { info ->
+                _uiState.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        availableUpdate = info,
+                        statusBanner = if (manual && info == null) "У вас установлена последняя версия (v${AppUpdater.CURRENT_VERSION})" else it.statusBanner
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        statusBanner = if (manual) "Ошибка проверки обновлений: ${err.localizedMessage}" else it.statusBanner
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissUpdate() {
+        _uiState.update { it.copy(availableUpdate = null) }
+    }
+
+    fun installAvailableUpdate() {
+        val info = _uiState.value.availableUpdate ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(updateDownloadProgress = 0) }
+            val res = AppUpdater.downloadAndInstallApk(getApplication(), info.apkDownloadUrl) { pct ->
+                _uiState.update { it.copy(updateDownloadProgress = pct) }
+            }
+            if (res.isSuccess) {
+                storage.setLastInstalledReleaseTag("${info.tagName}|${info.publishedAt}")
+                _uiState.update { it.copy(updateDownloadProgress = null, availableUpdate = null) }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        updateDownloadProgress = null,
+                        statusBanner = "Ошибка загрузки обновления: ${res.exceptionOrNull()?.localizedMessage}"
+                    )
+                }
+            }
+        }
+    }
+
     fun unlockApp() {
         _uiState.update { it.copy(isAppLocked = false) }
     }
 
     fun updateAppLock(enabled: Boolean, pin: String) {
-        val next = _uiState.value.settings.copy(lockEnabled = enabled, pinCode = pin)
-        storage.saveSettings(next)
-        _uiState.update {
-            it.copy(
-                settings = next,
-                statusBanner = if (enabled) "Защита при входе включена" else "Защита при входе отключена"
-            )
-        }
+        updateSettings { it.copy(lockEnabled = enabled, pinCode = pin) }
+        showBanner(if (enabled) "Защита при входе включена" else "Защита при входе отключена")
     }
 
     fun toggleDarkTheme() {
-        val next = _uiState.value.settings.copy(darkTheme = !_uiState.value.settings.darkTheme)
-        storage.saveSettings(next)
-        _uiState.update { it.copy(settings = next) }
+        updateSettings {
+            val nextMode = if (it.themeMode == ThemeMode.DARK) ThemeMode.LIGHT else ThemeMode.DARK
+            it.copy(themeMode = nextMode)
+        }
     }
 
     fun setFontSize(sp: Int) {
-        val next = _uiState.value.settings.copy(fontSizeSp = sp.coerceIn(10, 18))
-        storage.saveSettings(next)
-        _uiState.update { it.copy(settings = next) }
+        updateSettings { it.copy(tableFontSizeSp = sp.coerceIn(10, 18), sqlFontSizeSp = sp.coerceIn(10, 20)) }
     }
 
     fun clearBanner() {
@@ -234,7 +368,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             session?.disconnect()
             _uiState.update { it.copy(isConnecting = true, connectionError = null, statusBanner = null) }
-            val newSession = SessionFactory.create(config)
+            val newSession = SessionFactory.create(config).also {
+                val s = _uiState.value.settings
+                it.applyRuntimeSettings(s.connectTimeoutSec, s.queryTimeoutSec, s.sqlMaxRows)
+            }
             val result = newSession.connect()
             if (result.isSuccess) {
                 session = newSession
@@ -243,6 +380,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     DatabaseType.SQLITE -> "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') ORDER BY name;"
                     DatabaseType.POSTGRESQL -> "SELECT version();"
                     DatabaseType.MYSQL, DatabaseType.MARIADB -> "SELECT VERSION();"
+                    DatabaseType.MSSQL -> "SELECT @@VERSION;"
+                    DatabaseType.REDIS -> "INFO server"
                 }
                 val initialSqlTab = OpenWorkspaceTab.SqlTab(title = "SQL 1", sqlText = defaultSql)
                 _uiState.update {
@@ -299,6 +438,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (section == WorkspaceTab.ER_DIAGRAM && _uiState.value.erNodes.isEmpty()) {
             loadErDiagram()
+        }
+        if (section == WorkspaceTab.MONITOR) {
+            loadServerMonitor()
         }
         _uiState.update { it.copy(currentTab = section) }
     }
@@ -383,7 +525,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val newTab = OpenWorkspaceTab.TableTab(table = table, subTab = subTab)
+        val newTab = OpenWorkspaceTab.TableTab(
+            table = table,
+            subTab = subTab,
+            pageSize = _uiState.value.settings.defaultPageSize
+        )
         _uiState.update {
             it.copy(openTabs = it.openTabs + newTab, activeTabId = newTab.id, currentTab = WorkspaceTab.DATA)
         }
@@ -467,7 +613,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ascending = currentTab.sortAscending,
                 filterWhere = currentTab.filterWhere.ifBlank { null },
                 searchQuery = currentTab.searchText.ifBlank { null },
-                searchColumns = searchableCols
+                searchColumns = searchableCols,
+                searchOperator = currentTab.searchOperator
             )
             updateTableTab(tabId) {
                 it.copy(
@@ -497,7 +644,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ascending = tab.sortAscending,
                 filterWhere = tab.filterWhere.ifBlank { null },
                 searchQuery = tab.searchText.ifBlank { null },
-                searchColumns = searchableCols
+                searchColumns = searchableCols,
+                searchOperator = tab.searchOperator
             )
             updateTableTab(tabId) {
                 it.copy(
@@ -533,6 +681,115 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateTableTab(tab.id) { it.copy(searchColumns = selectedCols, pageOffset = 0) }
         if (tab.searchText.isNotBlank()) {
             loadTableTabDataOnly(tab.id)
+        }
+    }
+
+    fun setSearchOperator(operator: SearchOperator) {
+        val tab = _uiState.value.activeTableTab ?: return
+        updateTableTab(tab.id) { it.copy(searchOperator = operator, pageOffset = 0) }
+        if (tab.searchText.isNotBlank()) {
+            loadTableTabDataOnly(tab.id)
+        }
+    }
+
+    fun toggleFreezeFirstColumn() {
+        val tab = _uiState.value.activeTableTab ?: return
+        updateTableTab(tab.id) { it.copy(freezeFirstColumn = !it.freezeFirstColumn) }
+    }
+
+    fun setHiddenColumns(hidden: Set<String>) {
+        val tab = _uiState.value.activeTableTab ?: return
+        updateTableTab(tab.id) { it.copy(hiddenColumns = hidden) }
+    }
+
+    fun loadServerMonitor() {
+        val activeSession = session ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMonitor = true) }
+            val res = activeSession.getServerMonitorData()
+            _uiState.update {
+                it.copy(
+                    serverMonitor = res.getOrNull(),
+                    isLoadingMonitor = false,
+                    statusBanner = res.exceptionOrNull()?.localizedMessage ?: it.statusBanner
+                )
+            }
+        }
+    }
+
+    fun killServerProcess(processId: String) {
+        if (_uiState.value.isReadOnly) {
+            showBanner("Режим «Только чтение» — KILL заблокирован")
+            return
+        }
+        val activeSession = session ?: return
+        viewModelScope.launch {
+            val res = activeSession.killProcess(processId)
+            if (res.isSuccess) {
+                showBanner("Процесс #$processId завершён (KILL)")
+                loadServerMonitor()
+            } else {
+                showBanner("Ошибка KILL: ${res.exceptionOrNull()?.localizedMessage}")
+            }
+        }
+    }
+
+    fun computeSchemaDiff(
+        sourceTable: TableInfo,
+        targetTable: TableInfo,
+        onResult: (Result<SchemaDiffResult>) -> Unit
+    ) {
+        val activeSession = session ?: return
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.SQLITE
+        viewModelScope.launch {
+            val res = runCatching {
+                val srcCols = activeSession.getTableColumns(sourceTable.schema, sourceTable.name).getOrThrow()
+                val tgtCols = activeSession.getTableColumns(targetTable.schema, targetTable.name).getOrThrow()
+                val srcMap = srcCols.associateBy { it.name.lowercase() }
+                val tgtMap = tgtCols.associateBy { it.name.lowercase() }
+
+                val missingInTarget = srcCols.filter { it.name.lowercase() !in tgtMap }
+                val extraInTarget = tgtCols.filter { it.name.lowercase() !in srcMap }
+                val mismatches = mutableListOf<Triple<String, String, String>>()
+                srcCols.forEach { sc ->
+                    val tc = tgtMap[sc.name.lowercase()]
+                    if (tc != null && !sc.dataType.equals(tc.dataType, ignoreCase = true)) {
+                        mismatches.add(Triple(sc.name, sc.dataType, tc.dataType))
+                    }
+                }
+
+                val q = when (dbType) {
+                    DatabaseType.MYSQL, DatabaseType.MARIADB -> "`"
+                    DatabaseType.MSSQL -> "["
+                    else -> "\""
+                }
+                val qEnd = if (dbType == DatabaseType.MSSQL) "]" else q
+                val tblIdent = "$q${targetTable.name}$qEnd"
+                val statements = mutableListOf<String>()
+                missingInTarget.forEach { col ->
+                    val nn = if (!col.nullable) " NOT NULL" else ""
+                    val def = if (!col.defaultValue.isNullOrBlank()) " DEFAULT ${col.defaultValue}" else ""
+                    statements.add("ALTER TABLE $tblIdent ADD COLUMN $q${col.name}$qEnd ${col.dataType}$nn$def;")
+                }
+                mismatches.forEach { (colName, srcType, _) ->
+                    val stmt = when (dbType) {
+                        DatabaseType.POSTGRESQL -> "ALTER TABLE $tblIdent ALTER COLUMN $q$colName$qEnd TYPE $srcType;"
+                        DatabaseType.MYSQL, DatabaseType.MARIADB -> "ALTER TABLE $tblIdent MODIFY COLUMN $q$colName$qEnd $srcType;"
+                        else -> "-- Измените тип $colName на $srcType"
+                    }
+                    statements.add(stmt)
+                }
+                val alterSql = if (statements.isEmpty()) "-- Структуры таблиц идентичны!" else statements.joinToString("\n")
+                SchemaDiffResult(
+                    sourceTable = sourceTable.name,
+                    targetTable = targetTable.name,
+                    missingInTarget = missingInTarget,
+                    extraInTarget = extraInTarget,
+                    typeMismatches = mismatches,
+                    alterSql = alterSql
+                )
+            }
+            onResult(res)
         }
     }
 
@@ -1089,7 +1346,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     executionTimeMs = totalMs,
                     success = failedError == null,
                     summary = failedError?.take(80) ?: (collectedResults.lastOrNull()?.message ?: "OK (${collectedResults.size})")
-                )
+                ),
+                limit = _uiState.value.settings.historyLimit
             )
 
             updateSqlTab(sqlTab.id) {

@@ -4,11 +4,17 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.droidbeaver.app.engine.DemoDatabaseSeeder
+import com.droidbeaver.app.model.AccentPreset
+import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.AppSettings
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
+import com.droidbeaver.app.model.DeleteConfirmMode
+import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.model.QueryHistoryItem
+import com.droidbeaver.app.model.RowDensity
 import com.droidbeaver.app.model.SavedScript
+import com.droidbeaver.app.model.ThemeMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -28,13 +34,13 @@ class ConnectionStorage(private val context: Context) {
                 ConnectionConfig(
                     name = "Demo Shop (SQLite)",
                     type = DatabaseType.SQLITE,
-                    filePath = demoFile.absolutePath
+                    filePath = demoFile.absolutePath,
+                    envTag = EnvironmentTag.LOCAL
                 )
             )
             saveConnections(list)
             prefs.edit().putBoolean(KEY_INITIALIZED, true).apply()
         } else if (raw != null && !raw.contains("ENC_V1:") && list.any { it.password.isNotEmpty() }) {
-            // Auto-migrate legacy plaintext passwords into Android Keystore AES-256-GCM
             saveConnections(list)
         }
         return list
@@ -90,9 +96,8 @@ class ConnectionStorage(private val context: Context) {
                     filePath = obj.optString("filePath", ""),
                     useSsl = obj.optBoolean("useSsl", false),
                     readOnly = obj.optBoolean("readOnly", false),
-                    envTag = runCatching {
-                        com.droidbeaver.app.model.EnvironmentTag.valueOf(obj.optString("envTag", "NONE"))
-                    }.getOrDefault(com.droidbeaver.app.model.EnvironmentTag.NONE),
+                    envTag = runCatching { EnvironmentTag.valueOf(obj.optString("envTag", "NONE")) }
+                        .getOrDefault(EnvironmentTag.NONE),
                     useSsh = obj.optBoolean("useSsh", false),
                     sshHost = obj.optString("sshHost", ""),
                     sshPort = obj.optInt("sshPort", 22),
@@ -127,8 +132,8 @@ class ConnectionStorage(private val context: Context) {
         return out
     }
 
-    fun addHistoryItem(item: QueryHistoryItem): List<QueryHistoryItem> {
-        val updated = (listOf(item) + loadHistory()).take(80)
+    fun addHistoryItem(item: QueryHistoryItem, limit: Int = 100): List<QueryHistoryItem> {
+        val updated = (listOf(item) + loadHistory()).take(limit.coerceIn(10, 500))
         val arr = JSONArray()
         updated.forEach { h ->
             arr.put(
@@ -145,6 +150,10 @@ class ConnectionStorage(private val context: Context) {
         }
         prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
         return updated
+    }
+
+    fun clearHistory() {
+        prefs.edit().remove(KEY_HISTORY).apply()
     }
 
     fun loadSavedScripts(): List<SavedScript> {
@@ -181,21 +190,69 @@ class ConnectionStorage(private val context: Context) {
     }
 
     fun loadSettings(): AppSettings {
+        val legacyDark = prefs.getBoolean("settings_dark_theme", true)
+        val themeMode = runCatching {
+            ThemeMode.valueOf(prefs.getString(KEY_THEME_MODE, if (legacyDark) "DARK" else "LIGHT") ?: "DARK")
+        }.getOrDefault(ThemeMode.DARK)
+
         return AppSettings(
-            darkTheme = prefs.getBoolean(KEY_DARK_THEME, true),
-            fontSizeSp = prefs.getInt(KEY_FONT_SIZE, 12).coerceIn(10, 18),
+            themeMode = themeMode,
+            accentPreset = runCatching {
+                AccentPreset.valueOf(prefs.getString(KEY_ACCENT, "BLUE") ?: "BLUE")
+            }.getOrDefault(AccentPreset.BLUE),
+            language = runCatching {
+                AppLanguage.valueOf(prefs.getString(KEY_LANGUAGE, "RU") ?: "RU")
+            }.getOrDefault(AppLanguage.RU),
+            tableFontSizeSp = prefs.getInt(KEY_TABLE_FONT, prefs.getInt("settings_font_size", 12)).coerceIn(10, 18),
+            sqlFontSizeSp = prefs.getInt(KEY_SQL_FONT, 13).coerceIn(10, 20),
+            rowDensity = runCatching {
+                RowDensity.valueOf(prefs.getString(KEY_DENSITY, "NORMAL") ?: "NORMAL")
+            }.getOrDefault(RowDensity.NORMAL),
+            highRefreshRate = prefs.getBoolean(KEY_HIGH_REFRESH, true),
+            defaultPageSize = prefs.getInt(KEY_DEFAULT_PAGE, 100),
+            nullDisplayText = prefs.getString(KEY_NULL_TEXT, "NULL") ?: "NULL",
+            deleteConfirmMode = runCatching {
+                DeleteConfirmMode.valueOf(prefs.getString(KEY_DEL_CONFIRM, "TRIPLE") ?: "TRIPLE")
+            }.getOrDefault(DeleteConfirmMode.TRIPLE),
+            connectTimeoutSec = prefs.getInt(KEY_CONN_TIMEOUT, 10).coerceIn(3, 60),
+            queryTimeoutSec = prefs.getInt(KEY_QUERY_TIMEOUT, 45).coerceIn(5, 300),
+            sqlMaxRows = prefs.getInt(KEY_SQL_MAX_ROWS, 1000).coerceIn(100, 10000),
+            sqlAutocomplete = prefs.getBoolean(KEY_SQL_AUTOCOMPLETE, true),
+            historyLimit = prefs.getInt(KEY_HISTORY_LIMIT, 100).coerceIn(20, 500),
             lockEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, false),
-            pinCode = SecureVault.decrypt(prefs.getString(KEY_PIN_CODE, "") ?: "")
+            pinCode = SecureVault.decrypt(prefs.getString(KEY_PIN_CODE, "") ?: ""),
+            autoLockSeconds = prefs.getInt(KEY_AUTO_LOCK_SEC, 60),
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATES, true)
         )
     }
 
-    fun saveSettings(settings: AppSettings) {
+    fun saveSettings(s: AppSettings) {
         prefs.edit()
-            .putBoolean(KEY_DARK_THEME, settings.darkTheme)
-            .putInt(KEY_FONT_SIZE, settings.fontSizeSp)
-            .putBoolean(KEY_LOCK_ENABLED, settings.lockEnabled)
-            .putString(KEY_PIN_CODE, SecureVault.encrypt(settings.pinCode))
+            .putString(KEY_THEME_MODE, s.themeMode.name)
+            .putString(KEY_ACCENT, s.accentPreset.name)
+            .putString(KEY_LANGUAGE, s.language.name)
+            .putInt(KEY_TABLE_FONT, s.tableFontSizeSp)
+            .putInt(KEY_SQL_FONT, s.sqlFontSizeSp)
+            .putString(KEY_DENSITY, s.rowDensity.name)
+            .putBoolean(KEY_HIGH_REFRESH, s.highRefreshRate)
+            .putInt(KEY_DEFAULT_PAGE, s.defaultPageSize)
+            .putString(KEY_NULL_TEXT, s.nullDisplayText)
+            .putString(KEY_DEL_CONFIRM, s.deleteConfirmMode.name)
+            .putInt(KEY_CONN_TIMEOUT, s.connectTimeoutSec)
+            .putInt(KEY_QUERY_TIMEOUT, s.queryTimeoutSec)
+            .putInt(KEY_SQL_MAX_ROWS, s.sqlMaxRows)
+            .putBoolean(KEY_SQL_AUTOCOMPLETE, s.sqlAutocomplete)
+            .putInt(KEY_HISTORY_LIMIT, s.historyLimit)
+            .putBoolean(KEY_LOCK_ENABLED, s.lockEnabled)
+            .putString(KEY_PIN_CODE, SecureVault.encrypt(s.pinCode))
+            .putInt(KEY_AUTO_LOCK_SEC, s.autoLockSeconds)
+            .putBoolean(KEY_AUTO_UPDATES, s.autoCheckUpdates)
             .apply()
+    }
+
+    fun getLastInstalledReleaseTag(): String = prefs.getString(KEY_LAST_RELEASE_TAG, "") ?: ""
+    fun setLastInstalledReleaseTag(tag: String) {
+        prefs.edit().putString(KEY_LAST_RELEASE_TAG, tag).apply()
     }
 
     fun importSqliteFromUri(uri: Uri): Result<File> = runCatching {
@@ -213,9 +270,7 @@ class ConnectionStorage(private val context: Context) {
 
         val target = File(dbDir, displayName)
         context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output ->
-                input.copyTo(output)
-            }
+            target.outputStream().use { output -> input.copyTo(output) }
         } ?: error("Не удалось открыть выбранный файл")
 
         target
@@ -226,9 +281,25 @@ class ConnectionStorage(private val context: Context) {
         private const val KEY_CONNECTIONS = "connections_json"
         private const val KEY_HISTORY = "history_json"
         private const val KEY_SCRIPTS = "saved_scripts_json"
-        private const val KEY_DARK_THEME = "settings_dark_theme"
-        private const val KEY_FONT_SIZE = "settings_font_size"
+        private const val KEY_THEME_MODE = "settings_theme_mode"
+        private const val KEY_ACCENT = "settings_accent"
+        private const val KEY_LANGUAGE = "settings_lang"
+        private const val KEY_TABLE_FONT = "settings_table_font"
+        private const val KEY_SQL_FONT = "settings_sql_font"
+        private const val KEY_DENSITY = "settings_density"
+        private const val KEY_HIGH_REFRESH = "settings_high_refresh"
+        private const val KEY_DEFAULT_PAGE = "settings_default_page"
+        private const val KEY_NULL_TEXT = "settings_null_text"
+        private const val KEY_DEL_CONFIRM = "settings_del_confirm"
+        private const val KEY_CONN_TIMEOUT = "settings_conn_timeout"
+        private const val KEY_QUERY_TIMEOUT = "settings_query_timeout"
+        private const val KEY_SQL_MAX_ROWS = "settings_sql_max_rows"
+        private const val KEY_SQL_AUTOCOMPLETE = "settings_sql_autocomplete"
+        private const val KEY_HISTORY_LIMIT = "settings_history_limit"
         private const val KEY_LOCK_ENABLED = "settings_lock_enabled"
         private const val KEY_PIN_CODE = "settings_pin_code"
+        private const val KEY_AUTO_LOCK_SEC = "settings_auto_lock_sec"
+        private const val KEY_AUTO_UPDATES = "settings_auto_updates"
+        private const val KEY_LAST_RELEASE_TAG = "last_release_tag"
     }
 }

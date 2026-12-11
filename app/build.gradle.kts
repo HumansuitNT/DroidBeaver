@@ -11,8 +11,8 @@ android {
         applicationId = "com.droidbeaver.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "3.0.0"
+        versionCode = 4
+        versionName = "4.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -79,9 +79,10 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Android-compatible JDBC 4.0 (Java 7) drivers for PostgreSQL and MySQL/MariaDB
+    // Android-compatible JDBC 4.0 (Java 7) drivers for PostgreSQL, MySQL/MariaDB, and MS SQL Server
     implementation("org.postgresql:postgresql:42.2.27.jre7")
     implementation("mysql:mysql-connector-java:5.1.49")
+    implementation("net.sourceforge.jtds:jtds:1.3.1")
 
     // SSH Tunneling (pure Java, Android-compatible)
     implementation("com.github.mwiede:jsch:0.2.18")

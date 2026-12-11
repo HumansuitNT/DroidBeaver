@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
@@ -29,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.model.DatabaseType
+import com.droidbeaver.app.model.SchemaDiffResult
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableType
 import com.droidbeaver.app.ui.AppUiState
@@ -42,6 +44,7 @@ fun NavigatorTab(
     viewModel: MainViewModel
 ) {
     var showCreateTableDialog by remember { mutableStateOf(false) }
+    var showDiffDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -68,6 +71,11 @@ fun NavigatorTab(
                         onClick = { viewModel.selectSchema(schema) },
                         label = { Text(schema, fontSize = 12.sp, fontFamily = FontFamily.Monospace) }
                     )
+                }
+            }
+            if (state.tables.size >= 2) {
+                IconButton(onClick = { showDiffDialog = true }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.CompareArrows, contentDescription = "Сравнить таблицы (Schema Diff)", tint = IdeColors.Primary)
                 }
             }
             if (!state.isReadOnly) {
@@ -183,6 +191,123 @@ fun NavigatorTab(
             }
         )
     }
+
+    if (showDiffDialog && state.tables.size >= 2) {
+        SchemaDiffDialog(
+            tables = state.tables,
+            viewModel = viewModel,
+            onDismiss = { showDiffDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun SchemaDiffDialog(
+    tables: List<TableInfo>,
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit
+) {
+    var srcIdx by remember { mutableIntStateOf(0) }
+    var tgtIdx by remember { mutableIntStateOf(1.coerceAtMost(tables.lastIndex)) }
+    var diffResult by remember { mutableStateOf<SchemaDiffResult?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = IdeColors.Surface,
+        title = { Text("Сравнение таблиц (Schema Diff)", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Эталонная таблица (Source):", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    tables.forEachIndexed { i, t ->
+                        FilterChip(
+                            selected = srcIdx == i,
+                            onClick = { srcIdx = i; diffResult = null },
+                            label = { Text(t.name, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+                        )
+                    }
+                }
+                Text("Целевая таблица (Target):", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    tables.forEachIndexed { i, t ->
+                        FilterChip(
+                            selected = tgtIdx == i,
+                            onClick = { tgtIdx = i; diffResult = null },
+                            label = { Text(t.name, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+                        )
+                    }
+                }
+
+                Button(
+                    enabled = !loading && srcIdx != tgtIdx,
+                    onClick = {
+                        loading = true
+                        errorMsg = null
+                        viewModel.computeSchemaDiff(tables[srcIdx], tables[tgtIdx]) { res ->
+                            loading = false
+                            res.onSuccess { diffResult = it }.onFailure { errorMsg = it.localizedMessage }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (loading) "Сравнение..." else "Сравнить структуры", fontSize = 12.sp)
+                }
+
+                errorMsg?.let { Text(it, color = IdeColors.Error, fontSize = 12.sp) }
+
+                diffResult?.let { diff ->
+                    Text(
+                        "Не хватает в ${diff.targetTable}: ${diff.missingInTarget.size} • Лишних: ${diff.extraInTarget.size} • Разные типы: ${diff.typeMismatches.size}",
+                        color = IdeColors.Primary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Surface(
+                        color = IdeColors.Background,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
+                    ) {
+                        Text(
+                            text = diff.alterSql,
+                            color = IdeColors.OnSurface,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            diffResult?.let { diff ->
+                Button(
+                    onClick = {
+                        viewModel.addNewSqlTab(diff.alterSql)
+                        onDismiss()
+                    }
+                ) { Text("Открыть в SQL") }
+            } ?: TextButton(onClick = onDismiss) { Text("Закрыть") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
 }
 
 private data class DraftColumn(

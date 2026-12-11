@@ -5,10 +5,14 @@ import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.IndexInfo
 import com.droidbeaver.app.model.QueryResult
+import com.droidbeaver.app.model.SearchOperator
+import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.TableInfo
 
 interface DatabaseSession {
     val config: ConnectionConfig
+
+    fun applyRuntimeSettings(connectTimeoutSec: Int, queryTimeoutSec: Int, maxRows: Int) {}
 
     suspend fun testConnection(): Result<String>
     suspend fun connect(): Result<Unit>
@@ -30,13 +34,17 @@ interface DatabaseSession {
         ascending: Boolean = true,
         filterWhere: String? = null,
         searchQuery: String? = null,
-        searchColumns: List<String> = emptyList()
+        searchColumns: List<String> = emptyList(),
+        searchOperator: SearchOperator = SearchOperator.CONTAINS
     ): Result<QueryResult>
 
     suspend fun executeQuery(sql: String): Result<QueryResult>
     suspend fun explainQuery(sql: String): Result<QueryResult>
     fun cancelCurrentQuery()
     suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats>
+
+    suspend fun getServerMonitorData(): Result<ServerMonitorData>
+    suspend fun killProcess(processId: String): Result<Unit>
 
     suspend fun updateCell(
         schema: String?,
