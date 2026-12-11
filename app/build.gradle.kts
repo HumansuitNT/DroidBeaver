@@ -1,6 +1,13 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
 }
 
 android {
@@ -20,6 +27,21 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksFile = file("droidbeaver-release.jks")
+            if (ksFile.exists()) {
+                storeFile = ksFile
+                storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+                    ?: localProps.getProperty("signing.storePassword")
+                keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+                    ?: localProps.getProperty("signing.keyAlias")
+                keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+                    ?: localProps.getProperty("signing.keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -27,7 +49,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            val releaseKs = file("droidbeaver-release.jks")
+            signingConfig = if (releaseKs.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
