@@ -45,13 +45,11 @@ object SqlHighlighter {
     // Group 6: numeric literal
     // Group 7: Unicode identifier / keyword / function
     private val TOKEN_REGEX = Pattern.compile(
-        """(--[^\n]*)|(/\*[\s\S]*?\*/)|(\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$)[\s\S]*?\3|('(?:''|[^'])*')|("(?:""|[^"])*"|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\])|(\b\d+(?:\.\d+)?\b)|([\p{L}_][\p{L}\p{N}_]*)""",
-        Pattern.UNICODE_CHARACTER_CLASS
+        """(--[^\n]*)|(/\*[\s\S]*?\*/)|(\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$)[\s\S]*?\3|('(?:''|[^'])*')|("(?:""|[^"])*"|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\])|(\b\d+(?:\.\d+)?\b)|([\p{L}_][\p{L}\p{N}_]*)"""
     ).toRegex()
 
     private val TRAILING_TOKEN_REGEX = Pattern.compile(
-        """([\p{L}\p{N}_]+)$""",
-        Pattern.UNICODE_CHARACTER_CLASS
+        """([\p{L}\p{N}_]+)$"""
     ).toRegex()
 
     private val DESTRUCTIVE_SQL_REGEX = Regex(

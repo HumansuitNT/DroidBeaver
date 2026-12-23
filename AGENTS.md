@@ -38,7 +38,7 @@ CI workflow: `.github/workflows/auto-release.yml` builds `:app:assembleGithubRel
 - **SQLite**: Android `SQLiteDatabase` (opens `OPEN_READONLY` when `config.readOnly == true`; Cyrillic/Unicode case-insensitive search falls back to Kotlin `lowercase()` filtering because SQLite `LIKE` is ASCII-only).
 - **Redis**: Custom RESP2 TCP/TLS client (`RedisDatabaseSession.kt`, UTF-8 byte-length framing, per-command socket cleanup on `IOException`).
 - **Unicode / Cyrillic Invariants**:
-  - Never use ASCII-only `[A-Za-z0-9_]` regexes for SQL identifiers, autocomplete, or filename sanitization — always use `[\p{L}\p{N}_]` and `Pattern.UNICODE_CHARACTER_CLASS`.
+  - Never use ASCII-only `[A-Za-z0-9_]` regexes for SQL identifiers, autocomplete, or filename sanitization — always use `[\p{L}\p{N}_]`. Android rejects the Pattern.UNICODE_CHARACTER_CLASS flag, so omit it.
   - CSV export (`DataExporter.toCsv`) emits UTF-8 BOM (`\uFEFF`) for Excel compatibility; `DataImporter.decodeTextBytes` auto-detects UTF-8 / UTF-16LE/BE BOM / CP1251 fallback; `parseCsv` strips BOM before parsing and auto-detects `;` vs `,`.
   - Always use `Locale.US` with `String.format` for numeric formatting.
 
