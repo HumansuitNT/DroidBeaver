@@ -43,7 +43,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -117,16 +117,31 @@ class MainActivity : FragmentActivity() {
                     else -> 2
                 }
 
-                // Gmail-style Predictive Back state (live preview of destination screen underneath)
+                // Gmail-style Predictive Back state:
+                // - In Settings: 1st swipe immediately reveals previous screen underneath.
+                // - In DB Navigator: 1st swipe gives a subtle rubber-band nudge + arms 2.5s double-back;
+                //   2nd swipe (while armed) reveals ConnectionsScreen live underneath like Gmail and disconnects on release.
                 var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
                 var predictiveBackEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
-                var lastDisconnectBackMs by remember { mutableLongStateOf(0L) }
+                var disconnectArmed by remember { mutableStateOf(false) }
                 val density = LocalDensity.current
+
+                LaunchedEffect(disconnectArmed) {
+                    if (disconnectArmed) {
+                        kotlinx.coroutines.delay(2500L)
+                        disconnectArmed = false
+                    }
+                }
+                LaunchedEffect(state.activeConnection?.id, state.showSettingsScreen) {
+                    disconnectArmed = false
+                    predictiveBackProgress = 0f
+                }
 
                 val canPredictiveBack = !state.isAppLocked && (
                     state.showSettingsScreen ||
                         (state.activeConnection != null && state.currentTab == WorkspaceTab.NAVIGATOR)
                     )
+                val showFullBackPreview = state.showSettingsScreen || disconnectArmed
 
                 PredictiveBackHandler(enabled = canPredictiveBack) { progressFlow ->
                     try {
@@ -138,12 +153,11 @@ class MainActivity : FragmentActivity() {
                         if (state.showSettingsScreen) {
                             vm.closeSettings()
                         } else if (state.activeConnection != null) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastDisconnectBackMs <= 2500L) {
-                                lastDisconnectBackMs = 0L
+                            if (disconnectArmed) {
+                                disconnectArmed = false
                                 vm.disconnect()
                             } else {
-                                lastDisconnectBackMs = now
+                                disconnectArmed = true
                                 vm.showBanner(str.backPressAgainToDisconnect)
                             }
                         }
@@ -169,8 +183,8 @@ class MainActivity : FragmentActivity() {
                         .fillMaxSize()
                         .hyperPointerTracker()
                 ) {
-                    // Underlying destination preview revealed during Gmail-style Predictive Back swipe
-                    if (smoothBackProgress > 0.005f && canPredictiveBack) {
+                    // Underlying destination preview revealed only when back will actually leave the screen
+                    if (smoothBackProgress > 0.005f && canPredictiveBack && showFullBackPreview) {
                         val underScale = 0.95f + 0.05f * smoothBackProgress
                         val dimAlpha = 0.38f * (1f - smoothBackProgress)
                         Box(
@@ -194,11 +208,13 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
-                    // Active screen with smooth GPU symmetric transitions + live Predictive Back card shrink
+                    // Active screen: full Gmail card shrink when armed/Settings, subtle rubber-band nudge on 1st DB back
                     val shiftSign = if (predictiveBackEdge == BackEventCompat.EDGE_LEFT) 1f else -1f
-                    val backShiftPx = with(density) { 26.dp.toPx() } * smoothBackProgress * shiftSign
-                    val backScale = 1f - 0.14f * smoothBackProgress
-                    val backCornerDp = (28f * smoothBackProgress).dp
+                    val backShiftPx = with(density) {
+                        (if (showFullBackPreview) 26.dp else 10.dp).toPx()
+                    } * smoothBackProgress * shiftSign
+                    val backScale = if (showFullBackPreview) 1f - 0.14f * smoothBackProgress else 1f
+                    val backCornerDp = if (showFullBackPreview) (28f * smoothBackProgress).dp else 0.dp
 
                     Box(
                         modifier = Modifier
@@ -208,9 +224,11 @@ class MainActivity : FragmentActivity() {
                                     scaleX = backScale
                                     scaleY = backScale
                                     translationX = backShiftPx
-                                    shadowElevation = with(density) { (22f * smoothBackProgress).dp.toPx() }
-                                    shape = RoundedCornerShape(backCornerDp)
-                                    clip = true
+                                    if (showFullBackPreview) {
+                                        shadowElevation = with(density) { (22f * smoothBackProgress).dp.toPx() }
+                                        shape = RoundedCornerShape(backCornerDp)
+                                        clip = true
+                                    }
                                 }
                             }
                     ) {

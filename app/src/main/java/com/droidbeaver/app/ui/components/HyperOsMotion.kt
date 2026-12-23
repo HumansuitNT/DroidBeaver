@@ -311,8 +311,6 @@ fun Modifier.hyperTactile(
             translationX = shiftX
             translationY = shiftY
             cameraDistance = 6.5f * density.density
-            shape = glowShape
-            clip = true
         }
         .drawWithContent {
             drawContent()

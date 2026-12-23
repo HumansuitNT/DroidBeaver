@@ -261,12 +261,13 @@ fun WorkspaceScreen(
                                 animationSpec = tween(200),
                                 label = "tabBorder"
                             )
+                            val tabShape = RoundedCornerShape(10.dp)
                             Row(
                                 modifier = Modifier
-                                    .hyperTactile(pressedScale = 0.94f, maxTiltDeg = 6.5f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(bg)
-                                    .border(if (isSelected) 1.25.dp else 1.dp, border, RoundedCornerShape(10.dp))
+                                    .hyperTactile(pressedScale = 0.95f, maxTiltDeg = 10f, glowShape = tabShape)
+                                    .background(bg, tabShape)
+                                    .border(if (isSelected) 1.25.dp else 1.dp, border, tabShape)
+                                    .clip(tabShape)
                                     .clickable { viewModel.selectOpenTab(tab.id) }
                                     .padding(start = 9.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -297,13 +298,14 @@ fun WorkspaceScreen(
                             }
                         }
 
+                        val addSqlShape = RoundedCornerShape(10.dp)
                         Surface(
                             color = IdeColors.Surface,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = addSqlShape,
                             modifier = Modifier
-                                .hyperTactile(pressedScale = 0.93f, maxTiltDeg = 7f, glowColor = IdeColors.Success)
-                                .border(1.dp, IdeColors.Border, RoundedCornerShape(10.dp))
-                                .clip(RoundedCornerShape(10.dp))
+                                .hyperTactile(pressedScale = 0.95f, maxTiltDeg = 10f, glowColor = IdeColors.Success, glowShape = addSqlShape)
+                                .border(1.dp, IdeColors.Border, addSqlShape)
+                                .clip(addSqlShape)
                                 .clickable { viewModel.addNewSqlTab() }
                         ) {
                             Row(
