@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://humansuitnt.github.io/DroidBeaver/sitemap.xml

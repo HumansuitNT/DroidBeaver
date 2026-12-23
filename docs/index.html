@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DroidBeaver Pro — DBeaver для Android | SQL-клиент для телефона (MySQL, PostgreSQL, SQLite)</title>
+  <meta name="description" content="DroidBeaver Pro — бесплатный мобильный аналог DBeaver и SQL-клиент для Android. Подключение к MySQL, MariaDB, PostgreSQL, MS SQL Server, Redis и SQLite с SSH-туннелем (TOFU SHA-256), ER-диаграммами, Undo, импортом/экспортом CSV/JSON/SQL и шифрованием Android Keystore." />
+  <meta name="keywords" content="DroidBeaver, DBeaver для Android, DBeaver на телефон, SQL клиент Android, БД для телефона, база данных Android, MySQL Android, MariaDB Android, PostgreSQL Android, SQLite редактор Android, Redis клиент Android, MSSQL Android, SSH туннель, ER диаграмма" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://humansuitnt.github.io/DroidBeaver/" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="DroidBeaver Pro — DBeaver & SQL Database Client for Android" />
+  <meta property="og:description" content="Мобильный аналог DBeaver для Android: MySQL, MariaDB, PostgreSQL, MSSQL, Redis, SQLite, SSH-туннель (TOFU), 120 Гц таблица, ER-диаграммы, Undo, биометрия и шифрование Keystore." />
+  <meta property="og:url" content="https://humansuitnt.github.io/DroidBeaver/" />
+
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="DroidBeaver Pro — Mobile DBeaver for Android" />
+  <meta name="twitter:description" content="Open-source SQL database client for Android: MySQL, MariaDB, PostgreSQL, MSSQL, Redis & SQLite." />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "DroidBeaver Pro",
+    "operatingSystem": "Android 8.0+",
+    "applicationCategory": "DeveloperApplication",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://github.com/HumansuitNT/DroidBeaver",
+    "downloadUrl": "https://github.com/HumansuitNT/DroidBeaver/releases/latest",
+    "description": "Free open-source mobile DBeaver alternative and SQL database client for Android supporting MySQL, MariaDB, PostgreSQL, MS SQL Server, Redis, and SQLite with SSH tunneling (TOFU SHA-256), ER diagrams, and Undo.",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111317;
+      --surface: #1a1e24;
+      --border: #2c333d;
+      --text: #e6edf3;
+      --muted: #9aa4b2;
+      --accent: #3ddc84;
+      --accent-dark: #103221;
+      --blue: #58a6ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top, #18222d 0%, var(--bg) 52%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 48px 20px 64px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--accent-dark);
+      color: var(--accent);
+      border: 1px solid rgba(61, 220, 132, 0.35);
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 16px;
+    }
+    h1 {
+      font-size: clamp(30px, 5vw, 46px);
+      line-height: 1.15;
+      margin: 0 0 16px;
+      letter-spacing: -0.02em;
+    }
+    .lead {
+      font-size: 18px;
+      color: var(--muted);
+      max-width: 720px;
+      margin: 0 0 28px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 44px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); opacity: 0.94; }
+    .btn-primary {
+      background: var(--accent);
+      color: #0b1912;
+    }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin-bottom: 40px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px;
+    }
+    .card h2 {
+      font-size: 17px;
+      margin: 0 0 8px;
+      color: var(--text);
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14.5px;
+    }
+    .section-title {
+      font-size: 22px;
+      margin: 36px 0 12px;
+    }
+    .tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .tag {
+      font-size: 13px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    footer {
+      margin-top: 52px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    footer a { color: var(--blue); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <span class="badge">Android 8.0+ · Kotlin 2.0 · Open Source (MIT)</span>
+    <h1>DroidBeaver Pro — DBeaver для Android и SQL-клиент для телефона</h1>
+    <p class="lead">
+      Нативный мобильный менеджер баз данных для смартфонов и планшетов.
+      Работайте с <strong>MySQL, MariaDB, PostgreSQL, MS SQL Server, Redis и SQLite</strong>
+      напрямую с телефона — с SSH-туннелированием (TOFU SHA-256), ER-диаграммами, откатом изменений (Undo) и шифрованием паролей в Android Keystore.
+    </p>
+
+    <div class="actions">
+      <a class="btn btn-primary" href="https://github.com/HumansuitNT/DroidBeaver/releases/latest">Скачать APK (GitHub Releases)</a>
+      <a class="btn btn-secondary" href="https://github.com/HumansuitNT/DroidBeaver">Исходный код на GitHub</a>
+    </div>
+
+    <div class="grid">
+      <article class="card">
+        <h2>Все популярные СУБД</h2>
+        <p>Прямое подключение к MySQL / MariaDB (<code>utf8mb4</code>), PostgreSQL 42.7, MS SQL Server (Unicode), Redis (RESP2 с изоляцией <code>db0..dbN</code>) и локальным файлам SQLite.</p>
+      </article>
+      <article class="card">
+        <h2>Безопасный SSH-туннель</h2>
+        <p>Обновлённый <code>mwiede/jsch</code> с проверкой ключа сервера TOFU (SHA-256 отпечаток), предупреждением о MitM-подмене и настраиваемыми режимами TLS (<code>verify-full</code>).</p>
+      </article>
+      <article class="card">
+        <h2>Таблица 120 Гц и SQL-редактор</h2>
+        <p>Плавная отрисовка строк через Skia Canvas, подсветка и автодополнение с кириллицей, умный SQL-лексер (<code>$$...$$</code>), ER-диаграммы и быстрые графики.</p>
+      </article>
+      <article class="card">
+        <h2>Защита данных и бэкапы</h2>
+        <p>Атомарные транзакции, проверка затронутых строк, безопасный Undo по возвращённому PK, импорт/экспорт CSV/JSON/SQL (UTF-8 / CP1251), <code>FLAG_SECURE</code> и биометрия.</p>
+      </article>
+    </div>
+
+    <h2 class="section-title">English Overview</h2>
+    <p class="lead">
+      <strong>DroidBeaver Pro</strong> is a free, open-source <strong>mobile DBeaver alternative for Android</strong>.
+      Manage <strong>MySQL, MariaDB, PostgreSQL, MS SQL Server, Redis, and SQLite</strong> databases from your phone with SSH tunneling (TOFU SHA-256), a 120Hz Canvas data grid, visual ER diagrams, Server Monitor, Schema Diff, Undo/Audit Log, CSV/JSON/SQL import &amp; export, biometric lock, and hardware-backed Android Keystore encryption.
+    </p>
+
+    <div class="tags">
+      <span class="tag">DBeaver Android</span>
+      <span class="tag">SQL клиент на телефон</span>
+      <span class="tag">MySQL / MariaDB</span>
+      <span class="tag">PostgreSQL</span>
+      <span class="tag">SQLite Editor</span>
+      <span class="tag">Redis Client</span>
+      <span class="tag">MS SQL Server</span>
+      <span class="tag">SSH Tunnel TOFU</span>
+      <span class="tag">Jetpack Compose</span>
+    </div>
+
+    <footer>
+      <span>© 2026 DroidBeaver Pro · MIT License</span>
+      <span>
+        <a href="https://github.com/HumansuitNT/DroidBeaver">GitHub Repository</a> ·
+        <a href="https://github.com/HumansuitNT/DroidBeaver/releases/latest">Latest Release</a>
+      </span>
+    </footer>
+  </main>
+</body>
+</html>
