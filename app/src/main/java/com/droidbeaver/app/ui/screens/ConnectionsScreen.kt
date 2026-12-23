@@ -2,11 +2,14 @@ package com.droidbeaver.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import com.droidbeaver.app.ui.components.HyperScreenMorph
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -345,22 +348,29 @@ private fun ConnectionCard(
     } else {
         IdeColors.Border
     }
+    val cardShape = RoundedCornerShape(16.dp)
     Surface(
         color = IdeColors.Surface,
-        shape = RoundedCornerShape(16.dp),
+        shape = cardShape,
+        border = BorderStroke(if (config.envTag != EnvironmentTag.NONE) 1.5.dp else 1.dp, cardBorder),
         modifier = Modifier
             .fillMaxWidth()
             .hyperAnchor(anchor)
             .hyperTactile(
-                pressedScale = 0.97f,
-                maxTiltDeg = 5.5f,
-                maxShiftDp = 2.dp,
+                pressedScale = 0.98f,
+                maxTiltDeg = 12f,
+                maxShiftDp = 2.5.dp,
                 glowColor = Color(config.type.accentColor),
-                glowAlpha = 0.12f
+                glowAlpha = 0.14f,
+                glowShape = cardShape
             )
-            .border(if (config.envTag != EnvironmentTag.NONE) 1.5.dp else 1.dp, cardBorder, RoundedCornerShape(16.dp))
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onConnect)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                HyperScreenMorph.lastSourceBounds = anchor.boundsInRoot
+                onConnect()
+            }
     ) {
         Column {
             if (config.envTag != EnvironmentTag.NONE) {

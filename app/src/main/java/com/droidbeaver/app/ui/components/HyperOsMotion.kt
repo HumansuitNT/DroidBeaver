@@ -95,12 +95,12 @@ import kotlinx.coroutines.delay
  */
 fun Modifier.hyperTactile(
     enabled: Boolean = true,
-    pressedScale: Float = 0.94f,
-    maxTiltDeg: Float = 8f,
-    maxShiftDp: Dp = 2.dp,
+    pressedScale: Float = 0.975f,
+    maxTiltDeg: Float = 16f,
+    maxShiftDp: Dp = 2.5.dp,
     glowColor: Color = Color.White,
     glowAlpha: Float = 0.14f,
-    glowShape: Shape = RectangleShape
+    glowShape: Shape = RoundedCornerShape(14.dp)
 ): Modifier = composed {
     if (!enabled) return@composed this
 
@@ -115,7 +115,7 @@ fun Modifier.hyperTactile(
     val scale by animateFloatAsState(
         targetValue = if (isPressed) pressedScale else 1f,
         animationSpec = spring(
-            dampingRatio = 0.42f,
+            dampingRatio = 0.40f,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "hyperScale"
@@ -123,7 +123,7 @@ fun Modifier.hyperTactile(
     val rotY by animateFloatAsState(
         targetValue = if (isPressed) normalizedX * maxTiltDeg else 0f,
         animationSpec = spring(
-            dampingRatio = 0.50f,
+            dampingRatio = 0.46f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperRotY"
@@ -131,7 +131,7 @@ fun Modifier.hyperTactile(
     val rotX by animateFloatAsState(
         targetValue = if (isPressed) -normalizedY * maxTiltDeg else 0f,
         animationSpec = spring(
-            dampingRatio = 0.50f,
+            dampingRatio = 0.46f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperRotX"
@@ -139,7 +139,7 @@ fun Modifier.hyperTactile(
     val shiftX by animateFloatAsState(
         targetValue = if (isPressed) normalizedX * maxShiftPx else 0f,
         animationSpec = spring(
-            dampingRatio = 0.55f,
+            dampingRatio = 0.50f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperShiftX"
@@ -147,14 +147,14 @@ fun Modifier.hyperTactile(
     val shiftY by animateFloatAsState(
         targetValue = if (isPressed) normalizedY * maxShiftPx else 0f,
         animationSpec = spring(
-            dampingRatio = 0.55f,
+            dampingRatio = 0.50f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperShiftY"
     )
     val animatedGlow by animateFloatAsState(
         targetValue = if (isPressed) glowAlpha else 0f,
-        animationSpec = tween(durationMillis = if (isPressed) 90 else 220),
+        animationSpec = tween(durationMillis = if (isPressed) 85 else 210),
         label = "hyperGlow"
     )
 
@@ -190,13 +190,20 @@ fun Modifier.hyperTactile(
             }
         }
         .graphicsLayer {
+            // Hinge on the opposite side of the finger so the pressed side visibly caves inward (HyperOS 4 style)
+            transformOrigin = TransformOrigin(
+                pivotFractionX = (0.5f - normalizedX * 0.30f).coerceIn(0.15f, 0.85f),
+                pivotFractionY = (0.5f - normalizedY * 0.30f).coerceIn(0.15f, 0.85f)
+            )
             scaleX = scale
             scaleY = scale
             rotationX = rotX
             rotationY = rotY
             translationX = shiftX
             translationY = shiftY
-            cameraDistance = 14f * density.density
+            cameraDistance = 6.5f * density.density
+            shape = glowShape
+            clip = true
         }
         .drawWithContent {
             drawContent()
@@ -298,12 +305,11 @@ fun HyperButton(
         modifier = modifier
             .hyperTactile(
                 enabled = enabled,
-                pressedScale = 0.94f,
-                maxTiltDeg = 7.5f,
+                pressedScale = 0.97f,
+                maxTiltDeg = 16f,
                 glowColor = if (style == HyperButtonStyle.FILLED) Color.White else accentColor,
                 glowShape = shape
             )
-            .clip(shape)
             .clickable(
                 enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
@@ -368,15 +374,14 @@ fun HyperIconButton(
             .size(size)
             .hyperTactile(
                 enabled = enabled,
-                pressedScale = 0.90f,
-                maxTiltDeg = 10f,
-                maxShiftDp = 1.5.dp,
+                pressedScale = 0.95f,
+                maxTiltDeg = 18f,
+                maxShiftDp = 1.8.dp,
                 glowColor = if (active) activeColor else Color.White,
                 glowAlpha = 0.18f,
                 glowShape = shape
             )
-            .clip(shape)
-            .background(bgColor)
+            .background(bgColor, shape)
             .border(1.dp, borderColor, shape)
             .clickable(
                 enabled = enabled,
@@ -456,14 +461,13 @@ fun HyperChip(
         modifier = modifier
             .hyperTactile(
                 enabled = enabled,
-                pressedScale = 0.93f,
-                maxTiltDeg = 7f,
-                maxShiftDp = 1.5.dp,
+                pressedScale = 0.965f,
+                maxTiltDeg = 16f,
+                maxShiftDp = 1.8.dp,
                 glowColor = activeColor,
                 glowShape = shape
             )
-            .clip(shape)
-            .background(bgColor)
+            .background(bgColor, shape)
             .border(if (selected) 1.25.dp else 1.dp, borderColor, shape)
             .clickable(
                 enabled = enabled,
@@ -513,15 +517,18 @@ fun HyperCard(
         modifier
             .hyperTactile(
                 enabled = true,
-                pressedScale = 0.97f,
-                maxTiltDeg = 5.5f,
-                maxShiftDp = 2.dp,
+                pressedScale = 0.98f,
+                maxTiltDeg = 12f,
+                maxShiftDp = 2.5.dp,
                 glowColor = activeBorderColor,
-                glowAlpha = 0.11f,
+                glowAlpha = 0.12f,
                 glowShape = shape
             )
-            .clip(shape)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
     } else {
         modifier
     }
@@ -555,7 +562,94 @@ fun Modifier.hyperAnchor(anchor: HyperAnchorBounds): Modifier =
     }
 
 /**
- * HyperOS 4 container-morph dialog that expands with spring physics from [anchor]'s screen position.
+ * Shared registry for full-screen morph transitions (e.g., tapping a database card to morph into WorkspaceScreen).
+ */
+object HyperScreenMorph {
+    var lastSourceBounds by mutableStateOf<Rect?>(null)
+}
+
+/**
+ * Wraps a destination screen so it morphs directly from [HyperScreenMorph.lastSourceBounds]
+ * into full screen when [transitionKey] changes.
+ */
+@Composable
+fun HyperScreenMorphReveal(
+    transitionKey: Any?,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val sourceRect = remember(transitionKey) { HyperScreenMorph.lastSourceBounds }
+    var targetRect by remember { mutableStateOf<Rect?>(null) }
+    var entered by remember(transitionKey) { mutableStateOf(false) }
+
+    LaunchedEffect(transitionKey) {
+        entered = false
+        entered = true
+    }
+
+    val progress by animateFloatAsState(
+        targetValue = if (entered) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.82f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "screenMorphProgress"
+    )
+
+    val p = progress.coerceIn(0f, 1f)
+    val startScaleX = if (sourceRect != null && targetRect != null && targetRect!!.width > 1f) {
+        (sourceRect.width / targetRect!!.width).coerceIn(0.18f, 1f)
+    } else 0.86f
+    val startScaleY = if (sourceRect != null && targetRect != null && targetRect!!.height > 1f) {
+        (sourceRect.height / targetRect!!.height).coerceIn(0.08f, 1f)
+    } else 0.86f
+    val startTx = if (sourceRect != null && targetRect != null) {
+        sourceRect.center.x - targetRect!!.center.x
+    } else 0f
+    val startTy = if (sourceRect != null && targetRect != null) {
+        sourceRect.center.y - targetRect!!.center.y
+    } else 40f
+
+    val currentScaleX = startScaleX + (1f - startScaleX) * p
+    val currentScaleY = startScaleY + (1f - startScaleY) * p
+    val currentTx = startTx * (1f - p)
+    val currentTy = startTy * (1f - p)
+    val cornerDp = (22f * (1f - p)).coerceAtLeast(0f).dp
+    val contentAlpha = ((p - 0.08f) / 0.92f).coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    val b = coords.boundsInRoot()
+                    if (b.width > 0f && b.height > 0f) targetRect = b
+                }
+            }
+            .graphicsLayer {
+                if (p < 0.999f) {
+                    scaleX = currentScaleX
+                    scaleY = currentScaleY
+                    translationX = currentTx
+                    translationY = currentTy
+                    shape = RoundedCornerShape(cornerDp)
+                    clip = true
+                }
+            }
+            .background(IdeColors.Background)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = if (p >= 0.99f) 1f else contentAlpha }
+        ) {
+            content()
+        }
+    }
+}
+
+/**
+ * HyperOS 4 container-morph dialog that flows directly from [anchor]'s exact button rectangle into the dialog window.
  */
 @Composable
 fun HyperMorphDialog(
@@ -575,7 +669,7 @@ fun HyperMorphDialog(
             animateIn = true
         } else if (renderDialog) {
             animateIn = false
-            delay(190L)
+            delay(210L)
             renderDialog = false
         }
     }
@@ -591,54 +685,51 @@ fun HyperMorphDialog(
     ) {
         SecureDialogWindow(screenProtection)
 
-        var rootSize by remember { mutableStateOf(IntSize.Zero) }
+        var targetRect by remember { mutableStateOf<Rect?>(null) }
         var entered by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { entered = true }
         val active = animateIn && entered
 
-        val scale by animateFloatAsState(
-            targetValue = if (active) 1f else 0.28f,
-            animationSpec = spring(
-                dampingRatio = 0.76f,
-                stiffness = Spring.StiffnessMediumLow
-            ),
-            label = "morphDialogScale"
-        )
-        val alpha by animateFloatAsState(
+        val progress by animateFloatAsState(
             targetValue = if (active) 1f else 0f,
-            animationSpec = tween(durationMillis = if (active) 170 else 150),
-            label = "morphDialogAlpha"
-        )
-        val scrimAlpha by animateFloatAsState(
-            targetValue = if (active) 0.56f else 0f,
-            animationSpec = tween(durationMillis = if (active) 190 else 150),
-            label = "morphDialogScrim"
-        )
-        val cornerRadius by animateDpAsState(
-            targetValue = if (active) 20.dp else 28.dp,
             animationSpec = spring(
                 dampingRatio = 0.80f,
                 stiffness = Spring.StiffnessMediumLow
             ),
-            label = "morphDialogCorner"
+            label = "morphDialogProgress"
+        )
+        val scrimAlpha by animateFloatAsState(
+            targetValue = if (active) 0.56f else 0f,
+            animationSpec = tween(durationMillis = if (active) 210 else 160),
+            label = "morphDialogScrim"
         )
 
-        val origin = remember(anchor?.boundsInRoot, rootSize) {
-            val rect = anchor?.boundsInRoot
-            if (rect != null && rootSize.width > 0 && rootSize.height > 0) {
-                TransformOrigin(
-                    pivotFractionX = (rect.center.x / rootSize.width.toFloat()).coerceIn(0.08f, 0.92f),
-                    pivotFractionY = (rect.center.y / rootSize.height.toFloat()).coerceIn(0.08f, 0.92f)
-                )
-            } else {
-                TransformOrigin.Center
-            }
-        }
+        val p = progress.coerceIn(0f, 1f)
+        val anchorRect = anchor?.boundsInRoot
+        val startScaleX = if (anchorRect != null && targetRect != null && targetRect!!.width > 1f) {
+            (anchorRect.width / targetRect!!.width).coerceIn(0.10f, 1f)
+        } else 0.28f
+        val startScaleY = if (anchorRect != null && targetRect != null && targetRect!!.height > 1f) {
+            (anchorRect.height / targetRect!!.height).coerceIn(0.08f, 1f)
+        } else 0.24f
+        val startTx = if (anchorRect != null && targetRect != null) {
+            anchorRect.center.x - targetRect!!.center.x
+        } else 0f
+        val startTy = if (anchorRect != null && targetRect != null) {
+            anchorRect.center.y - targetRect!!.center.y
+        } else 0f
+
+        val currentScaleX = startScaleX + (1f - startScaleX) * p
+        val currentScaleY = startScaleY + (1f - startScaleY) * p
+        val currentTx = startTx * (1f - p)
+        val currentTy = startTy * (1f - p)
+        val cornerRadius = (14f + 8f * p).dp
+        val containerAlpha = (p / 0.14f).coerceIn(0f, 1f)
+        val contentAlpha = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onSizeChanged { rootSize = it }
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -650,37 +741,53 @@ fun HyperMorphDialog(
                 .padding(horizontal = 16.dp, vertical = 20.dp),
             contentAlignment = Alignment.Center
         ) {
-            Surface(
-                color = IdeColors.Surface,
-                shape = RoundedCornerShape(cornerRadius),
-                border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f)),
-                shadowElevation = 18.dp,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = maxWidth)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        this.alpha = alpha
-                        transformOrigin = origin
+                    .onGloballyPositioned { coords ->
+                        if (coords.isAttached) {
+                            val b = coords.boundsInRoot()
+                            if (b.width > 0f && b.height > 0f) targetRect = b
+                        }
                     }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {}
-                    )
             ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    content = content
-                )
+                Surface(
+                    color = IdeColors.Surface,
+                    shape = RoundedCornerShape(cornerRadius),
+                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f)),
+                    shadowElevation = 18.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer {
+                            scaleX = currentScaleX
+                            scaleY = currentScaleY
+                            translationX = currentTx
+                            translationY = currentTy
+                            alpha = containerAlpha
+                            shape = RoundedCornerShape(cornerRadius)
+                            clip = true
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(18.dp)
+                            .graphicsLayer { alpha = contentAlpha },
+                        content = content
+                    )
+                }
             }
         }
     }
 }
 
 /**
- * HyperOS 4 expandable half-screen / full-screen morph sheet originating from [anchor] or the bottom edge.
+ * HyperOS 4 expandable half-screen / full-screen morph sheet flowing directly from [anchor]'s exact rectangle.
  */
 @Composable
 fun HyperMorphSheet(
@@ -705,7 +812,7 @@ fun HyperMorphSheet(
             animateIn = true
         } else if (renderSheet) {
             animateIn = false
-            delay(200L)
+            delay(220L)
             renderSheet = false
         }
     }
@@ -721,7 +828,7 @@ fun HyperMorphSheet(
     ) {
         SecureDialogWindow(screenProtection)
 
-        var rootSize by remember { mutableStateOf(IntSize.Zero) }
+        var targetRect by remember { mutableStateOf<Rect?>(null) }
         var entered by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { entered = true }
         val active = animateIn && entered
@@ -730,54 +837,56 @@ fun HyperMorphSheet(
         val animatedHeightFraction by animateFloatAsState(
             targetValue = targetFraction,
             animationSpec = spring(
-                dampingRatio = 0.76f,
+                dampingRatio = 0.78f,
                 stiffness = Spring.StiffnessMediumLow
             ),
             label = "morphSheetHeight"
         )
-        val scale by animateFloatAsState(
-            targetValue = if (active) 1f else 0.35f,
+        val progress by animateFloatAsState(
+            targetValue = if (active) 1f else 0f,
             animationSpec = spring(
-                dampingRatio = 0.75f,
+                dampingRatio = 0.80f,
                 stiffness = Spring.StiffnessMediumLow
             ),
-            label = "morphSheetScale"
-        )
-        val alpha by animateFloatAsState(
-            targetValue = if (active) 1f else 0f,
-            animationSpec = tween(durationMillis = if (active) 180 else 160),
-            label = "morphSheetAlpha"
+            label = "morphSheetProgress"
         )
         val scrimAlpha by animateFloatAsState(
             targetValue = if (active) 0.54f else 0f,
-            animationSpec = tween(durationMillis = if (active) 200 else 160),
+            animationSpec = tween(durationMillis = if (active) 210 else 160),
             label = "morphSheetScrim"
         )
-        val slideOffsetY by animateFloatAsState(
-            targetValue = if (active) 0f else 180f,
-            animationSpec = spring(
-                dampingRatio = 0.78f,
-                stiffness = Spring.StiffnessMediumLow
-            ),
-            label = "morphSheetSlide"
-        )
 
-        val origin = remember(anchor?.boundsInRoot, rootSize) {
-            val rect = anchor?.boundsInRoot
-            if (rect != null && rootSize.width > 0 && rootSize.height > 0) {
-                TransformOrigin(
-                    pivotFractionX = (rect.center.x / rootSize.width.toFloat()).coerceIn(0.10f, 0.90f),
-                    pivotFractionY = (rect.center.y / rootSize.height.toFloat()).coerceIn(0.10f, 0.95f)
-                )
-            } else {
-                TransformOrigin(0.5f, 1f)
-            }
-        }
+        val p = progress.coerceIn(0f, 1f)
+        val anchorRect = anchor?.boundsInRoot
+        val startScaleX = if (anchorRect != null && targetRect != null && targetRect!!.width > 1f) {
+            (anchorRect.width / targetRect!!.width).coerceIn(0.10f, 1f)
+        } else 0.92f
+        val startScaleY = if (anchorRect != null && targetRect != null && targetRect!!.height > 1f) {
+            (anchorRect.height / targetRect!!.height).coerceIn(0.06f, 1f)
+        } else 0.25f
+        val startTx = if (anchorRect != null && targetRect != null) {
+            anchorRect.center.x - targetRect!!.center.x
+        } else 0f
+        val startTy = if (anchorRect != null && targetRect != null) {
+            anchorRect.center.y - targetRect!!.center.y
+        } else 240f
+
+        val currentScaleX = startScaleX + (1f - startScaleX) * p
+        val currentScaleY = startScaleY + (1f - startScaleY) * p
+        val currentTx = startTx * (1f - p)
+        val currentTy = startTy * (1f - p)
+        val sheetShape = RoundedCornerShape(
+            topStart = 24.dp,
+            topEnd = 24.dp,
+            bottomStart = (18f * (1f - p)).dp,
+            bottomEnd = (18f * (1f - p)).dp
+        )
+        val containerAlpha = (p / 0.14f).coerceIn(0f, 1f)
+        val contentAlpha = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onSizeChanged { rootSize = it }
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -787,101 +896,115 @@ fun HyperMorphSheet(
                 .statusBarsPadding(),
             contentAlignment = Alignment.BottomCenter
         ) {
-            Surface(
-                color = IdeColors.Surface,
-                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.75f)),
-                shadowElevation = 22.dp,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(animatedHeightFraction)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationY = slideOffsetY
-                        this.alpha = alpha
-                        transformOrigin = origin
+                    .onGloballyPositioned { coords ->
+                        if (coords.isAttached) {
+                            val b = coords.boundsInRoot()
+                            if (b.width > 0f && b.height > 0f) targetRect = b
+                        }
                     }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {}
-                    )
             ) {
-                Column(
+                Surface(
+                    color = IdeColors.Surface,
+                    shape = sheetShape,
+                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.75f)),
+                    shadowElevation = 22.dp,
                     modifier = Modifier
                         .fillMaxSize()
-                        .navigationBarsPadding()
-                        .imePadding()
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .graphicsLayer {
+                            scaleX = currentScaleX
+                            scaleY = currentScaleY
+                            translationX = currentTx
+                            translationY = currentTy
+                            alpha = containerAlpha
+                            shape = sheetShape
+                            clip = true
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
                 ) {
-                    // Drag / expand pill handle
-                    Box(
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(
-                                enabled = expandable,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { expandedFull = !expandedFull }
-                            .padding(vertical = 4.dp),
-                        contentAlignment = Alignment.Center
+                            .fillMaxSize()
+                            .navigationBarsPadding()
+                            .imePadding()
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                            .graphicsLayer { alpha = contentAlpha }
                     ) {
+                        // Drag / expand pill handle
                         Box(
                             modifier = Modifier
-                                .width(42.dp)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(IdeColors.OnSurfaceMuted.copy(alpha = 0.45f))
-                        )
-                    }
-
-                    Spacer(Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = title,
-                            color = IdeColors.OnSurface,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (headerExtra != null) {
-                            headerExtra()
+                                .fillMaxWidth()
+                                .clickable(
+                                    enabled = expandable,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { expandedFull = !expandedFull }
+                                .padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(42.dp)
+                                    .height(4.dp)
+                                    .clip(CircleShape)
+                                    .background(IdeColors.OnSurfaceMuted.copy(alpha = 0.45f))
+                            )
                         }
-                        if (expandable) {
+
+                        Spacer(Modifier.height(6.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = title,
+                                color = IdeColors.OnSurface,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (headerExtra != null) {
+                                headerExtra()
+                            }
+                            if (expandable) {
+                                HyperIconButton(
+                                    icon = if (expandedFull) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
+                                    contentDescription = null,
+                                    onClick = { expandedFull = !expandedFull },
+                                    active = expandedFull,
+                                    size = 32.dp,
+                                    iconSize = 18.dp
+                                )
+                            }
                             HyperIconButton(
-                                icon = if (expandedFull) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
+                                icon = Icons.Default.Close,
                                 contentDescription = null,
-                                onClick = { expandedFull = !expandedFull },
-                                active = expandedFull,
+                                onClick = onDismissRequest,
                                 size = 32.dp,
                                 iconSize = 18.dp
                             )
                         }
-                        HyperIconButton(
-                            icon = Icons.Default.Close,
-                            contentDescription = null,
-                            onClick = onDismissRequest,
-                            size = 32.dp,
-                            iconSize = 18.dp
+
+                        Spacer(Modifier.height(10.dp))
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            content = content
                         )
                     }
-
-                    Spacer(Modifier.height(10.dp))
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        content = content
-                    )
                 }
             }
         }

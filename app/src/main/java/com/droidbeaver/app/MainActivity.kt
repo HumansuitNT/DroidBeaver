@@ -85,13 +85,21 @@ class MainActivity : FragmentActivity() {
                         expectedPin = state.settings.pinCode,
                         onUnlocked = { vm.unlockApp() }
                     )
-                    state.showSettingsScreen -> SettingsScreen(
-                        state = state,
-                        viewModel = vm,
-                        onClose = { vm.closeSettings() }
-                    )
+                    state.showSettingsScreen -> com.droidbeaver.app.ui.components.HyperScreenMorphReveal(
+                        transitionKey = "settings"
+                    ) {
+                        SettingsScreen(
+                            state = state,
+                            viewModel = vm,
+                            onClose = { vm.closeSettings() }
+                        )
+                    }
                     state.activeConnection == null -> ConnectionsScreen(state = state, viewModel = vm)
-                    else -> WorkspaceScreen(state = state, viewModel = vm)
+                    else -> com.droidbeaver.app.ui.components.HyperScreenMorphReveal(
+                        transitionKey = state.activeConnection?.id
+                    ) {
+                        WorkspaceScreen(state = state, viewModel = vm)
+                    }
                 }
 
                 // Android Keystore key reset warning
