@@ -1,8 +1,10 @@
 package com.droidbeaver.app.data
 
 import com.droidbeaver.app.model.DatabaseType
+import com.droidbeaver.app.model.SslMode
 import java.net.URI
 import java.net.URLDecoder
+import java.util.Locale
 
 data class ParsedConnectionUri(
     val type: DatabaseType,
@@ -11,7 +13,8 @@ data class ParsedConnectionUri(
     val database: String,
     val username: String,
     val password: String,
-    val useSsl: Boolean
+    val useSsl: Boolean,
+    val sslMode: SslMode = if (useSsl) SslMode.VERIFY_FULL else SslMode.DISABLE
 )
 
 object ConnectionUriParser {
@@ -21,7 +24,7 @@ object ConnectionUriParser {
         val schemeEnd = trimmed.indexOf("://")
         require(schemeEnd > 0) { "URI должен содержать схему, например mysql://user:pass@host:3306/db" }
 
-        val scheme = trimmed.substring(0, schemeEnd).lowercase()
+        val scheme = trimmed.substring(0, schemeEnd).lowercase(Locale.ROOT)
         val type = when (scheme) {
             "postgres", "postgresql" -> DatabaseType.POSTGRESQL
             "mysql" -> DatabaseType.MYSQL
@@ -31,7 +34,7 @@ object ConnectionUriParser {
             else -> error("Неподдерживаемая схема URI: $scheme")
         }
 
-        // Encode raw spaces and non-ASCII chars so java.net.URI handles Cyrillic & spaces gracefully
+        // Encode raw spaces and non-ASCII Unicode code points so java.net.URI handles Cyrillic, spaces, and emoji
         val sanitized = sanitizeForUri(trimmed)
         val uri = URI(sanitized)
 
@@ -52,12 +55,22 @@ object ConnectionUriParser {
             }
         }
 
-        val query = uri.rawQuery.orEmpty().lowercase()
-        val useSsl = scheme == "rediss" ||
-            query.contains("ssl=true") ||
-            query.contains("usessl=true") ||
-            query.contains("sslmode=require") ||
-            query.contains("sslmode=verify")
+        val queryParams = parseQueryParams(uri.rawQuery.orEmpty())
+        val rawSslMode = queryParams["sslmode"] ?: queryParams["ssl-mode"] ?: queryParams["ssl_mode"]
+        val sslMode = when (rawSslMode?.lowercase(Locale.ROOT)) {
+            "verify-full", "verify_full", "verify-identity", "verify_identity" -> SslMode.VERIFY_FULL
+            "verify-ca", "verify_ca" -> SslMode.VERIFY_CA
+            "require", "required", "trust" -> SslMode.REQUIRE
+            "prefer", "preferred" -> SslMode.PREFER
+            "disable", "disabled", "false", "off" -> SslMode.DISABLE
+            else -> {
+                val sslFlag = queryParams["ssl"]?.equals("true", ignoreCase = true) == true ||
+                    queryParams["usessl"]?.equals("true", ignoreCase = true) == true ||
+                    scheme == "rediss"
+                if (sslFlag) SslMode.VERIFY_FULL else SslMode.DISABLE
+            }
+        }
+        val useSsl = sslMode != SslMode.DISABLE
 
         ParsedConnectionUri(
             type = type,
@@ -66,22 +79,43 @@ object ConnectionUriParser {
             database = database,
             username = username,
             password = password,
-            useSsl = useSsl
+            useSsl = useSsl,
+            sslMode = sslMode
         )
+    }
+
+    private fun parseQueryParams(rawQuery: String): Map<String, String> {
+        if (rawQuery.isBlank()) return emptyMap()
+        val out = linkedMapOf<String, String>()
+        rawQuery.split('&').forEach { pair ->
+            if (pair.isBlank()) return@forEach
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx > 0) {
+                val k = percentDecode(pair.substring(0, eqIdx)).trim().lowercase(Locale.ROOT)
+                val v = percentDecode(pair.substring(eqIdx + 1)).trim()
+                out[k] = v
+            }
+        }
+        return out
     }
 
     private fun sanitizeForUri(input: String): String {
         val sb = StringBuilder(input.length + 16)
-        for (ch in input) {
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            val charCount = Character.charCount(cp)
             when {
-                ch == ' ' -> sb.append("%20")
-                ch.code > 0x7F -> {
-                    ch.toString().toByteArray(Charsets.UTF_8).forEach { b ->
-                        sb.append(String.format("%%%02X", b.toInt() and 0xFF))
+                cp == ' '.code -> sb.append("%20")
+                cp > 0x7F -> {
+                    val bytes = String(Character.toChars(cp)).toByteArray(Charsets.UTF_8)
+                    bytes.forEach { b ->
+                        sb.append(String.format(Locale.ROOT, "%%%02X", b.toInt() and 0xFF))
                     }
                 }
-                else -> sb.append(ch)
+                else -> sb.appendCodePoint(cp)
             }
+            i += charCount
         }
         return sb.toString()
     }

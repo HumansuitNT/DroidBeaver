@@ -6,10 +6,12 @@ import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.IndexInfo
+import com.droidbeaver.app.model.InsertResult
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.ServerProcessInfo
+import com.droidbeaver.app.model.SslMode
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableSizeInfo
 import com.droidbeaver.app.model.TableType
@@ -20,6 +22,7 @@ import java.net.URLEncoder
 import java.sql.Connection
 import java.sql.DatabaseMetaData
 import java.sql.ResultSet
+import java.sql.Statement
 import java.sql.Types
 import java.util.Locale
 import java.util.Properties
@@ -34,7 +37,9 @@ class JdbcDatabaseSession(
     private val connLock = Any()
     private val sshTunnel = SshTunnelManager(knownHostStore)
     @Volatile
-    private var activeStatement: java.sql.Statement? = null
+    private var activeStatement: Statement? = null
+    @Volatile
+    private var activeOperationId: String? = null
     private var connectTimeoutSec: Int = 10
     private var queryTimeoutSec: Int = 45
     private var sqlMaxRows: Int = 1000
@@ -58,18 +63,45 @@ class JdbcDatabaseSession(
     private fun encodeDbName(dbName: String): String =
         URLEncoder.encode(dbName, "UTF-8").replace("+", "%20")
 
-    private fun buildJdbcUrl(effectiveHost: String, effectivePort: Int): String {
+    private fun escapeLike(meta: DatabaseMetaData, value: String): String {
+        val esc = runCatching { meta.searchStringEscape }.getOrNull().orEmpty().ifEmpty { "\\" }
+        return value
+            .replace(esc, "$esc$esc")
+            .replace("%", "${esc}%")
+            .replace("_", "${esc}_")
+    }
+
+    private fun matchesExactTable(
+        rs: ResultSet,
+        expectedTable: String,
+        expectedSchema: String?,
+        tableCol: String = "TABLE_NAME",
+        schemaCol: String = "TABLE_SCHEM"
+    ): Boolean {
+        val actualTable = runCatching { rs.getString(tableCol) }.getOrNull() ?: return false
+        if (!actualTable.equals(expectedTable, ignoreCase = true)) return false
+        if (!expectedSchema.isNullOrBlank()) {
+            val actualSchema = runCatching { rs.getString(schemaCol) }.getOrNull()
+            if (!actualSchema.isNullOrBlank() && !actualSchema.equals(expectedSchema, ignoreCase = true)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    internal fun buildJdbcUrl(effectiveHost: String, effectivePort: Int): String {
         val dbName = config.database.trim()
+        val sslMode = config.effectiveSslMode()
         return when (config.type) {
             DatabaseType.POSTGRESQL -> {
                 val encodedDb = encodeDbName(dbName.ifBlank { "postgres" })
                 val base = "jdbc:postgresql://$effectiveHost:$effectivePort/$encodedDb"
-                val ssl = if (config.useSsl) "&sslmode=require" else ""
+                val ssl = "&sslmode=${sslMode.pgValue}"
                 "$base?connectTimeout=$connectTimeoutSec&socketTimeout=$queryTimeoutSec&stringtype=unspecified&charSet=UTF-8$ssl"
             }
             DatabaseType.MYSQL, DatabaseType.MARIADB -> {
                 val dbPart = if (dbName.isNotBlank()) "/${encodeDbName(dbName)}" else ""
-                val sslParam = if (config.useSsl) "&sslMode=trust" else "&sslMode=disable"
+                val sslParam = "&sslMode=${sslMode.mariaValue}"
                 "jdbc:mariadb://$effectiveHost:$effectivePort$dbPart" +
                     "?permitMysqlScheme=true" +
                     "&connectTimeout=${connectTimeoutSec * 1000}" +
@@ -81,7 +113,12 @@ class JdbcDatabaseSession(
             }
             DatabaseType.MSSQL -> {
                 val dbPart = if (dbName.isNotBlank()) "/${encodeDbName(dbName)}" else ""
-                val sslParam = if (config.useSsl) ";ssl=require" else ""
+                val sslParam = when (sslMode) {
+                    SslMode.DISABLE -> ""
+                    SslMode.PREFER -> ";ssl=request"
+                    SslMode.REQUIRE -> ";ssl=require"
+                    SslMode.VERIFY_CA, SslMode.VERIFY_FULL -> ";ssl=authenticate"
+                }
                 "jdbc:jtds:sqlserver://$effectiveHost:$effectivePort$dbPart;loginTimeout=$connectTimeoutSec;socketTimeout=$queryTimeoutSec;sendStringParametersAsUnicode=true;charset=UTF-8$sslParam"
             }
             DatabaseType.SQLITE, DatabaseType.REDIS -> error("Not JDBC")
@@ -135,23 +172,86 @@ class JdbcDatabaseSession(
         opened
     }
 
-    private fun <T> withRetryConnection(block: (Connection) -> T): T = synchronized(connLock) {
+    private fun isNetworkDropError(e: Exception): Boolean {
+        val msg = (e.message ?: "") + " " + (e.cause?.message ?: "")
+        return msg.contains("Communications link failure", ignoreCase = true) ||
+            msg.contains("Broken pipe", ignoreCase = true) ||
+            msg.contains("Connection reset", ignoreCase = true) ||
+            msg.contains("connection has been closed", ignoreCase = true) ||
+            msg.contains("Socket closed", ignoreCase = true) ||
+            msg.contains("unexpected end of stream", ignoreCase = true) ||
+            msg.contains("No operations allowed after connection closed", ignoreCase = true)
+    }
+
+    private fun closeConnectionLocked() {
+        runCatching { connection?.close() }
+        connection = null
+        sshTunnel.closeTunnel()
+    }
+
+    private fun <T> withReadRetry(block: (Connection) -> T): T = synchronized(connLock) {
         try {
             block(requireConnection())
         } catch (e: Exception) {
-            val msg = (e.message ?: "") + " " + (e.cause?.message ?: "")
-            val isNetworkDrop = msg.contains("Communications link failure", ignoreCase = true) ||
-                msg.contains("Broken pipe", ignoreCase = true) ||
-                msg.contains("Connection reset", ignoreCase = true) ||
-                msg.contains("connection has been closed", ignoreCase = true) ||
-                msg.contains("Socket closed", ignoreCase = true) ||
-                msg.contains("unexpected end of stream", ignoreCase = true) ||
-                msg.contains("No operations allowed after connection closed", ignoreCase = true)
-            if (isNetworkDrop) {
-                disconnect()
+            if (isNetworkDropError(e)) {
+                closeConnectionLocked()
                 block(requireConnection())
             } else {
                 throw e
+            }
+        }
+    }
+
+    private fun <T> withWriteConnection(block: (Connection) -> T): T = synchronized(connLock) {
+        try {
+            block(requireConnection())
+        } catch (e: Exception) {
+            if (isNetworkDropError(e)) {
+                closeConnectionLocked()
+                throw IllegalStateException(
+                    "Соединение прервано во время записи — исход операции неизвестен, проверьте данные перед повтором",
+                    e
+                )
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun executeSingleRowWrite(conn: Connection, block: () -> Int): Int {
+        val prevAutoCommit = conn.autoCommit
+        val savepoint = if (!prevAutoCommit) runCatching { conn.setSavepoint() }.getOrNull() else null
+        if (prevAutoCommit) {
+            conn.autoCommit = false
+        }
+        try {
+            val affected = block()
+            if (affected > 1) {
+                if (prevAutoCommit) {
+                    runCatching { conn.rollback() }
+                } else if (savepoint != null) {
+                    runCatching { conn.rollback(savepoint) }
+                }
+                throw IllegalStateException(
+                    "Операция затронула бы $affected строк вместо 1 — отменено. Убедитесь, что у таблицы есть PRIMARY KEY."
+                )
+            }
+            if (prevAutoCommit) {
+                conn.commit()
+            } else if (savepoint != null) {
+                runCatching { conn.releaseSavepoint(savepoint) }
+            }
+            return affected
+        } catch (e: Exception) {
+            if (prevAutoCommit) {
+                runCatching { conn.rollback() }
+            } else if (savepoint != null) {
+                runCatching { conn.rollback(savepoint) }
+            }
+            throw e
+        } finally {
+            if (prevAutoCommit) {
+                runCatching { conn.autoCommit = true }
             }
         }
     }
@@ -180,10 +280,10 @@ class JdbcDatabaseSession(
     }
 
     override fun disconnect() {
+        // Cancel any in-flight statement outside connLock so disconnect doesn't deadlock
+        runCatching { activeStatement?.cancel() }
         synchronized(connLock) {
-            runCatching { connection?.close() }
-            connection = null
-            sshTunnel.closeTunnel()
+            closeConnectionLocked()
         }
     }
 
@@ -196,7 +296,7 @@ class JdbcDatabaseSession(
 
     override suspend fun getSchemas(): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
-            withRetryConnection { conn ->
+            withReadRetry { conn ->
             val schemas = mutableListOf<String>()
             when (config.type) {
                 DatabaseType.POSTGRESQL -> {
@@ -259,7 +359,7 @@ class JdbcDatabaseSession(
 
     override suspend fun getTables(schema: String?): Result<List<TableInfo>> = withContext(Dispatchers.IO) {
         runCatching {
-            withRetryConnection { conn ->
+            withReadRetry { conn ->
             val tables = mutableListOf<TableInfo>()
             when (config.type) {
                 DatabaseType.POSTGRESQL -> {
@@ -385,7 +485,7 @@ class JdbcDatabaseSession(
     override suspend fun getTableColumns(schema: String?, table: String): Result<List<ColumnInfo>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                withRetryConnection { conn ->
+                withReadRetry { conn ->
                 val meta = conn.metaData
                 val catalog = when (config.type) {
                     DatabaseType.POSTGRESQL -> null
@@ -397,11 +497,14 @@ class JdbcDatabaseSession(
                     DatabaseType.MSSQL -> schema ?: "dbo"
                     else -> null
                 }
+                val escapedSchema = schemaPattern?.let { escapeLike(meta, it) }
+                val escapedTable = escapeLike(meta, table)
 
                 val pkSet = mutableSetOf<String>()
                 runCatching {
                     meta.getPrimaryKeys(catalog, schemaPattern, table).use { rs ->
                         while (rs.next()) {
+                            if (!matchesExactTable(rs, table, schemaPattern)) continue
                             pkSet.add(rs.getString("COLUMN_NAME"))
                         }
                     }
@@ -411,6 +514,7 @@ class JdbcDatabaseSession(
                 runCatching {
                     meta.getImportedKeys(catalog, schemaPattern, table).use { rs ->
                         while (rs.next()) {
+                            if (!matchesExactTable(rs, table, schemaPattern, tableCol = "FKTABLE_NAME", schemaCol = "FKTABLE_SCHEM")) continue
                             val fkCol = rs.getString("FKCOLUMN_NAME")
                             val pkTable = rs.getString("PKTABLE_NAME")
                             val pkCol = rs.getString("PKCOLUMN_NAME")
@@ -422,8 +526,9 @@ class JdbcDatabaseSession(
                 }
 
                 val cols = mutableListOf<ColumnInfo>()
-                meta.getColumns(catalog, schemaPattern, table, "%").use { rs ->
+                meta.getColumns(catalog, escapedSchema, escapedTable, "%").use { rs ->
                     while (rs.next()) {
+                        if (!matchesExactTable(rs, table, schemaPattern)) continue
                         val colName = rs.getString("COLUMN_NAME")
                         val typeName = rs.getString("TYPE_NAME") ?: "UNKNOWN"
                         val size = rs.getInt("COLUMN_SIZE")
@@ -490,7 +595,7 @@ class JdbcDatabaseSession(
     override suspend fun getTableIndexes(schema: String?, table: String): Result<List<IndexInfo>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                withRetryConnection { conn ->
+                withReadRetry { conn ->
                     val meta = conn.metaData
                     val catalog = when (config.type) {
                         DatabaseType.POSTGRESQL -> null
@@ -506,6 +611,7 @@ class JdbcDatabaseSession(
                     val grouped = linkedMapOf<String, Pair<Boolean, MutableList<String>>>()
                     meta.getIndexInfo(catalog, schemaPattern, table, false, true).use { rs ->
                         while (rs.next()) {
+                            if (!matchesExactTable(rs, table, schemaPattern)) continue
                             val idxName = rs.getString("INDEX_NAME") ?: continue
                             val colName = rs.getString("COLUMN_NAME") ?: continue
                             val unique = !rs.getBoolean("NON_UNIQUE")
@@ -523,7 +629,7 @@ class JdbcDatabaseSession(
             runCatching {
                 when (config.type) {
                     DatabaseType.MYSQL, DatabaseType.MARIADB -> {
-                        withRetryConnection { conn ->
+                        withReadRetry { conn ->
                             conn.createStatement().use { st ->
                                 st.executeQuery("SHOW CREATE TABLE ${qualifiedTable(schema, table)}").use { rs ->
                                     if (rs.next()) rs.getString(2) + ";" else "-- DDL недоступен"
@@ -552,7 +658,7 @@ class JdbcDatabaseSession(
     override suspend fun getTableUndoSafety(schema: String?, table: String): Result<TableUndoSafety> =
         withContext(Dispatchers.IO) {
             runCatching {
-                withRetryConnection { conn ->
+                withReadRetry { conn ->
                     val meta = conn.metaData
                     val catalog = when (config.type) {
                         DatabaseType.POSTGRESQL -> null
@@ -564,13 +670,20 @@ class JdbcDatabaseSession(
                         DatabaseType.MSSQL -> schema ?: "dbo"
                         else -> null
                     }
+                    val escapedSchema = schemaPattern?.let { escapeLike(meta, it) }
+                    val escapedTable = escapeLike(meta, table)
                     val warnings = mutableListOf<String>()
 
                     // 1. Primary key presence
                     var hasPk = false
                     runCatching {
                         meta.getPrimaryKeys(catalog, schemaPattern, table).use { rs ->
-                            if (rs.next()) hasPk = true
+                            while (rs.next()) {
+                                if (matchesExactTable(rs, table, schemaPattern)) {
+                                    hasPk = true
+                                    break
+                                }
+                            }
                         }
                     }
 
@@ -579,6 +692,7 @@ class JdbcDatabaseSession(
                     runCatching {
                         meta.getExportedKeys(catalog, schemaPattern, table).use { rs ->
                             while (rs.next()) {
+                                if (!matchesExactTable(rs, table, schemaPattern, tableCol = "PKTABLE_NAME", schemaCol = "PKTABLE_SCHEM")) continue
                                 val deleteRule = rs.getShort("DELETE_RULE").toInt()
                                 if (deleteRule == DatabaseMetaData.importedKeyCascade) {
                                     hasCascadeOrTriggers = true
@@ -642,8 +756,9 @@ class JdbcDatabaseSession(
                     var hasGeneratedOrAutoInc = false
                     var hasBlob = false
                     runCatching {
-                        meta.getColumns(catalog, schemaPattern, table, "%").use { rs ->
+                        meta.getColumns(catalog, escapedSchema, escapedTable, "%").use { rs ->
                             while (rs.next()) {
+                                if (!matchesExactTable(rs, table, schemaPattern)) continue
                                 val typeName = rs.getString("TYPE_NAME").orEmpty().uppercase(Locale.ROOT)
                                 if (typeName.contains("BLOB") ||
                                     typeName.contains("BYTEA") ||
@@ -691,7 +806,7 @@ class JdbcDatabaseSession(
         searchOperator: SearchOperator
     ): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
-            withRetryConnection { conn ->
+            withReadRetry { conn ->
                 val qualified = qualifiedTable(schema, table)
                 val whereParts = mutableListOf<String>()
                 val bindArgs = mutableListOf<String>()
@@ -770,14 +885,18 @@ class JdbcDatabaseSession(
                     bindArgs.forEachIndexed { idx, arg -> ps.setString(idx + 1, arg) }
                     ps.executeQuery().use { rs ->
                         val elapsed = System.currentTimeMillis() - start
-                        readResultSet(rs, elapsed).copy(totalCount = totalCount)
+                        readResultSet(rs, elapsed, maxRowsLimit = null).copy(totalCount = totalCount)
                     }
                 }
             }
         }
     }
 
-    override suspend fun executeQuery(sql: String): Result<QueryResult> = withContext(Dispatchers.IO) {
+    override suspend fun executeQuery(
+        sql: String,
+        operationId: String?,
+        maxRows: Int
+    ): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = sql.trim()
             if (trimmed.isEmpty()) {
@@ -788,21 +907,25 @@ class JdbcDatabaseSession(
                     message = "Пустой запрос"
                 )
             }
-            if (config.readOnly && DataImporter.isWriteSql(trimmed)) {
+            val isWrite = DataImporter.isWriteSql(trimmed)
+            if (config.readOnly && isWrite) {
                 throw SecurityException("Режим только для чтения (Read-Only): изменение данных (включая EXPLAIN ANALYZE) запрещено.")
             }
-            withRetryConnection { conn ->
+            val effectiveMaxRows = if (maxRows > 0) maxRows else sqlMaxRows
+            val runner: ((Connection) -> QueryResult) -> QueryResult = if (isWrite) ::withWriteConnection else ::withReadRetry
+            runner { conn ->
                 val start = System.currentTimeMillis()
                 conn.createStatement().use { st ->
+                    activeOperationId = operationId
                     activeStatement = st
                     try {
-                        st.maxRows = sqlMaxRows
+                        st.maxRows = effectiveMaxRows + 1
                         st.queryTimeout = queryTimeoutSec
                         val hasResultSet = st.execute(trimmed)
                         val elapsed = System.currentTimeMillis() - start
                         if (hasResultSet) {
                             st.resultSet.use { rs ->
-                                readResultSet(rs, elapsed)
+                                readResultSet(rs, elapsed, maxRowsLimit = effectiveMaxRows)
                             }
                         } else {
                             val count = st.updateCount.coerceAtLeast(0)
@@ -816,14 +939,17 @@ class JdbcDatabaseSession(
                             )
                         }
                     } finally {
-                        if (activeStatement === st) activeStatement = null
+                        if (activeStatement === st) {
+                            activeStatement = null
+                            activeOperationId = null
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun readResultSet(rs: ResultSet, elapsedMs: Long): QueryResult {
+    private fun readResultSet(rs: ResultSet, elapsedMs: Long, maxRowsLimit: Int? = null): QueryResult {
         val meta = rs.metaData
         val colCount = meta.columnCount
         val cols = (1..colCount).map { idx ->
@@ -832,15 +958,44 @@ class JdbcDatabaseSession(
         val colTypes = (1..colCount).map { idx ->
             runCatching { meta.getColumnTypeName(idx) ?: "" }.getOrDefault("")
         }
+        val binaryCols = mutableSetOf<Int>()
+        for (idx in 1..colCount) {
+            val sqlType = runCatching { meta.getColumnType(idx) }.getOrDefault(Types.OTHER)
+            val typeName = colTypes[idx - 1].uppercase(Locale.ROOT)
+            if (sqlType == Types.BLOB ||
+                sqlType == Types.BINARY ||
+                sqlType == Types.VARBINARY ||
+                sqlType == Types.LONGVARBINARY ||
+                typeName.contains("BLOB") ||
+                typeName.contains("BINARY") ||
+                typeName.contains("BYTEA") ||
+                typeName.contains("IMAGE")
+            ) {
+                binaryCols.add(idx - 1)
+            }
+        }
+
         val rows = mutableListOf<List<String?>>()
+        var truncated = false
         while (rs.next()) {
+            if (maxRowsLimit != null && rows.size >= maxRowsLimit) {
+                truncated = true
+                break
+            }
             val row = ArrayList<String?>(colCount)
             for (i in 1..colCount) {
                 val value = runCatching {
                     val obj = rs.getObject(i)
                     when {
                         obj == null -> null
-                        obj is ByteArray -> "<BLOB ${obj.size} bytes>"
+                        obj is ByteArray -> {
+                            binaryCols.add(i - 1)
+                            "<BLOB ${obj.size} bytes>"
+                        }
+                        obj is java.sql.Blob -> {
+                            binaryCols.add(i - 1)
+                            "<BLOB ${obj.length()} bytes>"
+                        }
                         else -> obj.toString()
                     }
                 }.getOrElse {
@@ -857,7 +1012,9 @@ class JdbcDatabaseSession(
             affectedRows = rows.size,
             executionTimeMs = elapsedMs,
             isTabular = true,
-            message = "Найдено строк: ${rows.size}"
+            message = if (truncated) "Показаны первые ${rows.size} строк (усечено)" else "Найдено строк: ${rows.size}",
+            truncated = truncated,
+            binaryColumnIndices = binaryCols.toSet()
         )
     }
 
@@ -865,14 +1022,16 @@ class JdbcDatabaseSession(
         return executeQuery("EXPLAIN ${sql.trim().trimEnd(';')}")
     }
 
-    override fun cancelCurrentQuery() {
-        runCatching { activeStatement?.cancel() }
+    override fun cancelCurrentQuery(operationId: String?) {
+        if (operationId == null || operationId == activeOperationId) {
+            runCatching { activeStatement?.cancel() }
+        }
     }
 
     override suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats> =
         withContext(Dispatchers.IO) {
             runCatching {
-                withRetryConnection { conn ->
+                withReadRetry { conn ->
                     val qCol = quote(column)
                     val qTbl = qualifiedTable(schema, table)
                     val baseSql = "SELECT COUNT(*), COUNT($qCol), COUNT(DISTINCT $qCol), MIN($qCol), MAX($qCol) FROM $qTbl"
@@ -915,7 +1074,7 @@ class JdbcDatabaseSession(
 
     override suspend fun getServerMonitorData(): Result<ServerMonitorData> = withContext(Dispatchers.IO) {
         runCatching {
-            withRetryConnection { conn ->
+            withReadRetry { conn ->
                 val meta = conn.metaData
                 val serverInfo = "${meta.databaseProductName} ${meta.databaseProductVersion}"
                 val processes = mutableListOf<ServerProcessInfo>()
@@ -1050,7 +1209,7 @@ class JdbcDatabaseSession(
     override suspend fun killProcess(processId: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val numericId = processId.trim().toLongOrNull() ?: error("Некорректный ID процесса: $processId")
-            withRetryConnection { conn ->
+            withWriteConnection { conn ->
                 val sql = when (config.type) {
                     DatabaseType.MYSQL, DatabaseType.MARIADB -> "KILL $numericId"
                     DatabaseType.POSTGRESQL -> "SELECT pg_terminate_backend($numericId)"
@@ -1069,14 +1228,28 @@ class JdbcDatabaseSession(
         pkValues: Map<String, String?>,
         column: String,
         newValue: String?
+    ): Result<Int> = updateRow(schema, table, pkValues, mapOf(column to newValue))
+
+    override suspend fun updateRow(
+        schema: String?,
+        table: String,
+        primaryKeys: Map<String, String?>,
+        updates: Map<String, String?>
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            withRetryConnection { conn ->
-                val usableKeys = pkValues.filterValues { it == null || !it.startsWith("<BLOB ") }
+            if (updates.isEmpty()) return@runCatching 0
+            withWriteConnection { conn ->
+                val usableKeys = primaryKeys.filterValues { it == null || !it.startsWith("<BLOB ") }
                 require(usableKeys.isNotEmpty()) { "Невозможно обновить строку без первичного ключа" }
+
+                val setParts = mutableListOf<String>()
                 val whereParts = mutableListOf<String>()
                 val args = mutableListOf<String?>()
-                args.add(newValue)
+
+                updates.forEach { (col, v) ->
+                    setParts.add("${quote(col)} = ?")
+                    args.add(v)
+                }
                 usableKeys.forEach { (k, v) ->
                     if (v == null) {
                         whereParts.add("${quote(k)} IS NULL")
@@ -1085,12 +1258,20 @@ class JdbcDatabaseSession(
                         args.add(v)
                     }
                 }
-                val sql = "UPDATE ${qualifiedTable(schema, table)} SET ${quote(column)} = ? WHERE ${whereParts.joinToString(" AND ")}"
-                conn.prepareStatement(sql).use { ps ->
-                    args.forEachIndexed { idx, value ->
-                        if (value == null) ps.setNull(idx + 1, Types.VARCHAR) else ps.setString(idx + 1, value)
+
+                val sql = "UPDATE ${qualifiedTable(schema, table)} SET ${setParts.joinToString(", ")} WHERE ${whereParts.joinToString(" AND ")}"
+                executeSingleRowWrite(conn) {
+                    conn.prepareStatement(sql).use { ps ->
+                        args.forEachIndexed { idx, value ->
+                            if (value == null) {
+                                runCatching { ps.setNull(idx + 1, Types.NULL) }
+                                    .onFailure { ps.setNull(idx + 1, Types.VARCHAR) }
+                            } else {
+                                ps.setString(idx + 1, value)
+                            }
+                        }
+                        ps.executeUpdate()
                     }
-                    ps.executeUpdate()
                 }
             }
         }
@@ -1100,11 +1281,16 @@ class JdbcDatabaseSession(
         schema: String?,
         table: String,
         values: Map<String, String?>
-    ): Result<Int> = withContext(Dispatchers.IO) {
+    ): Result<Int> = insertRowReturningKeys(schema, table, values).map { it.affectedRows }
+
+    override suspend fun insertRowReturningKeys(
+        schema: String?,
+        table: String,
+        values: Map<String, String?>
+    ): Result<InsertResult> = withContext(Dispatchers.IO) {
         runCatching {
-            withRetryConnection { conn ->
-                val nonEmpty = values.filterValues { it != null }
-                val cols = nonEmpty.keys.toList()
+            withWriteConnection { conn ->
+                val cols = values.keys.toList()
                 val sql = if (cols.isEmpty()) {
                     if (config.type == DatabaseType.MYSQL || config.type == DatabaseType.MARIADB) {
                         "INSERT INTO ${qualifiedTable(schema, table)} () VALUES ()"
@@ -1116,12 +1302,65 @@ class JdbcDatabaseSession(
                     val placeholders = cols.joinToString(", ") { "?" }
                     "INSERT INTO ${qualifiedTable(schema, table)} ($colList) VALUES ($placeholders)"
                 }
-                conn.prepareStatement(sql).use { ps ->
-                    cols.forEachIndexed { idx, col ->
-                        val v = nonEmpty[col]
-                        if (v == null) ps.setNull(idx + 1, Types.VARCHAR) else ps.setString(idx + 1, v)
+
+                val pkCols = mutableListOf<String>()
+                runCatching {
+                    val meta = conn.metaData
+                    val catalog = when (config.type) {
+                        DatabaseType.POSTGRESQL -> null
+                        DatabaseType.MSSQL -> config.database.ifBlank { conn.catalog }
+                        else -> schema ?: conn.catalog
                     }
-                    ps.executeUpdate()
+                    val schemaPattern = when (config.type) {
+                        DatabaseType.POSTGRESQL -> schema ?: "public"
+                        DatabaseType.MSSQL -> schema ?: "dbo"
+                        else -> null
+                    }
+                    meta.getPrimaryKeys(catalog, schemaPattern, table).use { rs ->
+                        while (rs.next()) {
+                            if (!matchesExactTable(rs, table, schemaPattern)) continue
+                            rs.getString("COLUMN_NAME")?.let { pkCols.add(it) }
+                        }
+                    }
+                }
+
+                val ps = if (pkCols.isNotEmpty()) {
+                    runCatching { conn.prepareStatement(sql, pkCols.toTypedArray()) }
+                        .getOrElse { conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS) }
+                } else {
+                    conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)
+                }
+
+                ps.use { stmt ->
+                    cols.forEachIndexed { idx, col ->
+                        val v = values[col]
+                        if (v == null) {
+                            runCatching { stmt.setNull(idx + 1, Types.NULL) }
+                                .onFailure { stmt.setNull(idx + 1, Types.VARCHAR) }
+                        } else {
+                            stmt.setString(idx + 1, v)
+                        }
+                    }
+                    val affected = stmt.executeUpdate()
+                    val generated = linkedMapOf<String, String?>()
+                    runCatching {
+                        stmt.generatedKeys?.use { rs ->
+                            val rsMeta = rs.metaData
+                            val colCount = rsMeta.columnCount
+                            if (rs.next()) {
+                                for (i in 1..colCount) {
+                                    val label = runCatching {
+                                        rsMeta.getColumnLabel(i).ifBlank { rsMeta.getColumnName(i) }
+                                    }.getOrDefault("key_$i")
+                                    generated[label] = rs.getObject(i)?.toString()
+                                }
+                                if (pkCols.size == 1 && pkCols[0] !in generated && generated.size == 1) {
+                                    generated[pkCols[0]] = generated.values.first()
+                                }
+                            }
+                        }
+                    }
+                    InsertResult(affectedRows = affected, generatedKeys = generated)
                 }
             }
         }
@@ -1133,7 +1372,7 @@ class JdbcDatabaseSession(
         pkValues: Map<String, String?>
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            withRetryConnection { conn ->
+            withWriteConnection { conn ->
                 val usableKeys = pkValues.filterValues { it == null || !it.startsWith("<BLOB ") }
                 require(usableKeys.isNotEmpty()) { "Невозможно удалить строку без первичного ключа" }
                 val whereParts = mutableListOf<String>()
@@ -1147,9 +1386,11 @@ class JdbcDatabaseSession(
                     }
                 }
                 val sql = "DELETE FROM ${qualifiedTable(schema, table)} WHERE ${whereParts.joinToString(" AND ")}"
-                conn.prepareStatement(sql).use { ps ->
-                    args.forEachIndexed { idx, value -> ps.setString(idx + 1, value) }
-                    ps.executeUpdate()
+                executeSingleRowWrite(conn) {
+                    conn.prepareStatement(sql).use { ps ->
+                        args.forEachIndexed { idx, value -> ps.setString(idx + 1, value) }
+                        ps.executeUpdate()
+                    }
                 }
             }
         }

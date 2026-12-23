@@ -124,12 +124,12 @@ fun TableDataTab(
     val searchColsAnchor = rememberHyperAnchor()
     val presetsAnchor = rememberHyperAnchor()
 
-    var editingCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var inspectingRowIndex by remember { mutableStateOf<Int?>(null) }
-    var showInsertDialog by remember { mutableStateOf(false) }
-    var insertPrefill by remember { mutableStateOf<Map<String, String?>>(emptyMap()) }
-    var deletingRowIndex by remember { mutableStateOf<Int?>(null) }
-    var showBulkDeleteConfirm by remember { mutableStateOf(false) }
+    var editingCell by remember(tab.id) { mutableStateOf<CellEditSnapshot?>(null) }
+    var inspectingRow by remember(tab.id) { mutableStateOf<RowSnapshot?>(null) }
+    var showInsertDialog by remember(tab.id) { mutableStateOf(false) }
+    var insertPrefill by remember(tab.id) { mutableStateOf<Map<String, String?>>(emptyMap()) }
+    var deletingRow by remember(tab.id) { mutableStateOf<RowSnapshot?>(null) }
+    var showBulkDeleteConfirm by remember(tab.id) { mutableStateOf(false) }
 
     // GUI ALTER TABLE dialogs
     var showAddColumnDialog by remember { mutableStateOf(false) }
@@ -139,10 +139,16 @@ fun TableDataTab(
     var columnStatsDialog by remember { mutableStateOf<ColumnStats?>(null) }
     var columnStatsLoading by remember { mutableStateOf<String?>(null) }
 
-    // Live Auto-Refresh coroutine loop
-    LaunchedEffect(tab.id, tab.autoRefreshSec) {
+    val hasActiveEditDialog = editingCell != null ||
+        inspectingRow != null ||
+        deletingRow != null ||
+        showInsertDialog ||
+        showBulkDeleteConfirm
+
+    // Live Auto-Refresh coroutine loop (paused while any edit/delete dialog is open)
+    LaunchedEffect(tab.id, tab.autoRefreshSec, hasActiveEditDialog) {
         val sec = tab.autoRefreshSec
-        if (sec > 0) {
+        if (sec > 0 && !hasActiveEditDialog) {
             while (true) {
                 delay(sec * 1000L)
                 viewModel.silentRefreshActiveTable()
@@ -274,12 +280,42 @@ fun TableDataTab(
                         expanded = showExportMenu,
                         onDismissRequest = { showExportMenu = false }
                     ) {
+                        val pageCount = tab.data.rows.size
+                        val totalLabel = tab.data.totalCount?.let { " ($it)" } ?: ""
+                        Text(
+                            text = if (isRu) "Текущая страница ($pageCount)" else "Current page ($pageCount)",
+                            color = IdeColors.OnSurfaceMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
                         ExportFormat.entries.forEach { fmt ->
                             DropdownMenuItem(
                                 text = { Text("Export ${fmt.label}") },
                                 onClick = {
                                     showExportMenu = false
                                     viewModel.exportActiveTable(fmt)
+                                }
+                            )
+                        }
+                        HorizontalDivider(color = IdeColors.Border)
+                        Text(
+                            text = if (isRu) "Все строки (по фильтру)$totalLabel" else "All rows (filtered)$totalLabel",
+                            color = IdeColors.Primary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                        ExportFormat.entries.forEach { fmt ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (isRu) "Все строки → ${fmt.label}" else "All rows → ${fmt.label}"
+                                    )
+                                },
+                                onClick = {
+                                    showExportMenu = false
+                                    viewModel.exportAllTableRows(fmt)
                                 }
                             )
                         }
@@ -683,14 +719,78 @@ fun TableDataTab(
                             }
                         },
                         onCellClick = if (isEditable) {
-                            { r, c -> editingCell = r to c }
+                            { r, c ->
+                                val snap = viewModel.snapshotRow(tab, r)
+                                val colName = data.columns.getOrNull(c)
+                                val origVal = data.rows.getOrNull(r)?.getOrNull(c)
+                                if (snap != null && colName != null) {
+                                    editingCell = CellEditSnapshot(
+                                        tabId = tab.id,
+                                        rowIndex = r,
+                                        colIndex = c,
+                                        displayRowNum = tab.pageOffset + r + 1,
+                                        columnName = colName,
+                                        originalValue = origVal,
+                                        columns = data.columns,
+                                        rowList = data.rows.getOrNull(r).orEmpty(),
+                                        primaryKeys = snap.first,
+                                        originalRowValues = snap.second,
+                                        binaryColumnIndices = data.binaryColumnIndices
+                                    )
+                                }
+                            }
                         } else {
-                            { r, _ -> inspectingRowIndex = r }
+                            { r, _ ->
+                                val snap = viewModel.snapshotRow(tab, r)
+                                val rowList = data.rows.getOrNull(r)
+                                if (snap != null && rowList != null) {
+                                    inspectingRow = RowSnapshot(
+                                        tabId = tab.id,
+                                        rowIndex = r,
+                                        displayRowNum = tab.pageOffset + r + 1,
+                                        columns = data.columns,
+                                        rowList = rowList,
+                                        primaryKeys = snap.first,
+                                        originalRowValues = snap.second,
+                                        binaryColumnIndices = data.binaryColumnIndices
+                                    )
+                                }
+                            }
                         },
-                        onRowLongClick = { r -> inspectingRowIndex = r },
+                        onRowLongClick = { r ->
+                            val snap = viewModel.snapshotRow(tab, r)
+                            val rowList = data.rows.getOrNull(r)
+                            if (snap != null && rowList != null) {
+                                inspectingRow = RowSnapshot(
+                                    tabId = tab.id,
+                                    rowIndex = r,
+                                    displayRowNum = tab.pageOffset + r + 1,
+                                    columns = data.columns,
+                                    rowList = rowList,
+                                    primaryKeys = snap.first,
+                                    originalRowValues = snap.second,
+                                    binaryColumnIndices = data.binaryColumnIndices
+                                )
+                            }
+                        },
                         onToggleRowSelect = { r -> viewModel.toggleRowSelection(r) },
                         onDeleteRow = if (isEditable) {
-                            { r -> deletingRowIndex = r }
+                            { r ->
+                                val snap = viewModel.snapshotRow(tab, r)
+                                val rowList = data.rows.getOrNull(r)
+                                if (snap != null && rowList != null) {
+                                    deletingRow = RowSnapshot(
+                                        tabId = tab.id,
+                                        rowIndex = r,
+                                        displayRowNum = tab.pageOffset + r + 1,
+                                        columns = data.columns,
+                                        rowList = rowList,
+                                        primaryKeys = snap.first,
+                                        originalRowValues = snap.second,
+                                        binaryColumnIndices = data.binaryColumnIndices
+                                    )
+                                }
+                            }
                         } else null,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -997,13 +1097,13 @@ fun TableDataTab(
     }
 
     // Cell Edit Dialog (with Smart Preview + FK Jump!)
-    editingCell?.let { (rowIdx, colIdx) ->
-        val data = tab.data
-        val colName = data?.columns?.getOrNull(colIdx) ?: ""
+    editingCell?.let { cellSnap ->
+        val colName = cellSnap.columnName
         val colMeta = tab.columns.firstOrNull { it.name.equals(colName, ignoreCase = true) }
-        val currentVal = data?.rows?.getOrNull(rowIdx)?.getOrNull(colIdx)
-        var textValue by remember(rowIdx, colIdx) { mutableStateOf(currentVal ?: "") }
-        var isNull by remember(rowIdx, colIdx) { mutableStateOf(currentVal == null) }
+        val currentVal = cellSnap.originalValue
+        val isBinaryCol = cellSnap.colIndex in cellSnap.binaryColumnIndices
+        var textValue by remember(cellSnap) { mutableStateOf(currentVal ?: "") }
+        var isNull by remember(cellSnap) { mutableStateOf(currentVal == null) }
         val preview = remember(textValue) { DataImporter.smartPreview(textValue) }
 
         HyperMorphDialog(
@@ -1053,7 +1153,16 @@ fun TableDataTab(
                     HyperButton(
                         onClick = {
                             editingCell = null
-                            inspectingRowIndex = rowIdx
+                            inspectingRow = RowSnapshot(
+                                tabId = cellSnap.tabId,
+                                rowIndex = cellSnap.rowIndex,
+                                displayRowNum = cellSnap.displayRowNum,
+                                columns = cellSnap.columns,
+                                rowList = cellSnap.rowList,
+                                primaryKeys = cellSnap.primaryKeys,
+                                originalRowValues = cellSnap.originalRowValues,
+                                binaryColumnIndices = cellSnap.binaryColumnIndices
+                            )
                         },
                         style = HyperButtonStyle.TONAL,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
@@ -1110,7 +1219,14 @@ fun TableDataTab(
                 }
                 HyperButton(
                     onClick = {
-                        viewModel.updateCell(rowIdx, colIdx, if (isNull) null else textValue)
+                        viewModel.updateCell(
+                            tabId = cellSnap.tabId,
+                            primaryKeys = cellSnap.primaryKeys,
+                            columnName = colName,
+                            oldValue = currentVal,
+                            newValue = if (isNull) null else textValue,
+                            isBinaryCol = isBinaryCol
+                        )
                         editingCell = null
                     },
                     style = HyperButtonStyle.FILLED
@@ -1120,180 +1236,189 @@ fun TableDataTab(
     }
 
     // Row Inspector (Vertical multi-field editor + Smart JSON / HTML / Unix Timestamp hints!)
-    inspectingRowIndex?.let { rowIdx ->
-        val data = tab.data
-        val row = data?.rows?.getOrNull(rowIdx)
+    inspectingRow?.let { rowSnap ->
         val dbType = state.activeConnection?.type ?: DatabaseType.MYSQL
-        if (data != null && row != null) {
-            val fieldValues = remember(rowIdx, data) {
-                mutableStateMapOf<String, String?>().apply {
-                    data.columns.forEachIndexed { idx, col -> put(col, row.getOrNull(idx)) }
-                }
+        val fieldValues = remember(rowSnap) {
+            mutableStateMapOf<String, String?>().apply {
+                rowSnap.columns.forEach { col -> put(col, rowSnap.originalRowValues[col]) }
             }
-            HyperMorphDialog(
-                visible = true,
-                onDismissRequest = { inspectingRowIndex = null },
-                screenProtection = state.settings.screenProtection
+        }
+        HyperMorphDialog(
+            visible = true,
+            onDismissRequest = { inspectingRow = null },
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text(
+                "${str.rowInspectorTitle} #${rowSnap.displayRowNum}",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                color = IdeColors.OnSurface
+            )
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    "${str.rowInspectorTitle} #${tab.pageOffset + rowIdx + 1}",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
-                    color = IdeColors.OnSurface
-                )
-                Spacer(Modifier.height(10.dp))
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 430.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        HyperButton(
-                            onClick = {
-                                clipboard.setText(AnnotatedString(DataExporter.formatSingleRowAsJson(data.columns, row)))
-                                viewModel.showBanner(if (isRu) "Строка скопирована как JSON" else "Row copied as JSON")
-                            },
-                            style = HyperButtonStyle.OUTLINED,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
-                        ) { Text("JSON", fontSize = 11.sp) }
-                        HyperButton(
-                            onClick = {
-                                clipboard.setText(
-                                    AnnotatedString(DataExporter.formatSingleRowAsInsert(table.name, data.columns, row, dbType))
-                                )
-                                viewModel.showBanner(if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied")
-                            },
-                            style = HyperButtonStyle.OUTLINED,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
-                        ) { Text("SQL", fontSize = 11.sp) }
-                        if (isEditable) {
-                            HyperButton(
-                                onClick = {
-                                    val pkNames = tab.columns.filter { it.isPrimaryKey }.map { it.name }.toSet()
-                                    val prefill = linkedMapOf<String, String?>()
-                                    data.columns.forEachIndexed { idx, col ->
-                                        if (col !in pkNames) {
-                                            prefill[col] = row.getOrNull(idx)
-                                        }
-                                    }
-                                    insertPrefill = prefill
-                                    inspectingRowIndex = null
-                                    showInsertDialog = true
-                                },
-                                style = HyperButtonStyle.TONAL,
-                                active = true,
-                                modifier = Modifier.weight(1.2f),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
-                            ) { Text(str.duplicateRow, fontSize = 11.sp) }
-                        }
-                    }
-                    data.columns.forEach { col ->
-                        val currentVal = fieldValues[col]
-                        val isFieldNull = currentVal == null
-                        val colMeta = tab.columns.firstOrNull { it.name.equals(col, ignoreCase = true) }
-                        val smart = remember(currentVal) { DataImporter.smartPreview(currentVal) }
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = currentVal ?: "",
-                                    onValueChange = { fieldValues[col] = it },
-                                    enabled = !isFieldNull,
-                                    readOnly = !isEditable,
-                                    label = {
-                                        val suffix = buildString {
-                                            if (isFieldNull) append(" (NULL)")
-                                            if (smart.badge != null) append(" [${smart.badge}]")
-                                        }
-                                        Text("$col$suffix")
-                                    },
-                                    textStyle = LocalTextStyle.current.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp
-                                    ),
-                                    maxLines = 5,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (isEditable) {
-                                    HyperChip(
-                                        selected = isFieldNull,
-                                        onClick = {
-                                            fieldValues[col] = if (isFieldNull) "" else null
-                                        },
-                                        label = str.setNull,
-                                        fontSizeSp = 10f
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HyperButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(DataExporter.formatSingleRowAsJson(rowSnap.columns, rowSnap.rowList)))
+                            viewModel.showBanner(if (isRu) "Строка скопирована как JSON" else "Row copied as JSON")
+                        },
+                        style = HyperButtonStyle.OUTLINED,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
+                    ) { Text("JSON", fontSize = 11.sp) }
+                    HyperButton(
+                        onClick = {
+                            clipboard.setText(
+                                AnnotatedString(
+                                    DataExporter.formatSingleRowAsInsert(
+                                        tableName = table.name,
+                                        columns = rowSnap.columns,
+                                        row = rowSnap.rowList,
+                                        dbType = dbType,
+                                        binaryColumnIndices = rowSnap.binaryColumnIndices
                                     )
-                                }
-                            }
-                            colMeta?.foreignKeyRef?.let { fkRef ->
-                                if (!currentVal.isNullOrBlank()) {
-                                    TextButton(
-                                        onClick = {
-                                            inspectingRowIndex = null
-                                            viewModel.jumpToForeignKey(fkRef, currentVal)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                                    ) {
-                                        Text("🔗 ${str.jumpToFk} $fkRef = $currentVal →", color = IdeColors.Success, fontSize = 11.sp)
-                                    }
-                                }
-                            }
-                            smart.subtitleHint?.let { hint ->
-                                Text(hint, color = IdeColors.Success, fontSize = 11.sp)
-                            }
-                            smart.formattedText?.let { pretty ->
-                                Text(
-                                    text = pretty.take(400),
-                                    color = IdeColors.OnSurfaceMuted,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(IdeColors.Background)
-                                        .padding(6.dp)
                                 )
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                            )
+                            viewModel.showBanner(if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied")
+                        },
+                        style = HyperButtonStyle.OUTLINED,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
+                    ) { Text("SQL", fontSize = 11.sp) }
                     if (isEditable) {
                         HyperButton(
                             onClick = {
-                                inspectingRowIndex = null
-                                deletingRowIndex = rowIdx
+                                val pkNames = tab.columns.filter { it.isPrimaryKey }.map { it.name }.toSet()
+                                val prefill = linkedMapOf<String, String?>()
+                                rowSnap.columns.forEachIndexed { idx, col ->
+                                    if (col !in pkNames) {
+                                        prefill[col] = rowSnap.rowList.getOrNull(idx)
+                                    }
+                                }
+                                insertPrefill = prefill
+                                inspectingRow = null
+                                showInsertDialog = true
                             },
                             style = HyperButtonStyle.TONAL,
                             active = true,
-                            accentColor = IdeColors.Error
-                        ) { Text(str.delete, fontSize = 12.sp) }
-                        Spacer(Modifier.weight(1f))
+                            modifier = Modifier.weight(1.2f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
+                        ) { Text(str.duplicateRow, fontSize = 11.sp) }
                     }
-                    HyperButton(onClick = { inspectingRowIndex = null }, style = HyperButtonStyle.TONAL) {
-                        Text(if (isEditable) str.cancel else str.close, fontSize = 12.sp)
+                }
+                rowSnap.columns.forEach { col ->
+                    val currentVal = fieldValues[col]
+                    val isFieldNull = currentVal == null
+                    val colMeta = tab.columns.firstOrNull { it.name.equals(col, ignoreCase = true) }
+                    val smart = remember(currentVal) { DataImporter.smartPreview(currentVal) }
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = currentVal ?: "",
+                                onValueChange = { fieldValues[col] = it },
+                                enabled = !isFieldNull,
+                                readOnly = !isEditable,
+                                label = {
+                                    val suffix = buildString {
+                                        if (isFieldNull) append(" (NULL)")
+                                        if (smart.badge != null) append(" [${smart.badge}]")
+                                    }
+                                    Text("$col$suffix")
+                                },
+                                textStyle = LocalTextStyle.current.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp
+                                ),
+                                maxLines = 5,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isEditable) {
+                                HyperChip(
+                                    selected = isFieldNull,
+                                    onClick = {
+                                        fieldValues[col] = if (isFieldNull) "" else null
+                                    },
+                                    label = str.setNull,
+                                    fontSizeSp = 10f
+                                )
+                            }
+                        }
+                        colMeta?.foreignKeyRef?.let { fkRef ->
+                            if (!currentVal.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = {
+                                        inspectingRow = null
+                                        viewModel.jumpToForeignKey(fkRef, currentVal)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) {
+                                    Text("🔗 ${str.jumpToFk} $fkRef = $currentVal →", color = IdeColors.Success, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                        smart.subtitleHint?.let { hint ->
+                            Text(hint, color = IdeColors.Success, fontSize = 11.sp)
+                        }
+                        smart.formattedText?.let { pretty ->
+                            Text(
+                                text = pretty.take(400),
+                                color = IdeColors.OnSurfaceMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(IdeColors.Background)
+                                    .padding(6.dp)
+                            )
+                        }
                     }
-                    if (isEditable) {
-                        HyperButton(
-                            onClick = {
-                                viewModel.updateRowMultipleColumns(rowIdx, fieldValues.toMap())
-                                inspectingRowIndex = null
-                            },
-                            style = HyperButtonStyle.FILLED
-                        ) { Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isEditable) {
+                    HyperButton(
+                        onClick = {
+                            inspectingRow = null
+                            deletingRow = rowSnap
+                        },
+                        style = HyperButtonStyle.TONAL,
+                        active = true,
+                        accentColor = IdeColors.Error
+                    ) { Text(str.delete, fontSize = 12.sp) }
+                    Spacer(Modifier.weight(1f))
+                }
+                HyperButton(onClick = { inspectingRow = null }, style = HyperButtonStyle.TONAL) {
+                    Text(if (isEditable) str.cancel else str.close, fontSize = 12.sp)
+                }
+                if (isEditable) {
+                    HyperButton(
+                        onClick = {
+                            viewModel.updateRowMultipleColumns(
+                                tabId = rowSnap.tabId,
+                                primaryKeys = rowSnap.primaryKeys,
+                                originalRowValues = rowSnap.originalRowValues,
+                                updatedValues = fieldValues.toMap()
+                            )
+                            inspectingRow = null
+                        },
+                        style = HyperButtonStyle.FILLED
+                    ) { Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
                 }
             }
         }
@@ -1621,17 +1746,21 @@ fun TableDataTab(
 
     // 3-Step Delete Single Row Confirmation
     val isLocalSqlite = state.activeConnection?.type == DatabaseType.SQLITE
-    deletingRowIndex?.let { rowIdx ->
+    deletingRow?.let { rowSnap ->
         TripleConfirmDeleteDialog(
-            title = "Удалить строку #${tab.pageOffset + rowIdx + 1}",
-            description = "Запись #${tab.pageOffset + rowIdx + 1} будет удалена из таблицы «${table.name}» (после удаления доступен откат ↩).",
+            title = "Удалить строку #${rowSnap.displayRowNum}",
+            description = "Запись #${rowSnap.displayRowNum} будет удалена из таблицы «${table.name}» (после удаления доступен откат ↩).",
             confirmMode = state.settings.deleteConfirmMode,
             allowSkipForLocal = isLocalSqlite,
             onConfirmFinal = {
-                viewModel.deleteRow(rowIdx)
-                deletingRowIndex = null
+                viewModel.deleteRow(
+                    tabId = rowSnap.tabId,
+                    primaryKeys = rowSnap.primaryKeys,
+                    originalRowValues = rowSnap.originalRowValues
+                )
+                deletingRow = null
             },
-            onDismiss = { deletingRowIndex = null }
+            onDismiss = { deletingRow = null }
         )
     }
 
@@ -1725,3 +1854,29 @@ private fun ColumnInfoCard(
         }
     }
 }
+
+private data class CellEditSnapshot(
+    val tabId: String,
+    val rowIndex: Int,
+    val colIndex: Int,
+    val displayRowNum: Int,
+    val columnName: String,
+    val originalValue: String?,
+    val columns: List<String>,
+    val rowList: List<String?>,
+    val primaryKeys: Map<String, String?>,
+    val originalRowValues: Map<String, String?>,
+    val binaryColumnIndices: Set<Int>
+)
+
+private data class RowSnapshot(
+    val tabId: String,
+    val rowIndex: Int,
+    val displayRowNum: Int,
+    val columns: List<String>,
+    val rowList: List<String?>,
+    val primaryKeys: Map<String, String?>,
+    val originalRowValues: Map<String, String?>,
+    val binaryColumnIndices: Set<Int>
+)
+

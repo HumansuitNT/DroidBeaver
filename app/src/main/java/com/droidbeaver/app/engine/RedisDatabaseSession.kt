@@ -9,6 +9,7 @@ import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.ServerProcessInfo
+import com.droidbeaver.app.model.SslMode
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableSizeInfo
 import com.droidbeaver.app.model.TableType
@@ -24,20 +25,32 @@ import javax.net.ssl.SSLSocketFactory
 
 /**
  * Pure-Kotlin RESP2 Redis client (zero external dependencies, 100% Android compatible).
- * Supports AUTH, SELECT db0..db15, SCAN, GET/SET/DEL, HGETALL/HSET/HDEL, LRANGE, SMEMBERS, ZRANGE, TTL, INFO, and raw commands.
+ * Supports AUTH, SELECT db0..db15, SCAN, GET/SET/DEL, HGETALL/HSET/HDEL, LRANGE/LSET/RPUSH,
+ * SMEMBERS/SADD/SREM, ZRANGE/ZADD/ZREM, TTL/PTTL/KEEPTTL, INFO, and raw commands.
  */
 class RedisDatabaseSession(
     override val config: ConnectionConfig,
     private val knownHostStore: KnownHostStore? = null
 ) : DatabaseSession {
 
+    private val socketLock = Any()
+    @Volatile
     private var socket: Socket? = null
     private var input: BufferedInputStream? = null
     private var output: OutputStream? = null
     private val sshTunnel = SshTunnelManager(knownHostStore)
-    private var currentDb: Int = config.database.trim().removePrefix("db").toIntOrNull()?.coerceIn(0, 15) ?: 0
+    @Volatile
+    private var currentDbIndex: Int = parseDbIndex(config.database) ?: 0
+    @Volatile
+    private var activeOperationId: String? = null
     private var connectTimeoutMs = 10_000
     private var queryTimeoutMs = 45_000
+
+    private fun parseDbIndex(raw: String?): Int? {
+        val cleaned = raw?.trim()?.lowercase()?.removePrefix("db") ?: return null
+        if (cleaned.isEmpty()) return null
+        return cleaned.toIntOrNull()?.coerceIn(0, 15)
+    }
 
     override fun applyRuntimeSettings(connectTimeoutSec: Int, queryTimeoutSec: Int, maxRows: Int) {
         connectTimeoutMs = connectTimeoutSec.coerceIn(3, 60) * 1000
@@ -56,7 +69,8 @@ class RedisDatabaseSession(
             port = config.port
         }
 
-        val sock = if (config.useSsl) {
+        val useTls = config.effectiveSslMode() != SslMode.DISABLE
+        val sock = if (useTls) {
             SSLSocketFactory.getDefault().createSocket().apply {
                 connect(InetSocketAddress(host, port), connectTimeoutMs)
             }
@@ -75,8 +89,8 @@ class RedisDatabaseSession(
                     sendCommandOn(inp, out, listOf("AUTH", config.password))
                 }
             }
-            if (currentDb > 0) {
-                sendCommandOn(inp, out, listOf("SELECT", currentDb.toString()))
+            if (currentDbIndex > 0) {
+                sendCommandOn(inp, out, listOf("SELECT", currentDbIndex.toString()))
             }
             return Triple(sock, inp, out)
         } catch (e: Exception) {
@@ -85,8 +99,7 @@ class RedisDatabaseSession(
         }
     }
 
-    @Synchronized
-    private fun ensureConnected() {
+    private fun ensureConnectedLocked() {
         if (socket != null && socket?.isClosed == false && socket?.isConnected == true) return
         val (s, i, o) = openSocket()
         socket = s
@@ -94,15 +107,32 @@ class RedisDatabaseSession(
         output = o
     }
 
-    @Synchronized
-    private fun sendCommand(args: List<String>): Any? {
-        ensureConnected()
+    private fun closeSocketLocked() {
+        runCatching { socket?.close() }
+        socket = null
+        input = null
+        output = null
+        sshTunnel.closeTunnel()
+    }
+
+    private fun sendCommandLocked(args: List<String>): Any? {
+        ensureConnectedLocked()
         return try {
             sendCommandOn(input!!, output!!, args)
         } catch (e: IOException) {
-            disconnect()
+            closeSocketLocked()
             throw e
         }
+    }
+
+    private fun <T> withDbLock(schema: String?, block: () -> T): T = synchronized(socketLock) {
+        ensureConnectedLocked()
+        val targetDb = parseDbIndex(schema) ?: currentDbIndex
+        if (targetDb != currentDbIndex) {
+            sendCommandLocked(listOf("SELECT", targetDb.toString()))
+            currentDbIndex = targetDb
+        }
+        block()
     }
 
     private fun sendCommandOn(inp: BufferedInputStream, out: OutputStream, args: List<String>): Any? {
@@ -165,6 +195,25 @@ class RedisDatabaseSession(
         }
     }
 
+    private fun setStringPreservingTtlLocked(key: String, value: String) {
+        try {
+            sendCommandLocked(listOf("SET", key, value, "KEEPTTL"))
+        } catch (e: IllegalStateException) {
+            // Fallback for Redis < 6.0 where KEEPTTL is not supported
+            val msg = e.message.orEmpty()
+            if (msg.contains("syntax error", ignoreCase = true) || msg.contains("ERR", ignoreCase = true)) {
+                val pttl = (sendCommandLocked(listOf("PTTL", key)) as? Number)?.toLong() ?: -1L
+                if (pttl > 0L) {
+                    sendCommandLocked(listOf("SET", key, value, "PX", pttl.toString()))
+                } else {
+                    sendCommandLocked(listOf("SET", key, value))
+                }
+            } else {
+                throw e
+            }
+        }
+    }
+
     override suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val tempTunnel = SshTunnelManager(knownHostStore)
@@ -185,46 +234,55 @@ class RedisDatabaseSession(
 
     override suspend fun connect(): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            ensureConnected()
-            sendCommand(listOf("PING"))
+            synchronized(socketLock) {
+                currentDbIndex = parseDbIndex(config.database) ?: 0
+                ensureConnectedLocked()
+                sendCommandLocked(listOf("SELECT", currentDbIndex.toString()))
+                sendCommandLocked(listOf("PING"))
+            }
             Unit
         }
     }
 
     override fun disconnect() {
         runCatching { socket?.close() }
-        socket = null
-        input = null
-        output = null
-        sshTunnel.closeTunnel()
+        synchronized(socketLock) {
+            closeSocketLocked()
+        }
     }
 
     override fun isConnected(): Boolean = socket != null && socket?.isClosed == false
 
     override suspend fun getSchemas(): Result<List<String>> = withContext(Dispatchers.IO) {
-        runCatching { (0..15).map { "db$it" } }
+        runCatching {
+            val configured = parseDbIndex(config.database) ?: 0
+            val all = (0..15).map { "db$it" }
+            if (configured in 1..15) {
+                listOf("db$configured") + all.filterNot { it == "db$configured" }
+            } else {
+                all
+            }
+        }
     }
 
     override suspend fun getTables(schema: String?): Result<List<TableInfo>> = withContext(Dispatchers.IO) {
         runCatching {
-            val dbIdx = schema?.removePrefix("db")?.toIntOrNull()?.coerceIn(0, 15) ?: currentDb
-            if (dbIdx != currentDb) {
-                sendCommand(listOf("SELECT", dbIdx.toString()))
-                currentDb = dbIdx
-            }
-            val keys = mutableListOf<String>()
-            var cursor = "0"
-            var safety = 0
-            do {
-                val resp = sendCommand(listOf("SCAN", cursor, "COUNT", "200")) as? List<*> ?: break
-                cursor = resp.getOrNull(0)?.toString() ?: "0"
-                val batch = resp.getOrNull(1) as? List<*> ?: emptyList<Any>()
-                batch.forEach { k -> k?.toString()?.let { keys.add(it) } }
-                safety++
-            } while (cursor != "0" && keys.size < 500 && safety < 20)
+            withDbLock(schema) {
+                val keys = mutableListOf<String>()
+                var cursor = "0"
+                var safety = 0
+                do {
+                    val resp = sendCommandLocked(listOf("SCAN", cursor, "COUNT", "200")) as? List<*> ?: break
+                    cursor = resp.getOrNull(0)?.toString() ?: "0"
+                    val batch = resp.getOrNull(1) as? List<*> ?: emptyList<Any>()
+                    batch.forEach { k -> k?.toString()?.let { keys.add(it) } }
+                    safety++
+                } while (cursor != "0" && keys.size < 500 && safety < 20)
 
-            keys.sorted().map { key ->
-                TableInfo(schema = "db$currentDb", name = key, type = TableType.TABLE)
+                val activeSchema = "db$currentDbIndex"
+                keys.sorted().map { key ->
+                    TableInfo(schema = activeSchema, name = key, type = TableType.TABLE)
+                }
             }
         }
     }
@@ -232,22 +290,31 @@ class RedisDatabaseSession(
     override suspend fun getTableColumns(schema: String?, table: String): Result<List<ColumnInfo>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val type = sendCommand(listOf("TYPE", table))?.toString() ?: "string"
-                when (type.lowercase()) {
-                    "hash" -> listOf(
-                        ColumnInfo("field", "TEXT", nullable = false, isPrimaryKey = true),
-                        ColumnInfo("value", "TEXT", nullable = true, isPrimaryKey = false)
-                    )
-                    "zset" -> listOf(
-                        ColumnInfo("member", "TEXT", nullable = false, isPrimaryKey = true),
-                        ColumnInfo("score", "REAL", nullable = false, isPrimaryKey = false)
-                    )
-                    else -> listOf(
-                        ColumnInfo("key", "TEXT", nullable = false, isPrimaryKey = true),
-                        ColumnInfo("type", "TEXT", nullable = false, isPrimaryKey = false),
-                        ColumnInfo("ttl_sec", "INTEGER", nullable = false, isPrimaryKey = false),
-                        ColumnInfo("value", "TEXT", nullable = true, isPrimaryKey = false)
-                    )
+                withDbLock(schema) {
+                    val type = sendCommandLocked(listOf("TYPE", table))?.toString() ?: "string"
+                    when (type.lowercase()) {
+                        "hash" -> listOf(
+                            ColumnInfo("field", "TEXT", nullable = false, isPrimaryKey = true),
+                            ColumnInfo("value", "TEXT", nullable = true, isPrimaryKey = false)
+                        )
+                        "list" -> listOf(
+                            ColumnInfo("index", "INTEGER", nullable = false, isPrimaryKey = true),
+                            ColumnInfo("value", "TEXT", nullable = true, isPrimaryKey = false)
+                        )
+                        "set" -> listOf(
+                            ColumnInfo("member", "TEXT", nullable = false, isPrimaryKey = true)
+                        )
+                        "zset" -> listOf(
+                            ColumnInfo("member", "TEXT", nullable = false, isPrimaryKey = true),
+                            ColumnInfo("score", "REAL", nullable = false, isPrimaryKey = false)
+                        )
+                        else -> listOf(
+                            ColumnInfo("key", "TEXT", nullable = false, isPrimaryKey = true),
+                            ColumnInfo("type", "TEXT", nullable = false, isPrimaryKey = false),
+                            ColumnInfo("ttl_sec", "INTEGER", nullable = false, isPrimaryKey = false),
+                            ColumnInfo("value", "TEXT", nullable = true, isPrimaryKey = false)
+                        )
+                    }
                 }
             }
         }
@@ -258,9 +325,11 @@ class RedisDatabaseSession(
     override suspend fun getTableDdl(schema: String?, table: String): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val type = sendCommand(listOf("TYPE", table))?.toString() ?: "unknown"
-                val ttl = sendCommand(listOf("TTL", table))?.toString() ?: "-1"
-                "-- Redis Key\n-- Key: $table\n-- Type: $type\n-- TTL: ${if (ttl == "-1") "No expiry" else "$ttl sec"}"
+                withDbLock(schema) {
+                    val type = sendCommandLocked(listOf("TYPE", table))?.toString() ?: "unknown"
+                    val ttl = sendCommandLocked(listOf("TTL", table))?.toString() ?: "-1"
+                    "-- Redis Key (db$currentDbIndex)\n-- Key: $table\n-- Type: $type\n-- TTL: ${if (ttl == "-1") "No expiry" else "$ttl sec"}"
+                }
             }
         }
 
@@ -277,104 +346,110 @@ class RedisDatabaseSession(
         searchOperator: SearchOperator
     ): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val start = System.currentTimeMillis()
-            val type = sendCommand(listOf("TYPE", table))?.toString() ?: "none"
-            val ttl = sendCommand(listOf("TTL", table))?.toString() ?: "-1"
-            val q = searchQuery?.trim().orEmpty()
-            var prePaginated = false
-            var knownTotal: Long? = null
+            withDbLock(schema) {
+                val start = System.currentTimeMillis()
+                val type = sendCommandLocked(listOf("TYPE", table))?.toString() ?: "none"
+                val ttl = sendCommandLocked(listOf("TTL", table))?.toString() ?: "-1"
+                val q = searchQuery?.trim().orEmpty()
+                var prePaginated = false
+                var knownTotal: Long? = null
 
-            val (cols, rawRows) = when (type.lowercase()) {
-                "string" -> {
-                    val v = sendCommand(listOf("GET", table))?.toString()
-                    listOf("key", "type", "ttl_sec", "value") to listOf(listOf(table, "string", ttl, v))
-                }
-                "hash" -> {
-                    val arr = sendCommand(listOf("HGETALL", table)) as? List<*> ?: emptyList<Any>()
-                    val rows = mutableListOf<List<String?>>()
-                    var i = 0
-                    while (i + 1 < arr.size) {
-                        rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
-                        i += 2
+                val (cols, rawRows) = when (type.lowercase()) {
+                    "string" -> {
+                        val v = sendCommandLocked(listOf("GET", table))?.toString()
+                        listOf("key", "type", "ttl_sec", "value") to listOf(listOf(table, "string", ttl, v))
                     }
-                    listOf("field", "value") to rows
-                }
-                "list" -> {
-                    if (q.isEmpty()) {
-                        prePaginated = true
-                        knownTotal = (sendCommand(listOf("LLEN", table)) as? Number)?.toLong()
-                        val arr = sendCommand(
-                            listOf("LRANGE", table, offset.toString(), (offset + limit - 1).toString())
-                        ) as? List<*> ?: emptyList<Any>()
-                        listOf("index", "value") to arr.mapIndexed { idx, v ->
-                            listOf((offset + idx).toString(), v?.toString())
-                        }
-                    } else {
-                        val arr = sendCommand(listOf("LRANGE", table, "0", "4999")) as? List<*> ?: emptyList<Any>()
-                        listOf("index", "value") to arr.mapIndexed { idx, v ->
-                            listOf(idx.toString(), v?.toString())
-                        }
-                    }
-                }
-                "set" -> {
-                    val arr = sendCommand(listOf("SMEMBERS", table)) as? List<*> ?: emptyList<Any>()
-                    listOf("member") to arr.map { listOf(it?.toString()) }
-                }
-                "zset" -> {
-                    if (q.isEmpty()) {
-                        prePaginated = true
-                        knownTotal = (sendCommand(listOf("ZCARD", table)) as? Number)?.toLong()
-                        val arr = sendCommand(
-                            listOf("ZRANGE", table, offset.toString(), (offset + limit - 1).toString(), "WITHSCORES")
-                        ) as? List<*> ?: emptyList<Any>()
+                    "hash" -> {
+                        val arr = sendCommandLocked(listOf("HGETALL", table)) as? List<*> ?: emptyList<Any>()
                         val rows = mutableListOf<List<String?>>()
                         var i = 0
                         while (i + 1 < arr.size) {
                             rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
                             i += 2
                         }
-                        listOf("member", "score") to rows
-                    } else {
-                        val arr = sendCommand(listOf("ZRANGE", table, "0", "4999", "WITHSCORES")) as? List<*> ?: emptyList<Any>()
-                        val rows = mutableListOf<List<String?>>()
-                        var i = 0
-                        while (i + 1 < arr.size) {
-                            rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
-                            i += 2
+                        listOf("field", "value") to rows
+                    }
+                    "list" -> {
+                        if (q.isEmpty()) {
+                            prePaginated = true
+                            knownTotal = (sendCommandLocked(listOf("LLEN", table)) as? Number)?.toLong()
+                            val arr = sendCommandLocked(
+                                listOf("LRANGE", table, offset.toString(), (offset + limit - 1).toString())
+                            ) as? List<*> ?: emptyList<Any>()
+                            listOf("index", "value") to arr.mapIndexed { idx, v ->
+                                listOf((offset + idx).toString(), v?.toString())
+                            }
+                        } else {
+                            val arr = sendCommandLocked(listOf("LRANGE", table, "0", "4999")) as? List<*> ?: emptyList<Any>()
+                            listOf("index", "value") to arr.mapIndexed { idx, v ->
+                                listOf(idx.toString(), v?.toString())
+                            }
                         }
-                        listOf("member", "score") to rows
+                    }
+                    "set" -> {
+                        val arr = sendCommandLocked(listOf("SMEMBERS", table)) as? List<*> ?: emptyList<Any>()
+                        listOf("member") to arr.map { listOf(it?.toString()) }
+                    }
+                    "zset" -> {
+                        if (q.isEmpty()) {
+                            prePaginated = true
+                            knownTotal = (sendCommandLocked(listOf("ZCARD", table)) as? Number)?.toLong()
+                            val arr = sendCommandLocked(
+                                listOf("ZRANGE", table, offset.toString(), (offset + limit - 1).toString(), "WITHSCORES")
+                            ) as? List<*> ?: emptyList<Any>()
+                            val rows = mutableListOf<List<String?>>()
+                            var i = 0
+                            while (i + 1 < arr.size) {
+                                rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
+                                i += 2
+                            }
+                            listOf("member", "score") to rows
+                        } else {
+                            val arr = sendCommandLocked(listOf("ZRANGE", table, "0", "4999", "WITHSCORES")) as? List<*> ?: emptyList<Any>()
+                            val rows = mutableListOf<List<String?>>()
+                            var i = 0
+                            while (i + 1 < arr.size) {
+                                rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
+                                i += 2
+                            }
+                            listOf("member", "score") to rows
+                        }
+                    }
+                    else -> listOf("key", "type", "ttl_sec", "value") to emptyList()
+                }
+
+                val filtered = if (q.isEmpty()) rawRows else rawRows.filter { r ->
+                    r.any { cell ->
+                        val s = cell.orEmpty()
+                        when (searchOperator) {
+                            SearchOperator.CONTAINS -> s.contains(q, ignoreCase = true)
+                            SearchOperator.EQUALS -> s.equals(q, ignoreCase = true)
+                            SearchOperator.STARTS_WITH -> s.startsWith(q, ignoreCase = true)
+                        }
                     }
                 }
-                else -> listOf("key", "type", "ttl_sec", "value") to emptyList()
+
+                val pageRows = if (prePaginated) filtered else filtered.drop(offset).take(limit)
+                val totalCount = knownTotal ?: filtered.size.toLong()
+
+                QueryResult(
+                    columns = cols,
+                    rows = pageRows,
+                    affectedRows = pageRows.size,
+                    totalCount = totalCount,
+                    executionTimeMs = System.currentTimeMillis() - start,
+                    isTabular = true,
+                    message = "Redis $type (db$currentDbIndex, TTL: $ttl) • $totalCount элементов"
+                )
             }
-
-            val filtered = if (q.isEmpty()) rawRows else rawRows.filter { r ->
-                r.any { cell ->
-                    val s = cell.orEmpty()
-                    when (searchOperator) {
-                        SearchOperator.CONTAINS -> s.contains(q, ignoreCase = true)
-                        SearchOperator.EQUALS -> s.equals(q, ignoreCase = true)
-                        SearchOperator.STARTS_WITH -> s.startsWith(q, ignoreCase = true)
-                    }
-                }
-            }
-
-            val pageRows = if (prePaginated) filtered else filtered.drop(offset).take(limit)
-            val totalCount = knownTotal ?: filtered.size.toLong()
-
-            QueryResult(
-                columns = cols,
-                rows = pageRows,
-                affectedRows = pageRows.size,
-                totalCount = totalCount,
-                executionTimeMs = System.currentTimeMillis() - start,
-                isTabular = true,
-                message = "Redis $type (TTL: $ttl) • $totalCount элементов"
-            )
         }
     }
 
-    override suspend fun executeQuery(sql: String): Result<QueryResult> = withContext(Dispatchers.IO) {
+    override suspend fun executeQuery(
+        sql: String,
+        operationId: String?,
+        maxRows: Int
+    ): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
             val start = System.currentTimeMillis()
             val trimmed = sql.trim()
@@ -385,17 +460,36 @@ class RedisDatabaseSession(
             if (tokens.isEmpty()) {
                 return@runCatching QueryResult(emptyList(), emptyList(), emptyList(), isTabular = false, message = "Пустая команда")
             }
-            val resp = sendCommand(tokens)
+            val resp = synchronized(socketLock) {
+                activeOperationId = operationId
+                try {
+                    val result = sendCommandLocked(tokens)
+                    if (tokens.size >= 2 && tokens[0].equals("SELECT", ignoreCase = true)) {
+                        parseDbIndex(tokens[1])?.let { currentDbIndex = it }
+                    }
+                    result
+                } finally {
+                    if (activeOperationId == operationId) {
+                        activeOperationId = null
+                    }
+                }
+            }
             val elapsed = System.currentTimeMillis() - start
             when (resp) {
-                is List<*> -> QueryResult(
-                    columns = listOf("index", "value"),
-                    rows = resp.mapIndexed { idx, v -> listOf(idx.toString(), v?.toString()) },
-                    affectedRows = resp.size,
-                    executionTimeMs = elapsed,
-                    isTabular = true,
-                    message = "Элементов: ${resp.size}"
-                )
+                is List<*> -> {
+                    val effectiveMax = if (maxRows > 0) maxRows else Int.MAX_VALUE
+                    val truncated = resp.size > effectiveMax
+                    val slice = if (truncated) resp.take(effectiveMax) else resp
+                    QueryResult(
+                        columns = listOf("index", "value"),
+                        rows = slice.mapIndexed { idx, v -> listOf(idx.toString(), v?.toString()) },
+                        affectedRows = slice.size,
+                        executionTimeMs = elapsed,
+                        isTabular = true,
+                        message = if (truncated) "Показаны первые ${slice.size} из ${resp.size} (усечено)" else "Элементов: ${slice.size}",
+                        truncated = truncated
+                    )
+                }
                 else -> QueryResult(
                     columns = listOf("result"),
                     rows = listOf(listOf(resp?.toString())),
@@ -463,50 +557,58 @@ class RedisDatabaseSession(
     override suspend fun explainQuery(sql: String): Result<QueryResult> =
         Result.success(QueryResult(listOf("info"), rows = listOf(listOf("Redis не использует SQL EXPLAIN — используйте INFO или MEMORY USAGE <key>")), isTabular = true))
 
-    override fun cancelCurrentQuery() {}
+    override fun cancelCurrentQuery(operationId: String?) {
+        if (operationId == null || operationId == activeOperationId) {
+            runCatching { socket?.close() }
+        }
+    }
 
     override suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats> =
         Result.success(ColumnStats(column, 1, 1, 0, 1, null, null, null))
 
     override suspend fun getServerMonitorData(): Result<ServerMonitorData> = withContext(Dispatchers.IO) {
         runCatching {
-            val info = sendCommand(listOf("INFO"))?.toString().orEmpty()
-            val version = info.lines().firstOrNull { it.startsWith("redis_version:") }?.substringAfter(":") ?: ""
-            val memBytes = info.lines().firstOrNull { it.startsWith("used_memory:") }?.substringAfter(":")?.trim()?.toDoubleOrNull()
-            val memMb = memBytes?.div(1024.0 * 1024.0)
-            val clientsRaw = runCatching { sendCommand(listOf("CLIENT", "LIST"))?.toString().orEmpty() }.getOrDefault("")
-            val processes = clientsRaw.lines().filter { it.isNotBlank() }.map { line ->
-                val map = line.split(" ").mapNotNull { kv ->
-                    val idx = kv.indexOf('=')
-                    if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
-                }.toMap()
-                ServerProcessInfo(
-                    id = map["id"] ?: "",
-                    user = map["user"] ?: "default",
-                    host = map["addr"] ?: "",
-                    db = "db${map["db"] ?: "0"}",
-                    state = map["flags"] ?: "N",
-                    timeSec = map["age"] ?: "0",
-                    query = map["cmd"] ?: ""
+            synchronized(socketLock) {
+                val info = sendCommandLocked(listOf("INFO"))?.toString().orEmpty()
+                val version = info.lines().firstOrNull { it.startsWith("redis_version:") }?.substringAfter(":") ?: ""
+                val memBytes = info.lines().firstOrNull { it.startsWith("used_memory:") }?.substringAfter(":")?.trim()?.toDoubleOrNull()
+                val memMb = memBytes?.div(1024.0 * 1024.0)
+                val clientsRaw = runCatching { sendCommandLocked(listOf("CLIENT", "LIST"))?.toString().orEmpty() }.getOrDefault("")
+                val processes = clientsRaw.lines().filter { it.isNotBlank() }.map { line ->
+                    val map = line.split(" ").mapNotNull { kv ->
+                        val idx = kv.indexOf('=')
+                        if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
+                    }.toMap()
+                    ServerProcessInfo(
+                        id = map["id"] ?: "",
+                        user = map["user"] ?: "default",
+                        host = map["addr"] ?: "",
+                        db = "db${map["db"] ?: "0"}",
+                        state = map["flags"] ?: "N",
+                        timeSec = map["age"] ?: "0",
+                        query = map["cmd"] ?: ""
+                    )
+                }
+                val dbSizes = info.lines().filter { it.startsWith("db") && it.contains(":keys=") }.map { line ->
+                    val dbName = line.substringBefore(":")
+                    val keysCount = line.substringAfter("keys=").substringBefore(",").toLongOrNull()
+                    TableSizeInfo(tableName = dbName, sizeMb = 0.0, rowCount = keysCount)
+                }
+                ServerMonitorData(
+                    serverInfo = "Redis $version",
+                    totalSizeMb = memMb,
+                    processes = processes,
+                    largestTables = dbSizes
                 )
             }
-            val dbSizes = info.lines().filter { it.startsWith("db") && it.contains(":keys=") }.map { line ->
-                val dbName = line.substringBefore(":")
-                val keysCount = line.substringAfter("keys=").substringBefore(",").toLongOrNull()
-                TableSizeInfo(tableName = dbName, sizeMb = 0.0, rowCount = keysCount)
-            }
-            ServerMonitorData(
-                serverInfo = "Redis $version",
-                totalSizeMb = memMb,
-                processes = processes,
-                largestTables = dbSizes
-            )
         }
     }
 
     override suspend fun killProcess(processId: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            sendCommand(listOf("CLIENT", "KILL", "ID", processId))
+            synchronized(socketLock) {
+                sendCommandLocked(listOf("CLIENT", "KILL", "ID", processId))
+            }
             Unit
         }
     }
@@ -517,26 +619,74 @@ class RedisDatabaseSession(
         pkValues: Map<String, String?>,
         column: String,
         newValue: String?
+    ): Result<Int> = updateRow(schema, table, pkValues, mapOf(column to newValue))
+
+    override suspend fun updateRow(
+        schema: String?,
+        table: String,
+        primaryKeys: Map<String, String?>,
+        updates: Map<String, String?>
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            val type = sendCommand(listOf("TYPE", table))?.toString()?.lowercase() ?: "string"
-            when (type) {
-                "hash" -> {
-                    val field = pkValues["field"] ?: error("Не найдено поле hash")
-                    sendCommand(listOf("HSET", table, field, newValue ?: ""))
-                    1
-                }
-                else -> {
-                    when (column) {
-                        "ttl_sec" -> {
-                            val sec = newValue?.toIntOrNull() ?: -1
-                            if (sec < 0) sendCommand(listOf("PERSIST", table))
-                            else sendCommand(listOf("EXPIRE", table, sec.toString()))
+            if (updates.isEmpty()) return@runCatching 0
+            withDbLock(schema) {
+                val type = sendCommandLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
+                when (type) {
+                    "string" -> {
+                        for ((column, newValue) in updates) {
+                            when (column) {
+                                "ttl_sec" -> {
+                                    val sec = newValue?.toIntOrNull() ?: -1
+                                    if (sec < 0) sendCommandLocked(listOf("PERSIST", table))
+                                    else sendCommandLocked(listOf("EXPIRE", table, sec.toString()))
+                                }
+                                "value" -> setStringPreservingTtlLocked(table, newValue ?: "")
+                                else -> error("Для строкового ключа Redis можно редактировать только 'value' или 'ttl_sec'")
+                            }
                         }
-                        "value" -> sendCommand(listOf("SET", table, newValue ?: ""))
-                        else -> error("В Redis можно редактировать только поля 'value' или 'ttl_sec'")
+                        1
                     }
-                    1
+                    "hash" -> {
+                        val field = primaryKeys["field"] ?: error("Не найдено поле hash")
+                        val newField = updates["field"] ?: field
+                        val newValue = if ("value" in updates) {
+                            updates["value"] ?: ""
+                        } else {
+                            sendCommandLocked(listOf("HGET", table, field))?.toString() ?: ""
+                        }
+                        sendCommandLocked(listOf("HSET", table, newField, newValue))
+                        if (newField != field) {
+                            sendCommandLocked(listOf("HDEL", table, field))
+                        }
+                        1
+                    }
+                    "list" -> {
+                        val idx = primaryKeys["index"]?.toIntOrNull()
+                            ?: error("Не найден индекс элемента списка")
+                        if (updates.keys.any { it != "value" }) {
+                            error("Для списка Redis можно редактировать только поле 'value'")
+                        }
+                        val newValue = updates["value"] ?: ""
+                        sendCommandLocked(listOf("LSET", table, idx.toString(), newValue))
+                        1
+                    }
+                    "zset" -> {
+                        val member = primaryKeys["member"] ?: error("Не найден участник zset")
+                        if (updates.keys.any { it != "score" }) {
+                            error("Для zset можно редактировать только поле 'score'")
+                        }
+                        val scoreStr = updates["score"]?.trim()
+                        val score = scoreStr?.toDoubleOrNull()
+                            ?: error("Некорректное числовое значение score: $scoreStr")
+                        sendCommandLocked(listOf("ZADD", table, score.toString(), member))
+                        1
+                    }
+                    "set" -> {
+                        error("Элементы Redis Set нельзя редактировать на месте — удалите старый элемент и добавьте новый")
+                    }
+                    else -> {
+                        error("Ключ «$table» не найден или тип «$type» не поддерживает редактирование")
+                    }
                 }
             }
         }
@@ -545,31 +695,95 @@ class RedisDatabaseSession(
     override suspend fun insertRow(schema: String?, table: String, values: Map<String, String?>): Result<Int> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val type = sendCommand(listOf("TYPE", table))?.toString()?.lowercase() ?: "string"
-                when (type) {
-                    "hash" -> {
-                        val f = values["field"] ?: error("Укажите field")
-                        sendCommand(listOf("HSET", table, f, values["value"] ?: ""))
+                withDbLock(schema) {
+                    val type = sendCommandLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
+                    when (type) {
+                        "hash" -> {
+                            val f = values["field"] ?: error("Укажите field")
+                            sendCommandLocked(listOf("HSET", table, f, values["value"] ?: ""))
+                        }
+                        "list" -> {
+                            val v = values["value"] ?: error("Укажите value")
+                            sendCommandLocked(listOf("RPUSH", table, v))
+                        }
+                        "set" -> {
+                            val m = values["member"] ?: values["value"] ?: error("Укажите member")
+                            sendCommandLocked(listOf("SADD", table, m))
+                        }
+                        "zset" -> {
+                            val m = values["member"] ?: error("Укажите member")
+                            val scoreStr = values["score"]?.trim() ?: "0"
+                            val score = scoreStr.toDoubleOrNull()
+                                ?: error("Некорректное числовое значение score: $scoreStr")
+                            sendCommandLocked(listOf("ZADD", table, score.toString(), m))
+                        }
+                        "string", "none" -> {
+                            val k = values["key"]?.takeIf { it.isNotBlank() } ?: table
+                            sendCommandLocked(listOf("SET", k, values["value"] ?: ""))
+                        }
+                        else -> error("Вставка не поддерживается для Redis типа «$type»")
                     }
-                    else -> {
-                        val k = values["key"] ?: table
-                        sendCommand(listOf("SET", k, values["value"] ?: ""))
-                    }
+                    1
                 }
-                1
             }
         }
 
     override suspend fun deleteRow(schema: String?, table: String, pkValues: Map<String, String?>): Result<Int> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val type = sendCommand(listOf("TYPE", table))?.toString()?.lowercase() ?: "string"
-                if (type == "hash" && pkValues["field"] != null) {
-                    sendCommand(listOf("HDEL", table, pkValues["field"]!!))
-                } else {
-                    sendCommand(listOf("DEL", table))
+                withDbLock(schema) {
+                    val type = sendCommandLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
+                    when (type) {
+                        "hash" -> {
+                            val field = pkValues["field"]
+                            if (field != null) {
+                                ((sendCommandLocked(listOf("HDEL", table, field)) as? Number)?.toInt() ?: 0)
+                            } else if (pkValues["key"] == table) {
+                                ((sendCommandLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                error("Укажите поле 'field' для удаления из hash")
+                            }
+                        }
+                        "list" -> {
+                            if (pkValues["index"] != null) {
+                                throw UnsupportedOperationException(
+                                    "Удаление отдельного элемента списка по индексу небезопасно в Redis — используйте команду LREM или явное удаление всего ключа"
+                                )
+                            } else if (pkValues["key"] == table) {
+                                ((sendCommandLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                throw UnsupportedOperationException(
+                                    "Нельзя удалить элемент списка без явного удаления ключа"
+                                )
+                            }
+                        }
+                        "set" -> {
+                            val member = pkValues["member"]
+                            if (member != null) {
+                                ((sendCommandLocked(listOf("SREM", table, member)) as? Number)?.toInt() ?: 0)
+                            } else if (pkValues["key"] == table) {
+                                ((sendCommandLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                error("Укажите 'member' для удаления из set")
+                            }
+                        }
+                        "zset" -> {
+                            val member = pkValues["member"]
+                            if (member != null) {
+                                ((sendCommandLocked(listOf("ZREM", table, member)) as? Number)?.toInt() ?: 0)
+                            } else if (pkValues["key"] == table) {
+                                ((sendCommandLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                error("Укажите 'member' для удаления из zset")
+                            }
+                        }
+                        "string" -> {
+                            ((sendCommandLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                        }
+                        "none" -> 0
+                        else -> error("Удаление не поддерживается для Redis типа «$type»")
+                    }
                 }
-                1
             }
         }
 }

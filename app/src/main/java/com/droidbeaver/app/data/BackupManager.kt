@@ -8,6 +8,7 @@ import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.model.SavedScript
+import com.droidbeaver.app.model.SslMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -18,6 +19,17 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+
+data class BackupMergeSummary(
+    val mergedConnections: List<ConnectionConfig>,
+    val mergedScripts: List<SavedScript>,
+    val connectionsAdded: Int,
+    val connectionsSkipped: Int,
+    val connectionsUpdated: Int = 0,
+    val scriptsAdded: Int,
+    val scriptsSkipped: Int,
+    val scriptsUpdated: Int = 0
+)
 
 object BackupManager {
 
@@ -43,6 +55,7 @@ object BackupManager {
         val root = JSONObject().apply {
             put("connections", JSONArray().apply {
                 connections.forEach { c ->
+                    val effectiveSsl = c.effectiveSslMode()
                     put(
                         JSONObject().apply {
                             put("id", c.id)
@@ -54,7 +67,8 @@ object BackupManager {
                             put("username", c.username)
                             put("password", c.password)
                             put("filePath", c.filePath)
-                            put("useSsl", c.useSsl)
+                            put("useSsl", effectiveSsl != SslMode.DISABLE)
+                            put("sslMode", effectiveSsl.name)
                             put("readOnly", c.readOnly)
                             put("envTag", c.envTag.name)
                             put("useSsh", c.useSsh)
@@ -133,6 +147,14 @@ object BackupManager {
         for (i in 0 until cArr.length()) {
             val o = cArr.optJSONObject(i) ?: continue
             val type = runCatching { DatabaseType.valueOf(o.optString("type", "SQLITE")) }.getOrDefault(DatabaseType.SQLITE)
+            val legacyUseSsl = o.optBoolean("useSsl", false)
+            val rawSslMode = o.optString("sslMode", "")
+            val sslMode = if (rawSslMode.isNotBlank()) {
+                runCatching { SslMode.valueOf(rawSslMode) }
+                    .getOrDefault(if (legacyUseSsl) SslMode.VERIFY_FULL else SslMode.DISABLE)
+            } else {
+                if (legacyUseSsl) SslMode.VERIFY_FULL else SslMode.DISABLE
+            }
             conns.add(
                 ConnectionConfig(
                     id = o.optString("id"),
@@ -144,7 +166,8 @@ object BackupManager {
                     username = o.optString("username", ""),
                     password = o.optString("password", ""),
                     filePath = o.optString("filePath", ""),
-                    useSsl = o.optBoolean("useSsl", false),
+                    useSsl = sslMode != SslMode.DISABLE,
+                    sslMode = sslMode,
                     readOnly = o.optBoolean("readOnly", false),
                     envTag = runCatching { EnvironmentTag.valueOf(o.optString("envTag", "NONE")) }.getOrDefault(EnvironmentTag.NONE),
                     useSsh = o.optBoolean("useSsh", false),
@@ -171,6 +194,57 @@ object BackupManager {
             )
         }
         conns to scripts
+    }
+
+    fun mergeBackup(
+        existingConnections: List<ConnectionConfig>,
+        existingScripts: List<SavedScript>,
+        importedConnections: List<ConnectionConfig>,
+        importedScripts: List<SavedScript>,
+        overwriteExisting: Boolean = false
+    ): BackupMergeSummary {
+        val connMap = existingConnections.associateBy { it.id }.toMutableMap()
+        var connsAdded = 0
+        var connsSkipped = 0
+        var connsUpdated = 0
+        for (c in importedConnections) {
+            if (c.id !in connMap) {
+                connMap[c.id] = c
+                connsAdded++
+            } else if (overwriteExisting) {
+                connMap[c.id] = c
+                connsUpdated++
+            } else {
+                connsSkipped++
+            }
+        }
+
+        val scriptMap = existingScripts.associateBy { it.id }.toMutableMap()
+        var scriptsAdded = 0
+        var scriptsSkipped = 0
+        var scriptsUpdated = 0
+        for (s in importedScripts) {
+            if (s.id !in scriptMap) {
+                scriptMap[s.id] = s
+                scriptsAdded++
+            } else if (overwriteExisting) {
+                scriptMap[s.id] = s
+                scriptsUpdated++
+            } else {
+                scriptsSkipped++
+            }
+        }
+
+        return BackupMergeSummary(
+            mergedConnections = connMap.values.toList(),
+            mergedScripts = scriptMap.values.toList(),
+            connectionsAdded = connsAdded,
+            connectionsSkipped = connsSkipped,
+            connectionsUpdated = connsUpdated,
+            scriptsAdded = scriptsAdded,
+            scriptsSkipped = scriptsSkipped,
+            scriptsUpdated = scriptsUpdated
+        )
     }
 
     fun cleanupOldBackupFiles(context: Context) {

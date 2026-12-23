@@ -572,14 +572,30 @@ object DataImporter {
         return if (semiCount > commaCount) ';' else ','
     }
 
+    private data class CsvCell(val value: String, val quoted: Boolean)
+
     fun parseCsv(content: String): Pair<List<String>, List<List<String?>>> {
         val cleanContent = content.removePrefix("\uFEFF")
         val delimiter = detectCsvDelimiter(cleanContent)
-        val rows = mutableListOf<List<String>>()
-        val currentRow = mutableListOf<String>()
+        val rows = mutableListOf<List<CsvCell>>()
+        val currentRow = mutableListOf<CsvCell>()
         val cell = StringBuilder()
         var inQuotes = false
+        var cellQuoted = false
         var i = 0
+
+        fun finishRow() {
+            currentRow.add(CsvCell(cell.toString(), cellQuoted))
+            cell.clear()
+            cellQuoted = false
+            // Skip only truly blank lines (single unquoted empty/whitespace cell); keep rows like ",," or "\"\""
+            val isBlankLine = currentRow.size == 1 && !currentRow[0].quoted && currentRow[0].value.isBlank()
+            if (!isBlankLine) {
+                rows.add(currentRow.toList())
+            }
+            currentRow.clear()
+        }
+
         while (i < cleanContent.length) {
             val ch = cleanContent[i]
             val next = if (i + 1 < cleanContent.length) cleanContent[i + 1] else '\u0000'
@@ -595,45 +611,58 @@ object DataImporter {
                         cell.append(ch)
                     }
                 }
-                ch == '"' -> inQuotes = true
+                ch == '"' -> {
+                    inQuotes = true
+                    cellQuoted = true
+                }
                 ch == delimiter -> {
-                    currentRow.add(cell.toString())
+                    currentRow.add(CsvCell(cell.toString(), cellQuoted))
                     cell.clear()
+                    cellQuoted = false
                 }
                 ch == '\r' && next == '\n' -> {
-                    currentRow.add(cell.toString())
-                    cell.clear()
-                    if (currentRow.any { it.isNotEmpty() }) rows.add(currentRow.toList())
-                    currentRow.clear()
+                    finishRow()
                     i += 2
                     continue
                 }
                 ch == '\n' || ch == '\r' -> {
-                    currentRow.add(cell.toString())
-                    cell.clear()
-                    if (currentRow.any { it.isNotEmpty() }) rows.add(currentRow.toList())
-                    currentRow.clear()
+                    finishRow()
                 }
                 else -> cell.append(ch)
             }
             i++
         }
-        if (cell.isNotEmpty() || currentRow.isNotEmpty()) {
-            currentRow.add(cell.toString())
-            if (currentRow.any { it.isNotEmpty() }) rows.add(currentRow.toList())
+        if (cell.isNotEmpty() || cellQuoted || currentRow.isNotEmpty()) {
+            finishRow()
         }
         if (rows.isEmpty()) return emptyList<String>() to emptyList()
-        val headers = rows.first().map { it.trim().removePrefix("\uFEFF") }
+        val headers = rows.first().map { it.value.trim().removePrefix("\uFEFF") }
         val dataRows = rows.drop(1).map { r ->
             headers.indices.map { idx ->
-                val v = r.getOrNull(idx)
-                if (v.isNullOrEmpty() || v.equals("NULL", ignoreCase = true)) null else v
+                val c = r.getOrNull(idx)
+                when {
+                    c == null -> ""
+                    !c.quoted && c.value.equals("NULL", ignoreCase = true) -> null
+                    else -> c.value
+                }
             }
         }
         return headers to dataRows
     }
 
     fun parseJsonArray(content: String): Pair<List<String>, List<List<String?>>> {
+        val (headers, maps) = parseJsonArrayAsMaps(content)
+        val rows = maps.map { rowMap ->
+            headers.map { k -> rowMap[k] }
+        }
+        return headers to rows
+    }
+
+    /**
+     * Parses a JSON array of objects while distinguishing missing keys (absent from map -> DB DEFAULT)
+     * from explicit JSON null values (present in map with null value -> SQL NULL).
+     */
+    fun parseJsonArrayAsMaps(content: String): Pair<List<String>, List<Map<String, String?>>> {
         val trimmed = content.removePrefix("\uFEFF").trim()
         val arr = if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONArray().put(JSONObject(trimmed))
         if (arr.length() == 0) return emptyList<String>() to emptyList()
@@ -644,14 +673,16 @@ object DataImporter {
             while (keys.hasNext()) colSet.add(keys.next())
         }
         val headers = colSet.toList()
-        val rows = mutableListOf<List<String?>>()
+        val rows = mutableListOf<Map<String, String?>>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            rows.add(
-                headers.map { k ->
-                    if (!obj.has(k) || obj.isNull(k)) null else obj.opt(k)?.toString()
+            val rowMap = linkedMapOf<String, String?>()
+            headers.forEach { k ->
+                if (obj.has(k)) {
+                    rowMap[k] = if (obj.isNull(k)) null else obj.opt(k)?.toString()
                 }
-            )
+            }
+            rows.add(rowMap)
         }
         return headers to rows
     }

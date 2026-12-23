@@ -312,24 +312,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val contentRes = withContext(Dispatchers.IO) { readUriTextWithName(uri) }
             if (contentRes.isFailure) {
-                showBanner("Не удалось прочитать файл бэкапа")
+                showBanner(if (isRu()) "Не удалось прочитать файл бэкапа" else "Failed to read backup file")
                 return@launch
             }
-            val dec = BackupManager.decryptBackup(contentRes.getOrThrow().second, masterPassword)
+            val dec = withContext(Dispatchers.Default) {
+                BackupManager.decryptBackup(contentRes.getOrThrow().second, masterPassword)
+            }
             dec.onSuccess { (conns, scripts) ->
-                val mergedConns = (_uiState.value.connections + conns).distinctBy { it.id }
-                val mergedScripts = (_uiState.value.savedScripts + scripts).distinctBy { it.id }
-                storage.saveConnections(mergedConns)
-                storage.saveScripts(mergedScripts)
+                val summary = BackupManager.mergeBackup(
+                    existingConnections = _uiState.value.connections,
+                    existingScripts = _uiState.value.savedScripts,
+                    importedConnections = conns,
+                    importedScripts = scripts,
+                    overwriteExisting = false
+                )
+                storage.saveConnections(summary.mergedConnections)
+                storage.saveScripts(summary.mergedScripts)
+                val bannerMsg = if (isRu()) {
+                    "Бэкап: +${summary.connectionsAdded} подкл. (пропущено ${summary.connectionsSkipped}), +${summary.scriptsAdded} скриптов (пропущено ${summary.scriptsSkipped})"
+                } else {
+                    "Backup: +${summary.connectionsAdded} connections (skipped ${summary.connectionsSkipped}), +${summary.scriptsAdded} scripts (skipped ${summary.scriptsSkipped})"
+                }
                 _uiState.update {
                     it.copy(
-                        connections = mergedConns,
-                        savedScripts = mergedScripts,
-                        statusBanner = "Восстановлено: ${conns.size} подключений, ${scripts.size} скриптов"
+                        connections = summary.mergedConnections,
+                        savedScripts = summary.mergedScripts,
+                        statusBanner = bannerMsg,
+                        bannerUndoEntryId = null
                     )
                 }
             }.onFailure { err ->
-                showBanner("Неверный мастер-пароль или файл: ${err.localizedMessage}")
+                showBanner(
+                    if (isRu()) "Неверный мастер-пароль или файл: ${err.localizedMessage}"
+                    else "Invalid master password or file: ${err.localizedMessage}"
+                )
             }
         }
     }
@@ -578,7 +594,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect(config: ConnectionConfig) {
         viewModelScope.launch {
-            session?.disconnect()
+            val prevSession = session
+            session = null
+            if (prevSession != null) {
+                withContext(Dispatchers.IO) { runCatching { prevSession.disconnect() } }
+            }
             _uiState.update {
                 it.copy(
                     isConnecting = true,
@@ -649,8 +669,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bannerDismissJob = null
         sqlJobs.values.forEach { it.cancel() }
         sqlJobs.clear()
-        session?.disconnect()
+        val closingSession = session
         session = null
+        if (closingSession != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { closingSession.disconnect() }
+            }
+        }
         _uiState.update {
             it.copy(
                 activeConnection = null,
@@ -691,6 +716,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeOpenTab(tabId: String) {
+        session?.cancelCurrentQuery(tabId)
         sqlJobs.remove(tabId)?.cancel()
         val remaining = _uiState.value.openTabs.filterNot { it.id == tabId }
         val newActive = if (_uiState.value.activeTabId == tabId) remaining.lastOrNull()?.id else _uiState.value.activeTabId
@@ -774,12 +800,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openTableInSql(table: TableInfo) {
-        val qualified = if (!table.schema.isNullOrBlank() && _uiState.value.activeConnection?.type != DatabaseType.SQLITE) {
-            "${table.schema}.${table.name}"
-        } else {
-            table.name
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.SQLITE
+        if (dbType == DatabaseType.REDIS) {
+            openTable(table, TableSubTab.DATA)
+            return
         }
-        val query = "SELECT * FROM $qualified LIMIT 100;"
+        val query = buildSelectPreviewSql(dbType, table.schema, table.name, limit = 100)
         addNewSqlTab(query)
         executeSql(query)
     }
@@ -1176,28 +1202,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                val q = when (dbType) {
-                    DatabaseType.MYSQL, DatabaseType.MARIADB -> "`"
-                    DatabaseType.MSSQL -> "["
-                    else -> "\""
-                }
-                val qEnd = if (dbType == DatabaseType.MSSQL) "]" else q
-                val tblIdent = "$q${targetTable.name}$qEnd"
+                val tblIdent = qualifyTableName(dbType, targetTable.schema, targetTable.name)
                 val statements = mutableListOf<String>()
                 missingInTarget.forEach { col ->
                     val nn = if (!col.nullable) " NOT NULL" else ""
                     val def = if (!col.defaultValue.isNullOrBlank()) " DEFAULT ${col.defaultValue}" else ""
-                    statements.add("ALTER TABLE $tblIdent ADD COLUMN $q${col.name}$qEnd ${col.dataType}$nn$def;")
+                    statements.add("ALTER TABLE $tblIdent ADD COLUMN ${quoteSqlIdentifier(col.name, dbType)} ${col.dataType}$nn$def;")
                 }
                 mismatches.forEach { (colName, srcType, _) ->
+                    val qCol = quoteSqlIdentifier(colName, dbType)
                     val stmt = when (dbType) {
-                        DatabaseType.POSTGRESQL -> "ALTER TABLE $tblIdent ALTER COLUMN $q$colName$qEnd TYPE $srcType;"
-                        DatabaseType.MYSQL, DatabaseType.MARIADB -> "ALTER TABLE $tblIdent MODIFY COLUMN $q$colName$qEnd $srcType;"
-                        else -> "-- Измените тип $colName на $srcType"
+                        DatabaseType.POSTGRESQL -> "ALTER TABLE $tblIdent ALTER COLUMN $qCol TYPE $srcType;"
+                        DatabaseType.MYSQL, DatabaseType.MARIADB -> "ALTER TABLE $tblIdent MODIFY COLUMN $qCol $srcType;"
+                        DatabaseType.MSSQL -> "ALTER TABLE $tblIdent ALTER COLUMN $qCol $srcType;"
+                        else -> "-- Измените тип $qCol на $srcType"
                     }
                     statements.add(stmt)
                 }
-                val alterSql = if (statements.isEmpty()) "-- Структуры таблиц идентичны!" else statements.joinToString("\n")
+                extraInTarget.forEach { col ->
+                    val qCol = quoteSqlIdentifier(col.name, dbType)
+                    statements.add("-- Лишняя колонка в целевой таблице $tblIdent: $qCol (${col.dataType}) — при необходимости: ALTER TABLE $tblIdent DROP COLUMN $qCol;")
+                }
+                val alterSql = if (missingInTarget.isEmpty() && extraInTarget.isEmpty() && mismatches.isEmpty()) {
+                    "-- Структуры таблиц идентичны!"
+                } else {
+                    statements.joinToString("\n")
+                }
                 SchemaDiffResult(
                     sourceTable = sourceTable.name,
                     targetTable = targetTable.name,
@@ -1264,9 +1294,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (picked.isEmpty()) return
         val subset = data.copy(rows = picked, affectedRows = picked.size)
         val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
-        val content = DataExporter.formatResult(subset, "${tab.table.name}_selected", format, dbType)
-        DataExporter.shareExport(getApplication(), "${tab.table.name}_selected", content, format)
-            .onFailure { showBanner("Ошибка экспорта: ${it.localizedMessage}") }
+        val tableName = tab.table.name
+        val fileNamePrefix = "${tableName}_selected"
+        viewModelScope.launch {
+            val res = runCatching {
+                val content = withContext(Dispatchers.Default) {
+                    DataExporter.formatResult(subset, tableName, format, dbType)
+                }
+                withContext(Dispatchers.IO) {
+                    DataExporter.shareExport(getApplication(), tableName, content, format, fileNamePrefix).getOrThrow()
+                }
+            }
+            res.onFailure {
+                showBanner(
+                    if (isRu()) "Ошибка экспорта: ${it.localizedMessage}"
+                    else "Export error: ${it.localizedMessage}"
+                )
+            }
+        }
+    }
+
+    fun exportAllTableRows(format: ExportFormat) {
+        val activeSession = session ?: return
+        val tab = _uiState.value.activeTableTab ?: return
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
+        val tableName = tab.table.name
+        val searchableCols = resolveSearchColumns(tab, tab.columns)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    importProgress = if (isRu()) "Экспорт всех строк $tableName..." else "Exporting all rows of $tableName..."
+                )
+            }
+            val res = runCatching {
+                val allRows = mutableListOf<List<String?>>()
+                var columns: List<String> = tab.data?.columns.orEmpty()
+                var columnTypes: List<String> = tab.data?.columnTypes.orEmpty()
+                var binaryColumnIndices: Set<Int> = tab.data?.binaryColumnIndices.orEmpty()
+                val batchSize = 500
+                val maxExportRows = 50_000
+                var offset = 0
+
+                while (allRows.size < maxExportRows) {
+                    val page = withContext(Dispatchers.IO) {
+                        activeSession.getTableData(
+                            schema = tab.table.schema,
+                            table = tableName,
+                            limit = batchSize,
+                            offset = offset,
+                            orderBy = tab.sortColumn,
+                            ascending = tab.sortAscending,
+                            filterWhere = tab.filterWhere.ifBlank { null },
+                            searchQuery = tab.searchText.ifBlank { null },
+                            searchColumns = searchableCols,
+                            searchOperator = tab.searchOperator
+                        ).getOrThrow()
+                    }
+                    if (columns.isEmpty() && page.columns.isNotEmpty()) {
+                        columns = page.columns
+                        columnTypes = page.columnTypes
+                    }
+                    binaryColumnIndices = binaryColumnIndices + page.binaryColumnIndices
+                    if (page.rows.isEmpty()) break
+                    allRows.addAll(page.rows)
+                    offset += page.rows.size
+                    _uiState.update {
+                        it.copy(
+                            importProgress = if (isRu()) "Загружено для экспорта: ${allRows.size}..." else "Loaded for export: ${allRows.size}..."
+                        )
+                    }
+                    if (page.rows.size < batchSize) break
+                }
+
+                val combined = QueryResult(
+                    columns = columns,
+                    columnTypes = columnTypes,
+                    rows = allRows,
+                    affectedRows = allRows.size,
+                    binaryColumnIndices = binaryColumnIndices
+                )
+                val content = withContext(Dispatchers.Default) {
+                    DataExporter.formatResult(combined, tableName, format, dbType)
+                }
+                withContext(Dispatchers.IO) {
+                    DataExporter.shareExport(
+                        context = getApplication(),
+                        tableName = tableName,
+                        content = content,
+                        format = format,
+                        fileNamePrefix = "${tableName}_all"
+                    ).getOrThrow()
+                }
+                allRows.size
+            }
+            _uiState.update { it.copy(importProgress = null) }
+            res.onSuccess { count ->
+                showBanner(
+                    if (isRu()) "Экспортировано строк: $count"
+                    else "Exported rows: $count"
+                )
+            }.onFailure { err ->
+                showBanner(
+                    if (isRu()) "Ошибка экспорта: ${err.localizedMessage}"
+                    else "Export error: ${err.localizedMessage}"
+                )
+            }
+        }
     }
 
     fun deleteSelectedRows() {
@@ -1282,6 +1415,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             var deleted = 0
+            var notFoundCount = 0
             var lastEntryId: String? = null
             indices.forEach { rowIdx ->
                 val row = data.rows.getOrNull(rowIdx) ?: return@forEach
@@ -1290,24 +1424,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 data.columns.forEachIndexed { cIdx, col -> fullRowMap[col] = row.getOrNull(cIdx) }
                 val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
                 if (res.isSuccess) {
-                    deleted += res.getOrDefault(0)
-                    val entry = AuditLogEntry(
-                        schema = tab.table.schema,
-                        tableName = tab.table.name,
-                        action = AuditActionType.DELETE,
-                        summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
-                        pkValues = pkValues,
-                        oldRowValues = fullRowMap
-                    )
-                    recordAudit(entry)
-                    lastEntryId = entry.id
+                    val affected = res.getOrDefault(0)
+                    if (affected > 0) {
+                        deleted += affected
+                        val entry = AuditLogEntry(
+                            schema = tab.table.schema,
+                            tableName = tab.table.name,
+                            action = AuditActionType.DELETE,
+                            summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
+                            pkValues = pkValues,
+                            oldRowValues = fullRowMap
+                        )
+                        recordAudit(entry)
+                        lastEntryId = entry.id
+                    } else {
+                        notFoundCount++
+                    }
                 }
             }
             updateTableTab(tab.id) { it.copy(selectedRowIndices = emptySet(), multiSelectMode = false) }
-            showBanner(
-                if (isRu()) "Удалено строк: $deleted" else "Deleted rows: $deleted",
-                undoEntryId = lastEntryId
-            )
+            if (deleted == 0) {
+                showBanner(
+                    if (isRu()) "Строка не найдена (уже изменена или удалена)"
+                    else "Row not found (already modified or deleted)"
+                )
+            } else {
+                val msg = if (isRu()) {
+                    if (notFoundCount > 0) "Удалено строк: $deleted (не найдено: $notFoundCount)"
+                    else "Удалено строк: $deleted"
+                } else {
+                    if (notFoundCount > 0) "Deleted rows: $deleted (not found: $notFoundCount)"
+                    else "Deleted rows: $deleted"
+                }
+                showBanner(msg, undoEntryId = if (deleted == 1) lastEntryId else null)
+            }
             loadTableTabDataOnly(tab.id)
             loadSchemasAndTables()
         }
@@ -1327,37 +1477,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(auditLog = (listOf(entry) + it.auditLog).take(100)) }
     }
 
+    private fun isBinaryColumn(tab: OpenWorkspaceTab.TableTab, colName: String, colIndex: Int? = null): Boolean {
+        val binIndices = tab.data?.binaryColumnIndices.orEmpty()
+        val resolvedIdx = colIndex ?: tab.data?.columns?.indexOfFirst { it.equals(colName, ignoreCase = true) }
+        if (resolvedIdx != null && resolvedIdx >= 0 && resolvedIdx in binIndices) return true
+        val dataType = tab.columns.firstOrNull { it.name.equals(colName, ignoreCase = true) }?.dataType.orEmpty()
+        return dataType.contains("BLOB", ignoreCase = true) ||
+            dataType.contains("BINARY", ignoreCase = true) ||
+            dataType.contains("BYTEA", ignoreCase = true) ||
+            dataType.contains("IMAGE", ignoreCase = true)
+    }
+
+    fun snapshotRow(tab: OpenWorkspaceTab.TableTab, rowIndex: Int): Pair<Map<String, String?>, Map<String, String?>>? {
+        val data = tab.data ?: return null
+        val row = data.rows.getOrNull(rowIndex) ?: return null
+        val pkValues = extractRowKey(tab.columns, data.columns, row)
+        val fullRowMap = linkedMapOf<String, String?>()
+        data.columns.forEachIndexed { idx, col -> fullRowMap[col] = row.getOrNull(idx) }
+        return pkValues to fullRowMap
+    }
+
     fun updateCell(rowIndex: Int, colIndex: Int, newValue: String?) {
-        if (_uiState.value.isReadOnly) {
-            showBanner(if (isRu()) "Режим «Только чтение» — изменение заблокировано" else "Read-only mode — edit blocked")
-            return
-        }
-        val activeSession = session ?: return
         val tab = _uiState.value.activeTableTab ?: return
         val data = tab.data ?: return
         val row = data.rows.getOrNull(rowIndex) ?: return
         val targetCol = data.columns.getOrNull(colIndex) ?: return
         val oldValue = row.getOrNull(colIndex)
+        val pkValues = extractRowKey(tab.columns, data.columns, row)
+        val isBin = isBinaryColumn(tab, targetCol, colIndex)
+        updateCell(
+            tabId = tab.id,
+            primaryKeys = pkValues,
+            columnName = targetCol,
+            oldValue = oldValue,
+            newValue = newValue,
+            isBinaryCol = isBin
+        )
+    }
+
+    fun updateCell(
+        tabId: String,
+        primaryKeys: Map<String, String?>,
+        columnName: String,
+        oldValue: String?,
+        newValue: String?,
+        isBinaryCol: Boolean = false
+    ) {
+        if (_uiState.value.isReadOnly) {
+            showBanner(if (isRu()) "Режим «Только чтение» — изменение заблокировано" else "Read-only mode — edit blocked")
+            return
+        }
+        val activeSession = session ?: return
+        val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
         if (oldValue == newValue) {
             showBanner(if (isRu()) "Нет изменений" else "No changes")
             return
         }
-        val pkValues = extractRowKey(tab.columns, data.columns, row)
+        val binary = isBinaryCol || isBinaryColumn(tab, columnName)
+        if (isBlobPlaceholder(newValue) || (binary && isBlobPlaceholder(oldValue) && newValue != null)) {
+            showBanner(
+                if (isRu()) "Перезапись двоичного/BLOB поля текстовой заглушкой заблокирована"
+                else "Overwriting binary/BLOB column with placeholder text is blocked"
+            )
+            return
+        }
 
         viewModelScope.launch {
-            val res = activeSession.updateCell(tab.table.schema, tab.table.name, pkValues, targetCol, newValue)
+            val res = activeSession.updateCell(tab.table.schema, tab.table.name, primaryKeys, columnName, newValue)
             if (res.isSuccess) {
-                val updatedPk = pkValues.toMutableMap().apply {
-                    if (containsKey(targetCol)) put(targetCol, newValue)
+                val affected = res.getOrDefault(0)
+                if (affected == 0) {
+                    showBanner(
+                        if (isRu()) "Строка не найдена (уже изменена или удалена)"
+                        else "Row not found (already modified or deleted)"
+                    )
+                    loadTableTabDataOnly(tab.id)
+                    return@launch
+                }
+                val updatedPk = primaryKeys.toMutableMap().apply {
+                    if (containsKey(columnName)) put(columnName, newValue)
                 }
                 val entry = AuditLogEntry(
                     schema = tab.table.schema,
                     tableName = tab.table.name,
                     action = AuditActionType.UPDATE,
-                    summary = "${tab.table.name}.$targetCol: ${oldValue ?: "NULL"} → ${newValue ?: "NULL"}",
+                    summary = "${tab.table.name}.$columnName: ${oldValue ?: "NULL"} → ${newValue ?: "NULL"}",
                     pkValues = updatedPk,
-                    oldRowValues = mapOf(targetCol to oldValue),
-                    newValues = mapOf(targetCol to newValue)
+                    oldRowValues = mapOf(columnName to oldValue),
+                    newValues = mapOf(columnName to newValue)
                 )
                 recordAudit(entry)
                 showBanner(if (isRu()) "Обновлено" else "Updated", undoEntryId = entry.id)
@@ -1369,62 +1576,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateRowMultipleColumns(rowIndex: Int, updatedValues: Map<String, String?>) {
+        val tab = _uiState.value.activeTableTab ?: return
+        val (pkValues, originalRowValues) = snapshotRow(tab, rowIndex) ?: return
+        updateRowMultipleColumns(
+            tabId = tab.id,
+            primaryKeys = pkValues,
+            originalRowValues = originalRowValues,
+            updatedValues = updatedValues
+        )
+    }
+
+    fun updateRowMultipleColumns(
+        tabId: String,
+        primaryKeys: Map<String, String?>,
+        originalRowValues: Map<String, String?>,
+        updatedValues: Map<String, String?>
+    ) {
         if (_uiState.value.isReadOnly) {
             showBanner(if (isRu()) "Режим «Только чтение» — изменение заблокировано" else "Read-only mode — edit blocked")
             return
         }
         val activeSession = session ?: return
-        val tab = _uiState.value.activeTableTab ?: return
-        val data = tab.data ?: return
-        val row = data.rows.getOrNull(rowIndex) ?: return
-        val currentPk = extractRowKey(tab.columns, data.columns, row).toMutableMap()
+        val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
+
+        val oldChanged = linkedMapOf<String, String?>()
+        val newChanged = linkedMapOf<String, String?>()
+        updatedValues.forEach { (col, newVal) ->
+            val oldVal = originalRowValues[col]
+            if (oldVal != newVal) {
+                val binary = isBinaryColumn(tab, col)
+                if (isBlobPlaceholder(newVal) || (binary && isBlobPlaceholder(oldVal) && newVal != null)) {
+                    showBanner(
+                        if (isRu()) "Поле «$col»: перезапись двоичных/BLOB данных текстом заблокирована"
+                        else "Column '$col': overwriting binary/BLOB data with text is blocked"
+                    )
+                    return
+                }
+                oldChanged[col] = oldVal
+                newChanged[col] = newVal
+            }
+        }
+        if (newChanged.isEmpty()) {
+            showBanner(if (isRu()) "Нет изменений" else "No changes")
+            return
+        }
 
         viewModelScope.launch {
-            val oldChanged = linkedMapOf<String, String?>()
-            val newChanged = linkedMapOf<String, String?>()
-            var firstError: String? = null
-
-            updatedValues.forEach { (col, newVal) ->
-                val idx = data.columns.indexOf(col)
-                val oldVal = if (idx >= 0) row.getOrNull(idx) else null
-                if (oldVal != newVal) {
-                    val res = activeSession.updateCell(tab.table.schema, tab.table.name, currentPk, col, newVal)
-                    if (res.isSuccess) {
-                        oldChanged[col] = oldVal
-                        newChanged[col] = newVal
-                        if (currentPk.containsKey(col)) currentPk[col] = newVal
-                    } else if (firstError == null) {
-                        firstError = res.exceptionOrNull()?.localizedMessage
+            val res = activeSession.updateRow(tab.table.schema, tab.table.name, primaryKeys, newChanged)
+            if (res.isSuccess) {
+                val affected = res.getOrDefault(0)
+                if (affected == 0) {
+                    showBanner(
+                        if (isRu()) "Строка не найдена (уже изменена или удалена)"
+                        else "Row not found (already modified or deleted)"
+                    )
+                    loadTableTabDataOnly(tab.id)
+                    return@launch
+                }
+                val updatedPk = primaryKeys.toMutableMap().apply {
+                    newChanged.forEach { (col, newVal) ->
+                        if (containsKey(col)) put(col, newVal)
                     }
                 }
-            }
-            if (oldChanged.isEmpty() && firstError == null) {
-                showBanner(if (isRu()) "Нет изменений" else "No changes")
-                return@launch
-            }
-            var entryId: String? = null
-            if (oldChanged.isNotEmpty()) {
                 val entry = AuditLogEntry(
                     schema = tab.table.schema,
                     tableName = tab.table.name,
                     action = AuditActionType.UPDATE,
                     summary = "Изменено ${oldChanged.size} полей в ${tab.table.name}",
-                    pkValues = currentPk,
+                    pkValues = updatedPk,
                     oldRowValues = oldChanged,
                     newValues = newChanged
                 )
                 recordAudit(entry)
-                entryId = entry.id
-            }
-            if (firstError != null) {
-                updateTableTab(tab.id) { it.copy(error = firstError) }
-            } else {
                 showBanner(
                     if (isRu()) "Сохранено изменений: ${oldChanged.size}" else "Saved changes: ${oldChanged.size}",
-                    undoEntryId = entryId
+                    undoEntryId = entry.id
                 )
+                loadTableTabDataOnly(tab.id)
+            } else {
+                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка обновления") }
             }
-            loadTableTabDataOnly(tab.id)
         }
     }
 
@@ -1435,17 +1666,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val activeSession = session ?: return
         val tab = _uiState.value.activeTableTab ?: return
-        val undoValues = values.filterValues { it != null }.ifEmpty { values }
+        if (values.values.any { isBlobPlaceholder(it) }) {
+            showBanner(
+                if (isRu()) "Вставка текстовой заглушки <BLOB ...> заблокирована"
+                else "Inserting <BLOB ...> placeholder text is blocked"
+            )
+            return
+        }
         viewModelScope.launch {
-            val res = activeSession.insertRow(tab.table.schema, tab.table.name, values)
+            val res = activeSession.insertRowReturningKeys(tab.table.schema, tab.table.name, values)
             if (res.isSuccess) {
-                val entryId = if (undoValues.isNotEmpty()) {
+                val insertRes = res.getOrThrow()
+                val pkColNames = tab.columns.filter { it.isPrimaryKey }.map { it.name }
+                val verifiedPk = linkedMapOf<String, String?>()
+                insertRes.generatedKeys.forEach { (k, v) ->
+                    if (v != null) verifiedPk[k] = v
+                }
+                pkColNames.forEach { pkCol ->
+                    val alreadyPresent = verifiedPk.keys.any { it.equals(pkCol, ignoreCase = true) }
+                    if (!alreadyPresent) {
+                        val provided = values.entries.firstOrNull { it.key.equals(pkCol, ignoreCase = true) }
+                        if (provided != null && provided.value != null) {
+                            verifiedPk[pkCol] = provided.value
+                        }
+                    }
+                }
+                val hasFullVerifiedPk = when {
+                    pkColNames.isNotEmpty() -> pkColNames.all { pk ->
+                        verifiedPk.keys.any { it.equals(pk, ignoreCase = true) }
+                    }
+                    else -> verifiedPk.isNotEmpty()
+                }
+                val entryId = if (hasFullVerifiedPk && verifiedPk.isNotEmpty()) {
                     val entry = AuditLogEntry(
                         schema = tab.table.schema,
                         tableName = tab.table.name,
                         action = AuditActionType.INSERT,
                         summary = "Добавлена строка в ${tab.table.name}",
-                        newValues = undoValues
+                        pkValues = verifiedPk,
+                        newValues = values
                     )
                     recordAudit(entry)
                     entry.id
@@ -1462,28 +1721,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteRow(rowIndex: Int) {
+        val tab = _uiState.value.activeTableTab ?: return
+        val (pkValues, fullRowMap) = snapshotRow(tab, rowIndex) ?: return
+        deleteRow(tabId = tab.id, primaryKeys = pkValues, originalRowValues = fullRowMap)
+    }
+
+    fun deleteRow(
+        tabId: String,
+        primaryKeys: Map<String, String?>,
+        originalRowValues: Map<String, String?>
+    ) {
         if (_uiState.value.isReadOnly) {
             showBanner(if (isRu()) "Режим «Только чтение» — удаление заблокировано" else "Read-only mode — delete blocked")
             return
         }
         val activeSession = session ?: return
-        val tab = _uiState.value.activeTableTab ?: return
-        val data = tab.data ?: return
-        val row = data.rows.getOrNull(rowIndex) ?: return
-        val pkValues = extractRowKey(tab.columns, data.columns, row)
-        val fullRowMap = linkedMapOf<String, String?>()
-        data.columns.forEachIndexed { idx, col -> fullRowMap[col] = row.getOrNull(idx) }
+        val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
 
         viewModelScope.launch {
-            val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
+            val res = activeSession.deleteRow(tab.table.schema, tab.table.name, primaryKeys)
             if (res.isSuccess) {
+                val affected = res.getOrDefault(0)
+                if (affected == 0) {
+                    showBanner(
+                        if (isRu()) "Строка не найдена (уже изменена или удалена)"
+                        else "Row not found (already modified or deleted)"
+                    )
+                    loadTableTabDataOnly(tab.id)
+                    return@launch
+                }
                 val entry = AuditLogEntry(
                     schema = tab.table.schema,
                     tableName = tab.table.name,
                     action = AuditActionType.DELETE,
-                    summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
-                    pkValues = pkValues,
-                    oldRowValues = fullRowMap
+                    summary = "Удалена строка из ${tab.table.name} (${primaryKeys.entries.joinToString { "${it.key}=${it.value}" }})",
+                    pkValues = primaryKeys,
+                    oldRowValues = originalRowValues
                 )
                 recordAudit(entry)
                 showBanner(if (isRu()) "Строка удалена" else "Row deleted", undoEntryId = entry.id)
@@ -1500,6 +1773,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         undoAuditEntry(last.id)
     }
 
+    private fun isPrimaryKeyConflict(error: Throwable?): Boolean {
+        val msg = buildString {
+            var cur = error
+            while (cur != null) {
+                append(cur.message.orEmpty()).append(' ')
+                cur = cur.cause
+            }
+        }.lowercase(Locale.ROOT)
+        return msg.contains("unique") ||
+            msg.contains("duplicate") ||
+            msg.contains("primary key") ||
+            msg.contains("already exists") ||
+            msg.contains("23505") ||
+            msg.contains("1062") ||
+            msg.contains("2627") ||
+            msg.contains("2601")
+    }
+
     fun undoAuditEntry(entryId: String) {
         val activeSession = session ?: return
         val entry = _uiState.value.auditLog.firstOrNull { it.id == entryId } ?: return
@@ -1513,73 +1804,99 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val res: Result<Int> = when (entry.action) {
                 AuditActionType.DELETE -> {
-                    val firstRes = activeSession.insertRow(entry.schema, entry.tableName, entry.oldRowValues)
-                    if (firstRes.isSuccess) {
-                        firstRes
+                    val blobCols = entry.oldRowValues.filterValues { isBlobPlaceholder(it) }.keys
+                    if (blobCols.isNotEmpty()) {
+                        Result.failure(
+                            IllegalStateException(
+                                if (isRu()) "Восстановление невозможно: строка содержит BLOB-колонки (${blobCols.joinToString(", ")})"
+                                else "Restore blocked: row contains BLOB columns (${blobCols.joinToString(", ")})"
+                            )
+                        )
                     } else {
-                        val cols = primaryMatchingTab?.columns?.takeIf { it.isNotEmpty() }
-                            ?: activeSession.getTableColumns(entry.schema, entry.tableName).getOrElse { emptyList() }
-                        val generatedNames = cols
-                            .filter { it.isGenerated }
-                            .map { it.name.lowercase(Locale.ROOT) }
-                            .toSet()
-                        val autoIncOrGenNames = cols
-                            .filter { it.isGenerated || it.isAutoIncrement }
-                            .map { it.name.lowercase(Locale.ROOT) }
-                            .toSet()
-
-                        var retryRes: Result<Int>? = null
-                        if (generatedNames.isNotEmpty()) {
-                            val withoutGenerated = entry.oldRowValues.filterKeys { it.lowercase(Locale.ROOT) !in generatedNames }
-                            if (withoutGenerated.isNotEmpty() && withoutGenerated.size < entry.oldRowValues.size) {
-                                val r = activeSession.insertRow(entry.schema, entry.tableName, withoutGenerated)
-                                if (r.isSuccess) retryRes = r
-                            }
-                        }
-                        if (retryRes == null && autoIncOrGenNames.isNotEmpty()) {
-                            val withoutAutoInc = entry.oldRowValues.filterKeys { it.lowercase(Locale.ROOT) !in autoIncOrGenNames }
-                            if (withoutAutoInc.isNotEmpty() && withoutAutoInc.size < entry.oldRowValues.size) {
-                                val r = activeSession.insertRow(entry.schema, entry.tableName, withoutAutoInc)
-                                if (r.isSuccess) retryRes = r
-                            }
-                        }
-                        if (retryRes == null &&
-                            primaryMatchingTab?.undoSafety?.hasGeneratedOrAutoIncrement == true &&
-                            autoIncOrGenNames.isEmpty()
-                        ) {
-                            val pkNames = cols
-                                .filter { it.isPrimaryKey }
+                        val firstRes = activeSession.insertRow(entry.schema, entry.tableName, entry.oldRowValues)
+                        if (firstRes.isSuccess) {
+                            firstRes
+                        } else if (isPrimaryKeyConflict(firstRes.exceptionOrNull())) {
+                            Result.failure(
+                                IllegalStateException(
+                                    if (isRu()) "Конфликт ключа: строка с таким ID уже существует"
+                                    else "Key conflict: a row with this ID already exists"
+                                )
+                            )
+                        } else {
+                            // Only retry excluding computed generated columns (never auto-increment PKs!)
+                            val cols = primaryMatchingTab?.columns?.takeIf { it.isNotEmpty() }
+                                ?: activeSession.getTableColumns(entry.schema, entry.tableName).getOrElse { emptyList() }
+                            val generatedNames = cols
+                                .filter { it.isGenerated && !it.isPrimaryKey }
                                 .map { it.name.lowercase(Locale.ROOT) }
                                 .toSet()
-                            val withoutPk = entry.oldRowValues.filterKeys { it.lowercase(Locale.ROOT) !in pkNames }
-                            if (withoutPk.isNotEmpty() && withoutPk.size < entry.oldRowValues.size) {
-                                val r = activeSession.insertRow(entry.schema, entry.tableName, withoutPk)
-                                if (r.isSuccess) retryRes = r
+
+                            if (generatedNames.isNotEmpty()) {
+                                val withoutGenerated = entry.oldRowValues.filterKeys { it.lowercase(Locale.ROOT) !in generatedNames }
+                                if (withoutGenerated.isNotEmpty() && withoutGenerated.size < entry.oldRowValues.size) {
+                                    val retryRes = activeSession.insertRow(entry.schema, entry.tableName, withoutGenerated)
+                                    if (retryRes.isFailure && isPrimaryKeyConflict(retryRes.exceptionOrNull())) {
+                                        Result.failure(
+                                            IllegalStateException(
+                                                if (isRu()) "Конфликт ключа: строка с таким ID уже существует"
+                                                else "Key conflict: a row with this ID already exists"
+                                            )
+                                        )
+                                    } else {
+                                        retryRes
+                                    }
+                                } else {
+                                    firstRes
+                                }
+                            } else {
+                                firstRes
                             }
                         }
-                        retryRes ?: firstRes
                     }
                 }
                 AuditActionType.UPDATE -> {
-                    var okCount = 0
-                    var lastErr: Throwable? = null
-                    val pk = entry.pkValues.toMutableMap()
-                    entry.oldRowValues.forEach { (col, oldVal) ->
-                        val r = activeSession.updateCell(entry.schema, entry.tableName, pk, col, oldVal)
-                        if (r.isSuccess) {
-                            okCount += r.getOrDefault(0)
-                            if (pk.containsKey(col)) pk[col] = oldVal
+                    if (entry.oldRowValues.isEmpty()) {
+                        Result.failure(IllegalStateException(if (isRu()) "Нет данных для отката" else "No data to revert"))
+                    } else {
+                        val updateRes = activeSession.updateRow(
+                            schema = entry.schema,
+                            table = entry.tableName,
+                            primaryKeys = entry.pkValues,
+                            updates = entry.oldRowValues
+                        )
+                        if (updateRes.isSuccess && updateRes.getOrDefault(0) == 0) {
+                            Result.failure(
+                                IllegalStateException(
+                                    if (isRu()) "Строка не найдена (уже изменена или удалена)"
+                                    else "Row not found (already modified or deleted)"
+                                )
+                            )
                         } else {
-                            lastErr = r.exceptionOrNull()
+                            updateRes
                         }
                     }
-                    if (lastErr != null) Result.failure(lastErr!!) else Result.success(okCount)
                 }
                 AuditActionType.INSERT -> {
-                    if (entry.newValues.isEmpty()) {
-                        Result.failure(IllegalStateException("Нет данных для отката пустой вставки"))
+                    if (entry.pkValues.isEmpty()) {
+                        Result.failure(
+                            IllegalStateException(
+                                if (isRu()) "Невозможно откатить вставку: не известен первичный ключ строки"
+                                else "Cannot undo insert: primary key is unknown"
+                            )
+                        )
                     } else {
-                        activeSession.deleteRow(entry.schema, entry.tableName, entry.newValues)
+                        val delRes = activeSession.deleteRow(entry.schema, entry.tableName, entry.pkValues)
+                        if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
+                            Result.failure(
+                                IllegalStateException(
+                                    if (isRu()) "Строка не найдена (уже изменена или удалена)"
+                                    else "Row not found (already modified or deleted)"
+                                )
+                            )
+                        } else {
+                            delRes
+                        }
                     }
                 }
             }
@@ -1630,30 +1947,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val (fileName, text) = contentRes.getOrThrow()
-            val parsed = runCatching {
-                if (fileName.endsWith(".json", true) || text.trimStart().startsWith("[") || text.trimStart().startsWith("{")) {
-                    DataImporter.parseJsonArray(text)
-                } else {
-                    DataImporter.parseCsv(text)
+            val parsedMaps = withContext(Dispatchers.Default) {
+                runCatching {
+                    val isJson = fileName.endsWith(".json", true) || text.trimStart().startsWith("[") || text.trimStart().startsWith("{")
+                    if (isJson) {
+                        DataImporter.parseJsonArrayAsMaps(text).second
+                    } else {
+                        val (headers, rows) = DataImporter.parseCsv(text)
+                        rows.map { row ->
+                            linkedMapOf<String, String?>().apply {
+                                headers.forEachIndexed { cIdx, h -> put(h, row.getOrNull(cIdx)) }
+                            }
+                        }
+                    }
                 }
             }
-            if (parsed.isFailure) {
-                _uiState.update { it.copy(importProgress = null, statusBanner = "Ошибка парсинга: ${parsed.exceptionOrNull()?.localizedMessage}") }
+            if (parsedMaps.isFailure) {
+                _uiState.update { it.copy(importProgress = null, statusBanner = "Ошибка парсинга: ${parsedMaps.exceptionOrNull()?.localizedMessage}") }
                 return@launch
             }
-            val (headers, rows) = parsed.getOrThrow()
-            if (headers.isEmpty() || rows.isEmpty()) {
+            val rowMaps = parsedMaps.getOrThrow()
+            if (rowMaps.isEmpty()) {
                 _uiState.update { it.copy(importProgress = null, statusBanner = "Файл пуст") }
                 return@launch
             }
             var inserted = 0
             var failed = 0
-            rows.forEachIndexed { idx, row ->
+            rowMaps.forEachIndexed { idx, map ->
                 if (idx % 5 == 0) {
-                    _uiState.update { it.copy(importProgress = "Импорт в ${tab.table.name}: ${idx + 1} / ${rows.size}") }
+                    _uiState.update { it.copy(importProgress = "Импорт в ${tab.table.name}: ${idx + 1} / ${rowMaps.size}") }
                 }
-                val map = linkedMapOf<String, String?>()
-                headers.forEachIndexed { cIdx, h -> map[h] = row.getOrNull(cIdx) }
                 val r = activeSession.insertRow(tab.table.schema, tab.table.name, map)
                 if (r.isSuccess) inserted++ else failed++
             }
@@ -1683,26 +2006,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val (_, text) = contentRes.getOrThrow()
-            val statements = DataImporter.splitSqlStatements(text)
+            val statements = withContext(Dispatchers.Default) {
+                DataImporter.splitSqlStatements(text)
+            }
             if (statements.isEmpty()) {
                 _uiState.update { it.copy(importProgress = null, statusBanner = "SQL-файл не содержит запросов") }
                 return@launch
             }
             var ok = 0
-            var failed = 0
-            statements.forEachIndexed { idx, stmt ->
+            var failedIndex: Int? = null
+            var failedMessage: String? = null
+            for ((idx, stmt) in statements.withIndex()) {
                 if (idx % 3 == 0) {
                     _uiState.update { it.copy(importProgress = "Выполнение SQL: ${idx + 1} / ${statements.size}") }
                 }
                 val r = activeSession.executeQuery(stmt)
-                if (r.isSuccess) ok++ else failed++
+                if (r.isSuccess) {
+                    ok++
+                } else {
+                    failedIndex = idx + 1
+                    failedMessage = r.exceptionOrNull()?.localizedMessage ?: "SQL error"
+                    break
+                }
+            }
+            val banner = if (failedIndex != null) {
+                if (isRu()) "SQL-дамп остановлен на запросе #$failedIndex/${statements.size}: $failedMessage (выполнено: $ok)"
+                else "SQL dump stopped at statement #$failedIndex/${statements.size}: $failedMessage (succeeded: $ok)"
+            } else {
+                if (isRu()) "SQL-дамп выполнен: успешно $ok" else "SQL dump completed: $ok succeeded"
             }
             _uiState.update {
                 it.copy(
                     importProgress = null,
                     erNodes = emptyList(),
                     erRelations = emptyList(),
-                    statusBanner = "SQL-дамп выполнен: успешно $ok, ошибок $failed",
+                    statusBanner = banner,
                     bannerUndoEntryId = null
                 )
             }
@@ -1727,18 +2065,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val tab = _uiState.value.activeTableTab ?: return
         val data = tab.data ?: return
         val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
-        val content = DataExporter.formatResult(data, tab.table.name, format, dbType)
-        DataExporter.shareExport(getApplication(), tab.table.name, content, format)
-            .onFailure { showBanner("Ошибка экспорта: ${it.localizedMessage}") }
+        val tableName = tab.table.name
+        viewModelScope.launch {
+            val res = runCatching {
+                val content = withContext(Dispatchers.Default) {
+                    DataExporter.formatResult(data, tableName, format, dbType)
+                }
+                withContext(Dispatchers.IO) {
+                    DataExporter.shareExport(getApplication(), tableName, content, format).getOrThrow()
+                }
+            }
+            res.onFailure {
+                showBanner(
+                    if (isRu()) "Ошибка экспорта: ${it.localizedMessage}"
+                    else "Export error: ${it.localizedMessage}"
+                )
+            }
+        }
     }
 
     fun exportActiveSqlResult(format: ExportFormat) {
         val tab = _uiState.value.activeSqlTab ?: return
         val data = tab.activeResult ?: return
         val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
-        val content = DataExporter.formatResult(data, tab.title, format, dbType)
-        DataExporter.shareExport(getApplication(), tab.title, content, format)
-            .onFailure { showBanner("Ошибка экспорта: ${it.localizedMessage}") }
+        val title = tab.title
+        viewModelScope.launch {
+            val res = runCatching {
+                val content = withContext(Dispatchers.Default) {
+                    DataExporter.formatResult(data, title, format, dbType)
+                }
+                withContext(Dispatchers.IO) {
+                    DataExporter.shareExport(getApplication(), title, content, format).getOrThrow()
+                }
+            }
+            res.onFailure {
+                showBanner(
+                    if (isRu()) "Ошибка экспорта: ${it.localizedMessage}"
+                    else "Export error: ${it.localizedMessage}"
+                )
+            }
+        }
     }
 
     private fun extractRowKey(
@@ -1774,7 +2140,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelSql() {
         val tabId = _uiState.value.activeSqlTab?.id ?: return
-        session?.cancelCurrentQuery()
+        session?.cancelCurrentQuery(tabId)
         sqlJobs.remove(tabId)?.cancel()
         updateSqlTab(tabId) {
             it.copy(
@@ -1817,116 +2183,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun findStatementAtCursor(sql: String, cursorPos: Int): String? {
-        if (sql.isBlank()) return null
-        val safeCursor = cursorPos.coerceIn(0, sql.length)
         val isRedis = _uiState.value.activeConnection?.type == DatabaseType.REDIS
-        if (isRedis) {
-            var lineStart = 0
-            sql.lines().forEach { line ->
-                val lineEnd = lineStart + line.length
-                if (safeCursor in lineStart..lineEnd) {
-                    val trimmed = line.trim()
-                    if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) return trimmed
-                }
-                lineStart = lineEnd + 1
-            }
-            return sql.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-        }
-
-        // Span-aware SQL statement splitter matching DataImporter.splitSqlStatements rules
-        val spans = mutableListOf<Triple<Int, Int, String>>()
-        var segStart = 0
-        var hasCode = false
-        var inSingle = false
-        var inDouble = false
-        var inBacktick = false
-        var inLineComment = false
-        var inBlockComment = false
-        var dollarTag: String? = null
-
-        var i = 0
-        val len = sql.length
-        while (i < len) {
-            val ch = sql[i]
-            val next = if (i + 1 < len) sql[i + 1] else '\u0000'
-            if (inLineComment) {
-                if (ch == '\n') inLineComment = false
-                i++; continue
-            }
-            if (inBlockComment) {
-                if (ch == '*' && next == '/') { inBlockComment = false; i += 2; continue }
-                i++; continue
-            }
-            if (dollarTag != null) {
-                if (sql.startsWith(dollarTag, i)) { i += dollarTag.length; dollarTag = null; continue }
-                i++; continue
-            }
-            if (inSingle) {
-                if (ch == '\\' && next != '\u0000') { i += 2; continue }
-                if (ch == '\'') {
-                    if (next == '\'') { i += 2; continue }
-                    inSingle = false
-                }
-                i++; continue
-            }
-            if (inDouble) {
-                if (ch == '"') {
-                    if (next == '"') { i += 2; continue }
-                    inDouble = false
-                }
-                i++; continue
-            }
-            if (inBacktick) {
-                if (ch == '`') {
-                    if (next == '`') { i += 2; continue }
-                    inBacktick = false
-                }
-                i++; continue
-            }
-            if (ch == '-' && next == '-') { inLineComment = true; i += 2; continue }
-            if (ch == '#') { inLineComment = true; i++; continue }
-            if (ch == '/' && next == '*') { inBlockComment = true; i += 2; continue }
-            if (ch == '$') {
-                val tag = matchDollarTag(sql, i)
-                if (tag != null) { dollarTag = tag; hasCode = true; i += tag.length; continue }
-            }
-            if (ch == ';') {
-                val stmt = sql.substring(segStart, i).trim()
-                if (hasCode && stmt.isNotEmpty()) {
-                    spans.add(Triple(segStart, i + 1, stmt))
-                }
-                segStart = i + 1
-                hasCode = false
-                i++; continue
-            }
-            when (ch) {
-                '\'' -> { inSingle = true; hasCode = true }
-                '"' -> { inDouble = true; hasCode = true }
-                '`' -> { inBacktick = true; hasCode = true }
-                else -> if (!ch.isWhitespace()) hasCode = true
-            }
-            i++
-        }
-        val tail = sql.substring(segStart).trim()
-        if (hasCode && tail.isNotEmpty()) {
-            spans.add(Triple(segStart, len, tail))
-        }
-        if (spans.isEmpty()) return DataImporter.splitSqlStatements(sql).firstOrNull()
-        return spans.firstOrNull { (start, end, _) -> safeCursor in start..end }?.third
-            ?: spans.lastOrNull { (start, _, _) -> start <= safeCursor }?.third
-            ?: spans.first().third
-    }
-
-    private fun matchDollarTag(sql: String, start: Int): String? {
-        if (start >= sql.length || sql[start] != '$') return null
-        if (start + 1 < sql.length && sql[start + 1] == '$') return "$$"
-        var j = start + 1
-        if (j < sql.length && (sql[j].isLetter() || sql[j] == '_')) {
-            j++
-            while (j < sql.length && (sql[j].isLetterOrDigit() || sql[j] == '_')) j++
-            if (j < sql.length && sql[j] == '$') return sql.substring(start, j + 1)
-        }
-        return null
+        return findSqlStatementAtCursor(sql, cursorPos, isRedis = isRedis)
     }
 
     fun executeSqlAtCursor(sql: String, cursorPos: Int) {
@@ -1970,6 +2228,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val maxRows = _uiState.value.settings.sqlMaxRows
         sqlJobs.remove(sqlTab.id)?.cancel()
         val job = viewModelScope.launch {
             updateSqlTab(sqlTab.id) { it.copy(isRunning = true, error = null) }
@@ -1979,7 +2238,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             try {
                 for ((idx, stmt) in statements.withIndex()) {
-                    val res = activeSession.executeQuery(stmt)
+                    val res = activeSession.executeQuery(
+                        sql = stmt,
+                        operationId = sqlTab.id,
+                        maxRows = maxRows
+                    )
                     if (res.isSuccess) {
                         val r = res.getOrThrow().copy(title = if (statements.size > 1) "Result ${idx + 1}" else "Result")
                         collectedResults.add(r)
@@ -2120,6 +2383,155 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         sqlJobs.values.forEach { it.cancel() }
         sqlJobs.clear()
-        session?.disconnect()
+        val closingSession = session
+        session = null
+        if (closingSession != null) {
+            Thread { runCatching { closingSession.disconnect() } }.start()
+        }
     }
 }
+
+internal fun isBlobPlaceholder(value: String?): Boolean =
+    value != null && value.startsWith("<BLOB ") && value.endsWith(" bytes>")
+
+internal fun quoteSqlIdentifier(name: String, dbType: DatabaseType): String = when (dbType) {
+    DatabaseType.MYSQL, DatabaseType.MARIADB -> "`${name.replace("`", "``")}`"
+    DatabaseType.MSSQL -> "[${name.replace("]", "]]")}]"
+    else -> "\"${name.replace("\"", "\"\"")}\""
+}
+
+internal fun qualifyTableName(dbType: DatabaseType, schema: String?, table: String): String =
+    if (!schema.isNullOrBlank() && dbType != DatabaseType.SQLITE) {
+        "${quoteSqlIdentifier(schema, dbType)}.${quoteSqlIdentifier(table, dbType)}"
+    } else {
+        quoteSqlIdentifier(table, dbType)
+    }
+
+internal fun buildSelectPreviewSql(
+    dbType: DatabaseType,
+    schema: String?,
+    table: String,
+    limit: Int = 100
+): String {
+    val qualified = qualifyTableName(dbType, schema, table)
+    return when (dbType) {
+        DatabaseType.MSSQL -> "SELECT TOP $limit * FROM $qualified;"
+        else -> "SELECT * FROM $qualified LIMIT $limit;"
+    }
+}
+
+internal fun findSqlStatementAtCursor(sql: String, cursorPos: Int, isRedis: Boolean = false): String? {
+    if (sql.isBlank()) return null
+    val safeCursor = cursorPos.coerceIn(0, sql.length)
+    if (isRedis) {
+        var lineStart = 0
+        sql.lines().forEach { line ->
+            val lineEnd = lineStart + line.length
+            if (safeCursor in lineStart..lineEnd) {
+                val trimmed = line.trim()
+                if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) return trimmed
+            }
+            lineStart = lineEnd + 1
+        }
+        return sql.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+    }
+
+    // Span-aware SQL statement splitter using half-open [start, end) ranges where end is right after ';'
+    val spans = mutableListOf<Triple<Int, Int, String>>()
+    var segStart = 0
+    var hasCode = false
+    var inSingle = false
+    var inDouble = false
+    var inBacktick = false
+    var inLineComment = false
+    var inBlockComment = false
+    var dollarTag: String? = null
+
+    var i = 0
+    val len = sql.length
+    while (i < len) {
+        val ch = sql[i]
+        val next = if (i + 1 < len) sql[i + 1] else '\u0000'
+        if (inLineComment) {
+            if (ch == '\n') inLineComment = false
+            i++; continue
+        }
+        if (inBlockComment) {
+            if (ch == '*' && next == '/') { inBlockComment = false; i += 2; continue }
+            i++; continue
+        }
+        if (dollarTag != null) {
+            if (sql.startsWith(dollarTag, i)) { i += dollarTag.length; dollarTag = null; continue }
+            i++; continue
+        }
+        if (inSingle) {
+            if (ch == '\\' && next != '\u0000') { i += 2; continue }
+            if (ch == '\'') {
+                if (next == '\'') { i += 2; continue }
+                inSingle = false
+            }
+            i++; continue
+        }
+        if (inDouble) {
+            if (ch == '"') {
+                if (next == '"') { i += 2; continue }
+                inDouble = false
+            }
+            i++; continue
+        }
+        if (inBacktick) {
+            if (ch == '`') {
+                if (next == '`') { i += 2; continue }
+                inBacktick = false
+            }
+            i++; continue
+        }
+        if (ch == '-' && next == '-') { inLineComment = true; i += 2; continue }
+        if (ch == '#') { inLineComment = true; i++; continue }
+        if (ch == '/' && next == '*') { inBlockComment = true; i += 2; continue }
+        if (ch == '$') {
+            val tag = matchSqlDollarTag(sql, i)
+            if (tag != null) { dollarTag = tag; hasCode = true; i += tag.length; continue }
+        }
+        if (ch == ';') {
+            val stmt = sql.substring(segStart, i).trim()
+            if (hasCode && stmt.isNotEmpty()) {
+                spans.add(Triple(segStart, i + 1, stmt))
+            }
+            segStart = i + 1
+            hasCode = false
+            i++; continue
+        }
+        when (ch) {
+            '\'' -> { inSingle = true; hasCode = true }
+            '"' -> { inDouble = true; hasCode = true }
+            '`' -> { inBacktick = true; hasCode = true }
+            else -> if (!ch.isWhitespace()) hasCode = true
+        }
+        i++
+    }
+    val tail = sql.substring(segStart).trim()
+    if (hasCode && tail.isNotEmpty()) {
+        spans.add(Triple(segStart, len, tail))
+    }
+    if (spans.isEmpty()) return DataImporter.splitSqlStatements(sql).firstOrNull()
+    return spans.firstOrNull { (start, end, _) -> safeCursor >= start && safeCursor < end }?.third
+        ?: spans.lastOrNull { (start, _, _) -> start <= safeCursor }?.third
+        ?: spans.first().third
+}
+
+internal fun findStatementAtCursor(sql: String, cursorPos: Int, isRedis: Boolean = false): String? =
+    findSqlStatementAtCursor(sql, cursorPos, isRedis)
+
+private fun matchSqlDollarTag(sql: String, start: Int): String? {
+    if (start >= sql.length || sql[start] != '$') return null
+    if (start + 1 < sql.length && sql[start + 1] == '$') return "$$"
+    var j = start + 1
+    if (j < sql.length && (sql[j].isLetter() || sql[j] == '_')) {
+        j++
+        while (j < sql.length && (sql[j].isLetterOrDigit() || sql[j] == '_')) j++
+        if (j < sql.length && sql[j] == '$') return sql.substring(start, j + 1)
+    }
+    return null
+}
+

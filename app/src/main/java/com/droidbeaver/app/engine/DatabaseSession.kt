@@ -4,6 +4,7 @@ import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.IndexInfo
+import com.droidbeaver.app.model.InsertResult
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ServerMonitorData
@@ -41,9 +42,14 @@ interface DatabaseSession {
         searchOperator: SearchOperator = SearchOperator.CONTAINS
     ): Result<QueryResult>
 
-    suspend fun executeQuery(sql: String): Result<QueryResult>
+    suspend fun executeQuery(
+        sql: String,
+        operationId: String? = null,
+        maxRows: Int = 500
+    ): Result<QueryResult>
+
     suspend fun explainQuery(sql: String): Result<QueryResult>
-    fun cancelCurrentQuery()
+    fun cancelCurrentQuery(operationId: String? = null)
     suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats>
 
     suspend fun getServerMonitorData(): Result<ServerMonitorData>
@@ -57,11 +63,37 @@ interface DatabaseSession {
         newValue: String?
     ): Result<Int>
 
+    suspend fun updateRow(
+        schema: String?,
+        table: String,
+        primaryKeys: Map<String, String?>,
+        updates: Map<String, String?>
+    ): Result<Int> = runCatching {
+        if (updates.isEmpty()) return@runCatching 0
+        var lastAffected = 0
+        var currentPk = primaryKeys
+        for ((col, newVal) in updates) {
+            lastAffected = updateCell(schema, table, currentPk, col, newVal).getOrThrow()
+            if (col in currentPk) {
+                currentPk = currentPk.toMutableMap().apply { put(col, newVal) }
+            }
+        }
+        lastAffected
+    }
+
     suspend fun insertRow(
         schema: String?,
         table: String,
         values: Map<String, String?>
     ): Result<Int>
+
+    suspend fun insertRowReturningKeys(
+        schema: String?,
+        table: String,
+        values: Map<String, String?>
+    ): Result<InsertResult> = insertRow(schema, table, values).map { affected ->
+        InsertResult(affectedRows = affected)
+    }
 
     suspend fun deleteRow(
         schema: String?,

@@ -162,10 +162,23 @@ class SqlLexerAndImporterTest {
         assertEquals(listOf("код", "название", "цена"), headers2)
         assertEquals(2, rows2.size)
         assertEquals(listOf("10", "Товар; №1", "199,50"), rows2[0])
-        assertEquals(listOf("20", "Кофе", null), rows2[1])
+        assertEquals(listOf("20", "Кофе", ""), rows2[1])
     }
 
-    // ---- parseJsonArray ----
+    @Test
+    fun parseCsvPreservesEmptyStringsQuotedNullAndEmptyRows() {
+        val csv = "a,b,c\n,NULL,\"NULL\"\n,,\n\"\",hello,\n"
+        val (headers, rows) = DataImporter.parseCsv(csv)
+        assertEquals(listOf("a", "b", "c"), headers)
+        assertEquals(3, rows.size)
+        // Unquoted empty -> "", unquoted NULL -> null, quoted "NULL" -> literal "NULL"
+        assertEquals(listOf("", null, "NULL"), rows[0])
+        // Row of empty fields ",," must be preserved, not silently dropped
+        assertEquals(listOf("", "", ""), rows[1])
+        assertEquals(listOf("", "hello", ""), rows[2])
+    }
+
+    // ---- parseJsonArray & parseJsonArrayAsMaps ----
 
     @Test
     fun parseJsonArrayStripsBomAndParsesCyrillic() {
@@ -176,6 +189,28 @@ class SqlLexerAndImporterTest {
         assertEquals(2, rows.size)
         assertEquals(mapOf("id" to "1", "имя" to "Алексей", "город" to "Казань"), headers.zip(rows[0]).toMap())
         assertEquals(mapOf("id" to "2", "имя" to "Мария", "город" to null), headers.zip(rows[1]).toMap())
+    }
+
+    @Test
+    fun parseJsonArrayAsMapsDistinguishesAbsentKeyFromExplicitNull() {
+        val json = """
+            [
+              {"id": 1, "name": "Alice", "note": null},
+              {"id": 2, "name": "Bob"}
+            ]
+        """.trimIndent()
+        val (headers, maps) = DataImporter.parseJsonArrayAsMaps(json)
+        assertEquals(setOf("id", "name", "note"), headers.toSet())
+        assertEquals(3, headers.size)
+        assertEquals(2, maps.size)
+
+        // Row 0 has explicit "note": null -> key is present with null value
+        assertTrue(maps[0].containsKey("note"))
+        assertEquals(null, maps[0]["note"])
+
+        // Row 1 omits "note" -> key is absent so DB DEFAULT can apply
+        assertFalse(maps[1].containsKey("note"))
+        assertEquals("Bob", maps[1]["name"])
     }
 
     // ---- decodeTextBytes ----

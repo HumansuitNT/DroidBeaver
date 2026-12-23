@@ -47,6 +47,7 @@ import com.droidbeaver.app.data.ConnectionUriParser
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.EnvironmentTag
+import com.droidbeaver.app.model.SslMode
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
@@ -504,7 +505,14 @@ private fun ConnectionEditorDialog(
     var username by remember(initial?.id, visible) { mutableStateOf(initial?.username ?: "") }
     var password by remember(initial?.id, visible) { mutableStateOf(initial?.password ?: "") }
     var filePath by remember(initial?.id, visible) { mutableStateOf(initial?.filePath ?: "") }
-    var useSsl by remember(initial?.id, visible) { mutableStateOf(initial?.useSsl ?: false) }
+    var useSsl by remember(initial?.id, visible) {
+        mutableStateOf((initial?.effectiveSslMode() ?: SslMode.DISABLE) != SslMode.DISABLE)
+    }
+    var sslMode by remember(initial?.id, visible) {
+        mutableStateOf(
+            initial?.effectiveSslMode()?.takeIf { it != SslMode.DISABLE } ?: SslMode.VERIFY_FULL
+        )
+    }
     var readOnly by remember(initial?.id, visible) { mutableStateOf(initial?.readOnly ?: false) }
     var envTag by remember(initial?.id, visible) { mutableStateOf(initial?.envTag ?: EnvironmentTag.NONE) }
 
@@ -543,6 +551,7 @@ private fun ConnectionEditorDialog(
             DatabaseType.SQLITE -> filePath.substringAfterLast('/').ifBlank { "SQLite DB" }
             else -> "${type.displayName} ($host)"
         }
+        val effectiveMode = if (useSsl && type != DatabaseType.SQLITE) sslMode else SslMode.DISABLE
         return ConnectionConfig(
             id = initial?.id ?: java.util.UUID.randomUUID().toString(),
             name = name.ifBlank { defaultName },
@@ -553,7 +562,8 @@ private fun ConnectionEditorDialog(
             username = username.trim(),
             password = password,
             filePath = filePath.trim(),
-            useSsl = useSsl,
+            useSsl = effectiveMode != SslMode.DISABLE,
+            sslMode = effectiveMode,
             readOnly = readOnly,
             envTag = envTag,
             useSsh = useSsh && type != DatabaseType.SQLITE,
@@ -620,6 +630,9 @@ private fun ConnectionEditorDialog(
                             username = parsed.username
                             password = parsed.password
                             useSsl = parsed.useSsl
+                            if (parsed.sslMode != SslMode.DISABLE) {
+                                sslMode = parsed.sslMode
+                            }
                             if (name.isBlank()) {
                                 name = "${parsed.type.displayName} (${parsed.database.ifBlank { parsed.host }})"
                             }
@@ -798,11 +811,39 @@ private fun ConnectionEditorDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Checkbox(checked = useSsl, onCheckedChange = { useSsl = it })
+                    Checkbox(
+                        checked = useSsl,
+                        onCheckedChange = { checked ->
+                            useSsl = checked
+                            if (checked && sslMode == SslMode.DISABLE) {
+                                sslMode = SslMode.VERIFY_FULL
+                            }
+                        }
+                    )
                     Text("SSL / TLS", fontSize = 13.sp, color = IdeColors.OnSurface)
                     Spacer(Modifier.width(12.dp))
                     Checkbox(checked = useSsh, onCheckedChange = { useSsh = it })
                     Text("SSH-туннель", fontSize = 13.sp, color = IdeColors.OnSurface)
+                }
+
+                if (useSsl) {
+                    Text("Режим TLS / SSL", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(SslMode.REQUIRE, SslMode.VERIFY_CA, SslMode.VERIFY_FULL).forEach { mode ->
+                            HyperChip(
+                                selected = sslMode == mode,
+                                onClick = { sslMode = mode },
+                                label = mode.pgValue,
+                                activeColor = if (mode == SslMode.VERIFY_FULL) IdeColors.Success else IdeColors.Primary,
+                                fontSizeSp = 10.5f
+                            )
+                        }
+                    }
                 }
 
                 if (useSsh) {

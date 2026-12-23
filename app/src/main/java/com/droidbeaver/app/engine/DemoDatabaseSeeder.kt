@@ -170,7 +170,17 @@ object DemoDatabaseSeeder {
         if (!dbDir.exists()) dbDir.mkdirs()
         val safeName = rawName.trim().replace(Regex("[^\\p{L}\\p{N}_\\-.]"), "_").ifBlank { "database" }
         val fileName = if (safeName.endsWith(".db") || safeName.endsWith(".sqlite")) safeName else "$safeName.db"
-        val file = File(dbDir, fileName)
+        var file = File(dbDir, fileName)
+        if (file.exists()) {
+            val dotIdx = fileName.lastIndexOf('.')
+            val base = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+            val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+            var counter = 2
+            while (file.exists()) {
+                file = File(dbDir, "${base}_${counter}$ext")
+                counter++
+            }
+        }
         val db = SQLiteDatabase.openOrCreateDatabase(file, null)
         db.close()
         return file

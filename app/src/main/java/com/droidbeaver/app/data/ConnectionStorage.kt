@@ -18,6 +18,7 @@ import com.droidbeaver.app.model.RowDensity
 import com.droidbeaver.app.model.SavedFilterPreset
 import com.droidbeaver.app.model.SavedScript
 import com.droidbeaver.app.model.SearchOperator
+import com.droidbeaver.app.model.SslMode
 import com.droidbeaver.app.model.ThemeMode
 import org.json.JSONArray
 import org.json.JSONObject
@@ -57,6 +58,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
     fun saveConnections(connections: List<ConnectionConfig>) {
         val arr = JSONArray()
         connections.forEach { c ->
+            val effectiveSsl = c.effectiveSslMode()
             arr.put(
                 JSONObject().apply {
                     put("id", c.id)
@@ -68,7 +70,8 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                     put("username", c.username)
                     put("password", SecureVault.encrypt(c.password))
                     put("filePath", c.filePath)
-                    put("useSsl", c.useSsl)
+                    put("useSsl", effectiveSsl != SslMode.DISABLE)
+                    put("sslMode", effectiveSsl.name)
                     put("readOnly", c.readOnly)
                     put("envTag", c.envTag.name)
                     put("useSsh", c.useSsh)
@@ -101,6 +104,14 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             ) {
                 hasUnencryptedSecret = true
             }
+            val legacyUseSsl = obj.optBoolean("useSsl", false)
+            val rawSslMode = obj.optString("sslMode", "")
+            val sslMode = if (rawSslMode.isNotBlank()) {
+                runCatching { SslMode.valueOf(rawSslMode) }
+                    .getOrDefault(if (legacyUseSsl) SslMode.VERIFY_FULL else SslMode.DISABLE)
+            } else {
+                if (legacyUseSsl) SslMode.VERIFY_FULL else SslMode.DISABLE
+            }
             out.add(
                 ConnectionConfig(
                     id = obj.optString("id"),
@@ -112,7 +123,8 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                     username = obj.optString("username", ""),
                     password = SecureVault.decrypt(rawPassword),
                     filePath = obj.optString("filePath", ""),
-                    useSsl = obj.optBoolean("useSsl", false),
+                    useSsl = sslMode != SslMode.DISABLE,
+                    sslMode = sslMode,
                     readOnly = obj.optBoolean("readOnly", false),
                     envTag = runCatching { EnvironmentTag.valueOf(obj.optString("envTag", "NONE")) }
                         .getOrDefault(EnvironmentTag.NONE),
@@ -386,6 +398,20 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         prefs.edit().putString(KEY_LAST_RELEASE_TAG, tag).apply()
     }
 
+    private fun resolveUniqueFile(dir: File, fileName: String): File {
+        val candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dotIdx = fileName.lastIndexOf('.')
+        val base = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+        val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+        var counter = 2
+        while (true) {
+            val next = File(dir, "${base}_${counter}$ext")
+            if (!next.exists()) return next
+            counter++
+        }
+    }
+
     fun importSqliteFromUri(uri: Uri): Result<File> = runCatching {
         val dbDir = File(context.filesDir, "databases")
         if (!dbDir.exists()) dbDir.mkdirs()
@@ -404,15 +430,34 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             .takeIf { it.isNotBlank() && it != "." && it != ".." }
             ?: "imported_${System.currentTimeMillis()}.db"
 
-        val target = File(dbDir, safeName)
+        val target = resolveUniqueFile(dbDir, safeName)
         require(target.canonicalFile.parentFile == dbDir.canonicalFile) {
             "Некорректное имя файла базы данных"
         }
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output -> input.copyTo(output) }
-        } ?: error("Не удалось открыть выбранный файл")
 
-        target
+        val tempFile = File(dbDir, ".${target.name}.${System.nanoTime()}.tmp")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                tempFile.outputStream().use { output -> input.copyTo(output) }
+            } ?: error("Не удалось открыть выбранный файл")
+
+            // Validate 16-byte SQLite 3 magic header before publishing
+            val header = ByteArray(16)
+            val readCount = tempFile.inputStream().use { it.read(header) }
+            val expectedHeader = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+            if (readCount < 16 || !header.contentEquals(expectedHeader)) {
+                throw IllegalArgumentException("Выбранный файл не является корректной базой данных SQLite 3")
+            }
+
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = false)
+                tempFile.delete()
+            }
+            target
+        } catch (e: Exception) {
+            runCatching { tempFile.delete() }
+            throw e
+        }
     }
 
     companion object {

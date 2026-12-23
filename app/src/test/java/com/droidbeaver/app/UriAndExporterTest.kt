@@ -5,7 +5,9 @@ import com.droidbeaver.app.data.DataExporter
 import com.droidbeaver.app.data.ExportFormat
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.QueryResult
+import com.droidbeaver.app.model.SslMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -39,6 +41,45 @@ class UriAndExporterTest {
         assertEquals("10.0.0.5", parsed.host)
         assertEquals(3306, parsed.port)
         assertEquals("моя база", parsed.database)
+    }
+
+    @Test
+    fun connectionUriPreservesEmojiSurrogatePairsInCredentialsAndDb() {
+        val parsed = ConnectionUriParser
+            .parse("postgresql://user🦊:pass🔑🚀+ok@db.example.com:5432/shop🛒")
+            .getOrThrow()
+
+        assertEquals("user🦊", parsed.username)
+        assertEquals("pass🔑🚀+ok", parsed.password)
+        assertEquals("shop🛒", parsed.database)
+        assertFalse("Emoji must not be corrupted to ??", parsed.password.contains("??"))
+    }
+
+    @Test
+    fun connectionUriPreservesTlsSslMode() {
+        val full = ConnectionUriParser
+            .parse("postgresql://u:p@db.example.com:5432/prod?sslmode=verify-full")
+            .getOrThrow()
+        assertTrue(full.useSsl)
+        assertEquals(SslMode.VERIFY_FULL, full.sslMode)
+
+        val ca = ConnectionUriParser
+            .parse("postgresql://u:p@db.example.com:5432/prod?sslmode=verify-ca")
+            .getOrThrow()
+        assertTrue(ca.useSsl)
+        assertEquals(SslMode.VERIFY_CA, ca.sslMode)
+
+        val req = ConnectionUriParser
+            .parse("postgresql://u:p@db.example.com:5432/prod?sslmode=require")
+            .getOrThrow()
+        assertTrue(req.useSsl)
+        assertEquals(SslMode.REQUIRE, req.sslMode)
+
+        val disabled = ConnectionUriParser
+            .parse("postgresql://u:p@db.example.com:5432/dev?sslmode=disable")
+            .getOrThrow()
+        assertFalse(disabled.useSsl)
+        assertEquals(SslMode.DISABLE, disabled.sslMode)
     }
 
     @Test
@@ -76,7 +117,7 @@ class UriAndExporterTest {
         assertTrue(csv.contains("3,Олег,\n"))
     }
 
-    // ---- DataExporter.formatSingleRowAsInsert ----
+    // ---- DataExporter.formatSingleRowAsInsert & formatResult ----
 
     @Test
     fun formatSingleRowAsInsertUsesDialectSpecificQuoting() {
@@ -124,5 +165,19 @@ class UriAndExporterTest {
 
         val mysql = DataExporter.formatSingleRowAsInsert("a`b", listOf("c`d"), listOf("x"), DatabaseType.MYSQL)
         assertEquals("INSERT INTO `a``b` (`c``d`) VALUES ('x');", mysql)
+    }
+
+    @Test
+    fun formatResultSqlUsesRealTableNameWithoutSelectedSuffixAndSkipsBlobs() {
+        val result = QueryResult(
+            columns = listOf("id", "name", "avatar"),
+            rows = listOf(listOf("1", "Alice", "<BLOB 120 bytes>")),
+            binaryColumnIndices = setOf(2)
+        )
+        val sql = DataExporter.formatResult(result, "users", ExportFormat.SQL, DatabaseType.POSTGRESQL)
+        assertTrue(sql.startsWith("INSERT INTO \"users\" (\"id\", \"name\") VALUES ('1', 'Alice');"))
+        assertFalse("SQL INSERT must not contain _selected suffix", sql.contains("users_selected"))
+        assertFalse("SQL INSERT must not emit BLOB placeholder literal", sql.contains("'<BLOB 120 bytes>'"))
+        assertTrue(sql.contains("skipped BLOB columns: avatar"))
     }
 }

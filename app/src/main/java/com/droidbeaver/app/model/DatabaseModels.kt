@@ -60,6 +60,14 @@ enum class SearchOperator(val labelRu: String, val labelEn: String) {
     STARTS_WITH("Начинается", "Starts with")
 }
 
+enum class SslMode(val pgValue: String, val mariaValue: String, val label: String) {
+    DISABLE("disable", "disable", "Отключён (disable)"),
+    PREFER("prefer", "trust", "Предпочтительно (prefer)"),
+    REQUIRE("require", "trust", "Обязательно (require)"),
+    VERIFY_CA("verify-ca", "verify-ca", "Проверка CA (verify-ca)"),
+    VERIFY_FULL("verify-full", "verify-full", "Полная проверка (verify-full)")
+}
+
 data class ConnectionConfig(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -71,6 +79,7 @@ data class ConnectionConfig(
     val password: String = "",
     val filePath: String = "",
     val useSsl: Boolean = false,
+    val sslMode: SslMode = SslMode.DISABLE,
     val readOnly: Boolean = false,
     val envTag: EnvironmentTag = EnvironmentTag.NONE,
     val useSsh: Boolean = false,
@@ -81,6 +90,12 @@ data class ConnectionConfig(
     val sshPrivateKey: String = "",
     val createdAt: Long = System.currentTimeMillis()
 ) {
+    fun effectiveSslMode(): SslMode = when {
+        sslMode != SslMode.DISABLE -> sslMode
+        useSsl -> SslMode.VERIFY_FULL
+        else -> SslMode.DISABLE
+    }
+
     fun subtitle(): String = when (type) {
         DatabaseType.SQLITE -> filePath.substringAfterLast('/').ifBlank { "Локальный файл" }
         else -> {
@@ -140,7 +155,14 @@ data class QueryResult(
     val executionTimeMs: Long = 0,
     val isTabular: Boolean = true,
     val message: String? = null,
-    val title: String = "Result"
+    val title: String = "Result",
+    val truncated: Boolean = false,
+    val binaryColumnIndices: Set<Int> = emptySet()
+)
+
+data class InsertResult(
+    val affectedRows: Int,
+    val generatedKeys: Map<String, String?> = emptyMap()
 )
 
 data class QueryHistoryItem(

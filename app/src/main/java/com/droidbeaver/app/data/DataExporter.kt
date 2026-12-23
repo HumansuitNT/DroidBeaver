@@ -36,18 +36,40 @@ object DataExporter {
         return obj.toString(2)
     }
 
+    private fun isBlobPlaceholder(value: String?): Boolean =
+        value != null && value.startsWith("<BLOB ") && value.endsWith(" bytes>")
+
     fun formatSingleRowAsInsert(
         tableName: String,
         columns: List<String>,
         row: List<String?>,
-        dbType: DatabaseType = DatabaseType.MYSQL
+        dbType: DatabaseType = DatabaseType.MYSQL,
+        binaryColumnIndices: Set<Int> = emptySet()
     ): String {
-        val colList = columns.joinToString(", ") { quoteIdentifier(it, dbType) }
-        val valList = columns.indices.joinToString(", ") { i ->
+        val includedIndices = mutableListOf<Int>()
+        val skippedCols = mutableListOf<String>()
+        columns.forEachIndexed { i, col ->
+            val v = row.getOrNull(i)
+            if (i in binaryColumnIndices || isBlobPlaceholder(v)) {
+                skippedCols.add(col)
+            } else {
+                includedIndices.add(i)
+            }
+        }
+        if (includedIndices.isEmpty()) {
+            return "-- Skipped row for ${quoteIdentifier(tableName, dbType)}: only BLOB columns (${skippedCols.joinToString(", ")})"
+        }
+        val colList = includedIndices.joinToString(", ") { quoteIdentifier(columns[it], dbType) }
+        val valList = includedIndices.joinToString(", ") { i ->
             val v = row.getOrNull(i)
             if (v == null) "NULL" else escapeSqlLiteral(v, dbType)
         }
-        return "INSERT INTO ${quoteIdentifier(tableName, dbType)} ($colList) VALUES ($valList);"
+        val comment = if (skippedCols.isNotEmpty()) {
+            " /* skipped BLOB columns: ${skippedCols.joinToString(", ")} */"
+        } else {
+            ""
+        }
+        return "INSERT INTO ${quoteIdentifier(tableName, dbType)} ($colList) VALUES ($valList);$comment"
     }
 
     private fun quoteIdentifier(name: String, dbType: DatabaseType): String = when (dbType) {
@@ -103,18 +125,44 @@ object DataExporter {
         val safeTable = tableName.ifBlank { "exported_table" }
         val sb = StringBuilder()
         result.rows.forEach { row ->
-            sb.append(formatSingleRowAsInsert(safeTable, result.columns, row, dbType)).append("\n")
+            sb.append(
+                formatSingleRowAsInsert(
+                    tableName = safeTable,
+                    columns = result.columns,
+                    row = row,
+                    dbType = dbType,
+                    binaryColumnIndices = result.binaryColumnIndices
+                )
+            ).append("\n")
         }
         return sb.toString()
     }
 
-    fun shareExport(context: Context, tableName: String, content: String, format: ExportFormat): Result<Unit> =
+    fun exportToFile(
+        context: Context,
+        tableName: String,
+        content: String,
+        format: ExportFormat,
+        fileNamePrefix: String = tableName
+    ): Result<File> = runCatching {
+        val exportDir = File(context.cacheDir, "exports")
+        if (!exportDir.exists()) exportDir.mkdirs()
+        val safeName = fileNamePrefix.replace(Regex("[^\\p{L}\\p{N}_\\-]"), "_").ifBlank { "export" }
+        val file = File(exportDir, "${safeName}_${System.currentTimeMillis()}.${format.ext}")
+        file.writeText(content, Charsets.UTF_8)
+        file
+    }
+
+    fun shareExport(
+        context: Context,
+        tableName: String,
+        content: String,
+        format: ExportFormat,
+        fileNamePrefix: String = tableName
+    ): Result<Unit> =
         runCatching {
-            val exportDir = File(context.cacheDir, "exports")
-            if (!exportDir.exists()) exportDir.mkdirs()
-            val safeName = tableName.replace(Regex("[^\\p{L}\\p{N}_\\-]"), "_").ifBlank { "export" }
-            val file = File(exportDir, "${safeName}_${System.currentTimeMillis()}.${format.ext}")
-            file.writeText(content, Charsets.UTF_8)
+            val file = exportToFile(context, tableName, content, format, fileNamePrefix).getOrThrow()
+            val safeName = fileNamePrefix.replace(Regex("[^\\p{L}\\p{N}_\\-]"), "_").ifBlank { "export" }
 
             val uri = FileProvider.getUriForFile(
                 context,

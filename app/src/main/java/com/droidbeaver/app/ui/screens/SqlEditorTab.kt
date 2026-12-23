@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.data.ExportFormat
+import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SavedScript
 import com.droidbeaver.app.ui.AppUiState
@@ -533,7 +534,8 @@ fun SqlEditorTab(
                         .fillMaxWidth()
                         .background(IdeColors.Surface)
                         .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = result.message ?: "OK",
@@ -542,6 +544,22 @@ fun SqlEditorTab(
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.weight(1f)
                     )
+                    if (result.truncated) {
+                        val isRu = state.settings.language == AppLanguage.RU
+                        Surface(
+                            color = IdeColors.Warning.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.border(0.5.dp, IdeColors.Warning.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                        ) {
+                            Text(
+                                text = if (isRu) "Показаны первые ${result.rows.size} строк" else "Truncated to ${result.rows.size} rows",
+                                color = IdeColors.Warning,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     Text(
                         text = "${result.executionTimeMs} ms",
                         color = IdeColors.OnSurfaceMuted,

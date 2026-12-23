@@ -2,11 +2,13 @@ package com.droidbeaver.app.engine
 
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import android.os.CancellationSignal
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.IndexInfo
+import com.droidbeaver.app.model.InsertResult
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ServerMonitorData
@@ -24,6 +26,15 @@ class SqliteDatabaseSession(
 ) : DatabaseSession {
 
     private var db: SQLiteDatabase? = null
+    @Volatile
+    private var activeCancellationSignal: CancellationSignal? = null
+    @Volatile
+    private var activeOperationId: String? = null
+    private var sqlMaxRows: Int = 1000
+
+    override fun applyRuntimeSettings(connectTimeoutSec: Int, queryTimeoutSec: Int, maxRows: Int) {
+        this.sqlMaxRows = maxRows.coerceIn(100, 10000)
+    }
 
     private fun quote(identifier: String): String = "\"${identifier.replace("\"", "\"\"")}\""
 
@@ -405,11 +416,17 @@ class SqliteDatabaseSession(
                     }.ifEmpty { cols.indices.toList() }
 
                     val colTypes = MutableList(cols.size) { "" }
-                    val matchedRows = mutableListOf<List<String?>>()
+                    val binaryCols = mutableSetOf<Int>()
+                    val pageRows = mutableListOf<List<String?>>()
+                    var totalMatches = 0L
+
                     while (cursor.moveToNext()) {
                         val row = ArrayList<String?>(cols.size)
                         for (i in cols.indices) {
                             val type = cursor.getType(i)
+                            if (type == Cursor.FIELD_TYPE_BLOB) {
+                                binaryCols.add(i)
+                            }
                             if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
                                 colTypes[i] = when (type) {
                                     Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
@@ -429,20 +446,24 @@ class SqliteDatabaseSession(
                                 SearchOperator.STARTS_WITH -> hay.startsWith(needle)
                             }
                         }
-                        if (matches) matchedRows.add(row)
+                        if (matches) {
+                            if (totalMatches >= offset && pageRows.size < limit) {
+                                pageRows.add(row)
+                            }
+                            totalMatches++
+                        }
                     }
-                    val total = matchedRows.size.toLong()
-                    val pageRows = matchedRows.drop(offset).take(limit)
                     val elapsed = System.currentTimeMillis() - start
                     return@runCatching QueryResult(
                         columns = cols,
                         columnTypes = colTypes,
                         rows = pageRows,
                         affectedRows = pageRows.size,
-                        totalCount = total,
+                        totalCount = totalMatches,
                         executionTimeMs = elapsed,
                         isTabular = true,
-                        message = "Найдено строк: $total"
+                        message = "Найдено строк: $totalMatches",
+                        binaryColumnIndices = binaryCols.toSet()
                     )
                 }
             }
@@ -467,10 +488,14 @@ class SqliteDatabaseSession(
                 val cols = cursor.columnNames.toList()
                 val rows = mutableListOf<List<String?>>()
                 val colTypes = MutableList(cols.size) { "" }
+                val binaryCols = mutableSetOf<Int>()
                 while (cursor.moveToNext()) {
                     val row = ArrayList<String?>(cols.size)
                     for (i in cols.indices) {
                         val type = cursor.getType(i)
+                        if (type == Cursor.FIELD_TYPE_BLOB) {
+                            binaryCols.add(i)
+                        }
                         if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
                             colTypes[i] = when (type) {
                                 Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
@@ -493,13 +518,18 @@ class SqliteDatabaseSession(
                     totalCount = totalCount,
                     executionTimeMs = elapsed,
                     isTabular = true,
-                    message = "Найдено строк: ${totalCount ?: rows.size}"
+                    message = "Найдено строк: ${totalCount ?: rows.size}",
+                    binaryColumnIndices = binaryCols.toSet()
                 )
             }
         }
     }
 
-    override suspend fun executeQuery(sql: String): Result<QueryResult> = withContext(Dispatchers.IO) {
+    override suspend fun executeQuery(
+        sql: String,
+        operationId: String?,
+        maxRows: Int
+    ): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
             val database = requireDb()
             val trimmed = sql.trim()
@@ -521,39 +551,61 @@ class SqliteDatabaseSession(
                 upper.startsWith("PRAGMA") ||
                 upper.startsWith("WITH") ||
                 upper.startsWith("EXPLAIN")
+            val effectiveMaxRows = if (maxRows > 0) maxRows else sqlMaxRows
 
             if (returnsRows) {
-                database.rawQuery(trimmed, null).use { cursor ->
-                    val cols = cursor.columnNames.toList()
-                    val rows = mutableListOf<List<String?>>()
-                    val colTypes = MutableList(cols.size) { "" }
-                    while (cursor.moveToNext()) {
-                        val row = ArrayList<String?>(cols.size)
-                        for (i in cols.indices) {
-                            val type = cursor.getType(i)
-                            if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
-                                colTypes[i] = when (type) {
-                                    Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
-                                    Cursor.FIELD_TYPE_FLOAT -> "REAL"
-                                    Cursor.FIELD_TYPE_STRING -> "TEXT"
-                                    Cursor.FIELD_TYPE_BLOB -> "BLOB"
-                                    else -> ""
-                                }
+                val signal = CancellationSignal()
+                activeOperationId = operationId
+                activeCancellationSignal = signal
+                try {
+                    database.rawQuery(trimmed, null, signal).use { cursor ->
+                        val cols = cursor.columnNames.toList()
+                        val rows = mutableListOf<List<String?>>()
+                        val colTypes = MutableList(cols.size) { "" }
+                        val binaryCols = mutableSetOf<Int>()
+                        var truncated = false
+                        while (cursor.moveToNext()) {
+                            if (rows.size >= effectiveMaxRows) {
+                                truncated = true
+                                break
                             }
-                            row.add(readCursorValue(cursor, i, type))
+                            val row = ArrayList<String?>(cols.size)
+                            for (i in cols.indices) {
+                                val type = cursor.getType(i)
+                                if (type == Cursor.FIELD_TYPE_BLOB) {
+                                    binaryCols.add(i)
+                                }
+                                if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
+                                    colTypes[i] = when (type) {
+                                        Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
+                                        Cursor.FIELD_TYPE_FLOAT -> "REAL"
+                                        Cursor.FIELD_TYPE_STRING -> "TEXT"
+                                        Cursor.FIELD_TYPE_BLOB -> "BLOB"
+                                        else -> ""
+                                    }
+                                }
+                                row.add(readCursorValue(cursor, i, type))
+                            }
+                            rows.add(row)
                         }
-                        rows.add(row)
+                        val elapsed = System.currentTimeMillis() - start
+                        QueryResult(
+                            columns = cols,
+                            columnTypes = colTypes,
+                            rows = rows,
+                            affectedRows = rows.size,
+                            executionTimeMs = elapsed,
+                            isTabular = true,
+                            message = if (truncated) "Показаны первые ${rows.size} строк (усечено)" else "Найдено строк: ${rows.size}",
+                            truncated = truncated,
+                            binaryColumnIndices = binaryCols.toSet()
+                        )
                     }
-                    val elapsed = System.currentTimeMillis() - start
-                    QueryResult(
-                        columns = cols,
-                        columnTypes = colTypes,
-                        rows = rows,
-                        affectedRows = rows.size,
-                        executionTimeMs = elapsed,
-                        isTabular = true,
-                        message = "Найдено строк: ${rows.size}"
-                    )
+                } finally {
+                    if (activeCancellationSignal === signal) {
+                        activeCancellationSignal = null
+                        activeOperationId = null
+                    }
                 }
             } else {
                 val stmt = database.compileStatement(trimmed)
@@ -601,8 +653,10 @@ class SqliteDatabaseSession(
         return executeQuery("EXPLAIN QUERY PLAN ${sql.trim().trimEnd(';')}")
     }
 
-    override fun cancelCurrentQuery() {
-        // SQLite queries are local & fast; cancellation is handled by coroutine cancellation
+    override fun cancelCurrentQuery(operationId: String?) {
+        if (operationId == null || operationId == activeOperationId) {
+            runCatching { activeCancellationSignal?.cancel() }
+        }
     }
 
     override suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats> =
@@ -673,14 +727,27 @@ class SqliteDatabaseSession(
         pkValues: Map<String, String?>,
         column: String,
         newValue: String?
+    ): Result<Int> = updateRow(schema, table, pkValues, mapOf(column to newValue))
+
+    override suspend fun updateRow(
+        schema: String?,
+        table: String,
+        primaryKeys: Map<String, String?>,
+        updates: Map<String, String?>
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
+            if (updates.isEmpty()) return@runCatching 0
             val database = requireDb()
-            require(pkValues.isNotEmpty()) { "Невозможно обновить строку без первичного ключа" }
+            require(primaryKeys.isNotEmpty()) { "Невозможно обновить строку без первичного ключа" }
+            val setParts = mutableListOf<String>()
             val whereParts = mutableListOf<String>()
-            val args = mutableListOf<Any?>()
-            args.add(newValue)
-            pkValues.forEach { (k, v) ->
+            val args = mutableListOf<String?>()
+
+            updates.forEach { (col, v) ->
+                setParts.add("${quote(col)} = ?")
+                args.add(v)
+            }
+            primaryKeys.forEach { (k, v) ->
                 if (v == null) {
                     whereParts.add("${quote(k)} IS NULL")
                 } else {
@@ -688,21 +755,35 @@ class SqliteDatabaseSession(
                     args.add(v)
                 }
             }
-            val sql = "UPDATE ${quote(table)} SET ${quote(column)} = ? WHERE ${whereParts.joinToString(" AND ")}"
-            val stmt = database.compileStatement(sql)
+            val sql = "UPDATE ${quote(table)} SET ${setParts.joinToString(", ")} WHERE ${whereParts.joinToString(" AND ")}"
+            database.beginTransaction()
             try {
-                args.forEachIndexed { idx, value ->
-                    if (value == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, value.toString())
+                val stmt = database.compileStatement(sql)
+                val affected = try {
+                    args.forEachIndexed { idx, value ->
+                        if (value == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, value)
+                    }
+                    stmt.executeUpdateDelete()
+                } catch (e: android.database.sqlite.SQLiteConstraintException) {
+                    val msg = e.message.orEmpty()
+                    if (msg.contains("FOREIGN KEY", ignoreCase = true) || msg.contains("787")) {
+                        val firstCol = updates.keys.firstOrNull().orEmpty()
+                        val firstVal = updates.values.firstOrNull() ?: "NULL"
+                        throw IllegalStateException("Нарушение внешнего ключа (FK): значение «$firstVal» отсутствует в связанной таблице для колонки $firstCol.")
+                    }
+                    throw e
+                } finally {
+                    stmt.close()
                 }
-                stmt.executeUpdateDelete()
-            } catch (e: android.database.sqlite.SQLiteConstraintException) {
-                val msg = e.message.orEmpty()
-                if (msg.contains("FOREIGN KEY", ignoreCase = true) || msg.contains("787")) {
-                    throw IllegalStateException("Нарушение внешнего ключа (FK): значение «${newValue ?: "NULL"}» отсутствует в связанной таблице для колонки $column.")
+                if (affected > 1) {
+                    throw IllegalStateException(
+                        "Операция затронула бы $affected строк вместо 1 — отменено. Убедитесь, что у таблицы есть PRIMARY KEY."
+                    )
                 }
-                throw e
+                database.setTransactionSuccessful()
+                affected
             } finally {
-                stmt.close()
+                database.endTransaction()
             }
         }
     }
@@ -711,11 +792,16 @@ class SqliteDatabaseSession(
         schema: String?,
         table: String,
         values: Map<String, String?>
-    ): Result<Int> = withContext(Dispatchers.IO) {
+    ): Result<Int> = insertRowReturningKeys(schema, table, values).map { it.affectedRows }
+
+    override suspend fun insertRowReturningKeys(
+        schema: String?,
+        table: String,
+        values: Map<String, String?>
+    ): Result<InsertResult> = withContext(Dispatchers.IO) {
         runCatching {
             val database = requireDb()
-            val nonEmpty = values.filterValues { it != null }
-            val cols = nonEmpty.keys.toList()
+            val cols = values.keys.toList()
             val sql = if (cols.isEmpty()) {
                 "INSERT INTO ${quote(table)} DEFAULT VALUES"
             } else {
@@ -724,16 +810,50 @@ class SqliteDatabaseSession(
                 "INSERT INTO ${quote(table)} ($colList) VALUES ($placeholders)"
             }
             val stmt = database.compileStatement(sql)
-            try {
+            val rowId = try {
                 cols.forEachIndexed { idx, col ->
-                    val v = nonEmpty[col]
+                    val v = values[col]
                     if (v == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, v)
                 }
                 stmt.executeInsert()
-                1
             } finally {
                 stmt.close()
             }
+
+            val pkCols = mutableListOf<String>()
+            runCatching {
+                database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { c ->
+                    while (c.moveToNext()) {
+                        if (c.getInt(5) > 0) {
+                            pkCols.add(c.getString(1))
+                        }
+                    }
+                }
+            }
+
+            val generatedKeys = linkedMapOf<String, String?>()
+            if (rowId > 0L && pkCols.isNotEmpty()) {
+                val fetched = runCatching {
+                    val selectCols = pkCols.joinToString(", ") { quote(it) }
+                    database.rawQuery(
+                        "SELECT $selectCols FROM ${quote(table)} WHERE rowid = ?",
+                        arrayOf(rowId.toString())
+                    ).use { c ->
+                        if (c.moveToFirst()) {
+                            pkCols.forEachIndexed { idx, pkName ->
+                                generatedKeys[pkName] = if (c.isNull(idx)) null else c.getString(idx)
+                            }
+                            true
+                        } else false
+                    }
+                }.getOrDefault(false)
+                if (!fetched && pkCols.size == 1) {
+                    generatedKeys[pkCols[0]] = rowId.toString()
+                }
+            } else if (rowId > 0L) {
+                generatedKeys["rowid"] = rowId.toString()
+            }
+            InsertResult(affectedRows = 1, generatedKeys = generatedKeys)
         }
     }
 
@@ -756,12 +876,24 @@ class SqliteDatabaseSession(
                 }
             }
             val sql = "DELETE FROM ${quote(table)} WHERE ${whereParts.joinToString(" AND ")}"
-            val stmt = database.compileStatement(sql)
+            database.beginTransaction()
             try {
-                args.forEachIndexed { idx, value -> stmt.bindString(idx + 1, value) }
-                stmt.executeUpdateDelete()
+                val stmt = database.compileStatement(sql)
+                val affected = try {
+                    args.forEachIndexed { idx, value -> stmt.bindString(idx + 1, value) }
+                    stmt.executeUpdateDelete()
+                } finally {
+                    stmt.close()
+                }
+                if (affected > 1) {
+                    throw IllegalStateException(
+                        "Операция затронула бы $affected строк вместо 1 — отменено. Убедитесь, что у таблицы есть PRIMARY KEY."
+                    )
+                }
+                database.setTransactionSuccessful()
+                affected
             } finally {
-                stmt.close()
+                database.endTransaction()
             }
         }
     }
