@@ -77,20 +77,8 @@ fun WorkspaceScreen(
         }
     }
 
-    BackHandler(enabled = true) {
-        when (state.currentTab) {
-            WorkspaceTab.DATA, WorkspaceTab.SQL, WorkspaceTab.ER_DIAGRAM, WorkspaceTab.MONITOR ->
-                viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR)
-            WorkspaceTab.NAVIGATOR -> {
-                val now = System.currentTimeMillis()
-                if (now - lastBackPressMs <= 2500L) {
-                    viewModel.disconnect()
-                } else {
-                    lastBackPressMs = now
-                    viewModel.showBanner(str.backPressAgainToDisconnect)
-                }
-            }
-        }
+    BackHandler(enabled = state.currentTab != WorkspaceTab.NAVIGATOR) {
+        viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR)
     }
 
     Scaffold(

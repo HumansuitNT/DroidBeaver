@@ -394,8 +394,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(updateDownloadProgress = pct) }
             }
             if (res.isSuccess) {
-                storage.setLastInstalledReleaseTag("${info.tagName}|${info.publishedAt}")
-                _uiState.update { it.copy(updateDownloadProgress = null, availableUpdate = null) }
+                // Do NOT mark as installed yet — user may cancel Android installer or exit app.
+                // AppUpdater compares directly against the real installed versionName/build.
+                _uiState.update { it.copy(updateDownloadProgress = null) }
             } else {
                 _uiState.update {
                     it.copy(
@@ -432,12 +433,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateSettings { it.copy(tableFontSizeSp = sp.coerceIn(10, 18), sqlFontSizeSp = sp.coerceIn(10, 20)) }
     }
 
+    private var bannerDismissJob: Job? = null
+
     fun clearBanner() {
+        bannerDismissJob?.cancel()
+        bannerDismissJob = null
         _uiState.update { it.copy(statusBanner = null, bannerUndoEntryId = null, connectionError = null) }
     }
 
     fun showBanner(msg: String, undoEntryId: String? = null) {
+        bannerDismissJob?.cancel()
         _uiState.update { it.copy(statusBanner = msg, bannerUndoEntryId = undoEntryId) }
+        bannerDismissJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(3500L)
+            _uiState.update { state ->
+                if (state.statusBanner == msg) state.copy(statusBanner = null, bannerUndoEntryId = null) else state
+            }
+        }
     }
 
     fun saveConnection(config: ConnectionConfig) {
@@ -633,6 +645,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        bannerDismissJob?.cancel()
+        bannerDismissJob = null
         sqlJobs.values.forEach { it.cancel() }
         sqlJobs.clear()
         session?.disconnect()
@@ -648,6 +662,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 auditLog = emptyList(),
                 erNodes = emptyList(),
                 erRelations = emptyList(),
+                statusBanner = null,
                 bannerUndoEntryId = null
             )
         }

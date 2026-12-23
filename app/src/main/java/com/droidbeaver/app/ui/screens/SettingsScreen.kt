@@ -87,7 +87,7 @@ fun SettingsScreen(
         if (uri != null) pendingImportBackupUri = uri
     }
 
-    BackHandler(enabled = true) { onClose() }
+    // Back gesture is handled by MainActivity's PredictiveBackHandler with live previous-screen preview
 
     Scaffold(
         containerColor = IdeColors.Background,

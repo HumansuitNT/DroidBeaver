@@ -3,19 +3,25 @@ package com.droidbeaver.app
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.BackEventCompat
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.RoundedCornerShape
 import com.droidbeaver.app.ui.components.hyperPointerTracker
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -34,13 +41,23 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
 import com.droidbeaver.app.model.ThemeMode
+import com.droidbeaver.app.ui.WorkspaceTab
+import kotlinx.coroutines.CancellationException
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.screens.ConnectionsScreen
@@ -100,59 +117,152 @@ class MainActivity : FragmentActivity() {
                     else -> 2
                 }
 
+                // Gmail-style Predictive Back state (live preview of destination screen underneath)
+                var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
+                var predictiveBackEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+                var lastDisconnectBackMs by remember { mutableLongStateOf(0L) }
+                val density = LocalDensity.current
+
+                val canPredictiveBack = !state.isAppLocked && (
+                    state.showSettingsScreen ||
+                        (state.activeConnection != null && state.currentTab == WorkspaceTab.NAVIGATOR)
+                    )
+
+                PredictiveBackHandler(enabled = canPredictiveBack) { progressFlow ->
+                    try {
+                        progressFlow.collect { backEvent ->
+                            predictiveBackProgress = backEvent.progress
+                            predictiveBackEdge = backEvent.swipeEdge
+                        }
+                        predictiveBackProgress = 0f
+                        if (state.showSettingsScreen) {
+                            vm.closeSettings()
+                        } else if (state.activeConnection != null) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastDisconnectBackMs <= 2500L) {
+                                lastDisconnectBackMs = 0L
+                                vm.disconnect()
+                            } else {
+                                lastDisconnectBackMs = now
+                                vm.showBanner(str.backPressAgainToDisconnect)
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        predictiveBackProgress = 0f
+                    }
+                }
+
+                val smoothBackProgress by animateFloatAsState(
+                    targetValue = predictiveBackProgress,
+                    animationSpec = if (predictiveBackProgress > 0f) {
+                        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
+                    } else {
+                        spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium)
+                    },
+                    label = "predictiveBackProgress"
+                )
+
+                val emphasizedEasing = remember { CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f) }
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .hyperPointerTracker()
                 ) {
-                    AnimatedContent(
-                        targetState = screenRoute,
-                        transitionSpec = {
-                            val isForward = targetState > initialState
-                            if (isForward) {
-                                (fadeIn(tween(210, easing = FastOutSlowInEasing)) +
-                                    scaleIn(
-                                        initialScale = 0.94f,
-                                        animationSpec = tween(230, easing = FastOutSlowInEasing)
-                                    ) +
-                                    slideInVertically(tween(230, easing = FastOutSlowInEasing)) { it / 28 })
-                                    .togetherWith(
-                                        fadeOut(tween(150)) +
-                                            scaleOut(
-                                                targetScale = 0.97f,
-                                                animationSpec = tween(180, easing = FastOutSlowInEasing)
-                                            )
-                                    )
+                    // Underlying destination preview revealed during Gmail-style Predictive Back swipe
+                    if (smoothBackProgress > 0.005f && canPredictiveBack) {
+                        val underScale = 0.95f + 0.05f * smoothBackProgress
+                        val dimAlpha = 0.38f * (1f - smoothBackProgress)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = underScale
+                                    scaleY = underScale
+                                }
+                        ) {
+                            if (state.showSettingsScreen && state.activeConnection != null) {
+                                WorkspaceScreen(state = state, viewModel = vm)
                             } else {
-                                (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
-                                    scaleIn(
-                                        initialScale = 0.97f,
-                                        animationSpec = tween(210, easing = FastOutSlowInEasing)
-                                    ))
-                                    .togetherWith(
-                                        fadeOut(tween(170, easing = FastOutSlowInEasing)) +
-                                            scaleOut(
-                                                targetScale = 0.94f,
-                                                animationSpec = tween(200, easing = FastOutSlowInEasing)
-                                            ) +
-                                            slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { it / 28 }
-                                    )
+                                ConnectionsScreen(state = state, viewModel = vm)
                             }
-                        },
-                        label = "rootScreenTransition"
-                    ) { route ->
-                        when (route) {
-                            0 -> LockScreen(
-                                expectedPin = state.settings.pinCode,
-                                onUnlocked = { vm.unlockApp() }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = dimAlpha))
                             )
-                            3 -> SettingsScreen(
-                                state = state,
-                                viewModel = vm,
-                                onClose = { vm.closeSettings() }
-                            )
-                            1 -> ConnectionsScreen(state = state, viewModel = vm)
-                            else -> WorkspaceScreen(state = state, viewModel = vm)
+                        }
+                    }
+
+                    // Active screen with smooth GPU symmetric transitions + live Predictive Back card shrink
+                    val shiftSign = if (predictiveBackEdge == BackEventCompat.EDGE_LEFT) 1f else -1f
+                    val backShiftPx = with(density) { 26.dp.toPx() } * smoothBackProgress * shiftSign
+                    val backScale = 1f - 0.14f * smoothBackProgress
+                    val backCornerDp = (28f * smoothBackProgress).dp
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                if (smoothBackProgress > 0.002f) {
+                                    scaleX = backScale
+                                    scaleY = backScale
+                                    translationX = backShiftPx
+                                    shadowElevation = with(density) { (22f * smoothBackProgress).dp.toPx() }
+                                    shape = RoundedCornerShape(backCornerDp)
+                                    clip = true
+                                }
+                            }
+                    ) {
+                        AnimatedContent(
+                            targetState = screenRoute,
+                            transitionSpec = {
+                                val isForward = targetState > initialState
+                                if (isForward) {
+                                    (fadeIn(tween(240, easing = emphasizedEasing)) +
+                                        slideInHorizontally(tween(260, easing = emphasizedEasing)) { it / 12 } +
+                                        scaleIn(
+                                            initialScale = 0.96f,
+                                            animationSpec = tween(260, easing = emphasizedEasing)
+                                        ))
+                                        .togetherWith(
+                                            fadeOut(tween(180, easing = emphasizedEasing)) +
+                                                scaleOut(
+                                                    targetScale = 0.96f,
+                                                    animationSpec = tween(220, easing = emphasizedEasing)
+                                                )
+                                        )
+                                } else {
+                                    (fadeIn(tween(220, easing = emphasizedEasing)) +
+                                        scaleIn(
+                                            initialScale = 0.96f,
+                                            animationSpec = tween(240, easing = emphasizedEasing)
+                                        ))
+                                        .togetherWith(
+                                            fadeOut(tween(190, easing = emphasizedEasing)) +
+                                                slideOutHorizontally(tween(230, easing = emphasizedEasing)) { it / 12 } +
+                                                scaleOut(
+                                                    targetScale = 0.95f,
+                                                    animationSpec = tween(230, easing = emphasizedEasing)
+                                                )
+                                        )
+                                }
+                            },
+                            label = "rootScreenTransition"
+                        ) { route ->
+                            when (route) {
+                                0 -> LockScreen(
+                                    expectedPin = state.settings.pinCode,
+                                    onUnlocked = { vm.unlockApp() }
+                                )
+                                3 -> SettingsScreen(
+                                    state = state,
+                                    viewModel = vm,
+                                    onClose = { vm.closeSettings() }
+                                )
+                                1 -> ConnectionsScreen(state = state, viewModel = vm)
+                                else -> WorkspaceScreen(state = state, viewModel = vm)
+                            }
                         }
                     }
                 }

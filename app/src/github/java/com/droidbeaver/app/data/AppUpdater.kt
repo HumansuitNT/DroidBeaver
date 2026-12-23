@@ -153,9 +153,6 @@ object AppUpdater {
                     sha256UrlByApkUrl[apkUrl] = sha256Url
                 }
 
-                val releaseIdKey = "$tag|$publishedAt"
-                if (lastKnownTag == releaseIdKey) return@runCatching null
-
                 if (isNewerRelease(tag, currentVersion, publishedAt, lastKnownTag)) {
                     AppUpdateInfo(
                         tagName = tag,
@@ -180,13 +177,9 @@ object AppUpdater {
         publishedAt: String,
         lastKnownTag: String
     ): Boolean {
-        val cleanRemote = remoteTag.trimStart('v', 'V')
-        val cleanCurrent = currentVersion.trimStart('v', 'V')
-
-        if (cleanRemote.contains("build", ignoreCase = true) || cleanRemote.contains("commit", ignoreCase = true)) {
-            val key = "$remoteTag|$publishedAt"
-            return key != lastKnownTag && cleanRemote != cleanCurrent
-        }
+        val cleanRemote = remoteTag.trimStart('v', 'V').trim()
+        val cleanCurrent = currentVersion.trimStart('v', 'V').trim()
+        if (cleanRemote.equals(cleanCurrent, ignoreCase = true)) return false
 
         val rParts = cleanRemote.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
         val cParts = cleanCurrent.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
@@ -196,6 +189,18 @@ object AppUpdater {
             val cv = cParts.getOrElse(i) { 0 }
             if (rv > cv) return true
             if (rv < cv) return false
+        }
+
+        // Same base semver (e.g. 5.1.0): compare -build.<N> numerically
+        val buildRegex = Regex("""build\.(\d+)""", RegexOption.IGNORE_CASE)
+        val remoteBuild = buildRegex.find(cleanRemote)?.groupValues?.get(1)?.toIntOrNull()
+        val currentBuild = buildRegex.find(cleanCurrent)?.groupValues?.get(1)?.toIntOrNull()
+        if (remoteBuild != null && currentBuild != null) {
+            return remoteBuild > currentBuild
+        }
+        if (remoteBuild != null && currentBuild == null) {
+            // Installed a plain local build (e.g. 5.1.0) vs CI build tag (v5.1.0-build.N)
+            return true
         }
         return false
     }
