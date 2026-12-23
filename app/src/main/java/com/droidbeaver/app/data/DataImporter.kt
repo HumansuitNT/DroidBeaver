@@ -1,5 +1,6 @@
 package com.droidbeaver.app.data
 
+import com.droidbeaver.app.model.DatabaseType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -94,7 +95,25 @@ object DataImporter {
         return null
     }
 
-    fun splitSqlStatements(sql: String): List<String> {
+    private fun isHashCommentStart(sql: String, index: Int, dialect: DatabaseType?): Boolean {
+        if (dialect == DatabaseType.MYSQL || dialect == DatabaseType.MARIADB) return true
+        if (dialect == DatabaseType.POSTGRESQL || dialect == DatabaseType.MSSQL || dialect == DatabaseType.SQLITE) return false
+        val next = if (index + 1 < sql.length) sql[index + 1] else '\u0000'
+        if (next == '\u0000' || next == '\n' || next == '\r' || next == ' ' || next == '\t') return true
+        return false
+    }
+
+    fun firstSqlKeyword(sql: String, dialect: DatabaseType? = null): String? {
+        val codeOnly = stripCommentsAndLiterals(sql, dialect).trimStart()
+        if (codeOnly.isEmpty()) return null
+        var end = 0
+        while (end < codeOnly.length && (codeOnly[end].isLetterOrDigit() || codeOnly[end] == '_')) {
+            end++
+        }
+        return if (end > 0) codeOnly.substring(0, end).uppercase(Locale.ROOT) else null
+    }
+
+    fun splitSqlStatements(sql: String, dialect: DatabaseType? = null): List<String> {
         val cleanSql = sql.removePrefix("\uFEFF")
         val out = mutableListOf<String>()
         val cur = StringBuilder()
@@ -103,6 +122,7 @@ object DataImporter {
         var inSingle = false
         var inDouble = false
         var inBacktick = false
+        var inBracket = false
         var inLineComment = false
         var inBlockComment = false
         var dollarTag: String? = null
@@ -185,6 +205,19 @@ object DataImporter {
                 i++
                 continue
             }
+            if (inBracket) {
+                cur.append(ch)
+                if (ch == ']') {
+                    if (next == ']') {
+                        cur.append(next)
+                        i += 2
+                        continue
+                    }
+                    inBracket = false
+                }
+                i++
+                continue
+            }
 
             // Outside any string/comment/identifier
             if (ch == '-' && next == '-') {
@@ -193,7 +226,7 @@ object DataImporter {
                 i += 2
                 continue
             }
-            if (ch == '#') {
+            if (ch == '#' && isHashCommentStart(cleanSql, i, dialect)) {
                 inLineComment = true
                 cur.append(ch)
                 i++
@@ -242,6 +275,13 @@ object DataImporter {
                     hasCode = true
                     cur.append(ch)
                 }
+                '[' -> {
+                    if (dialect == null || dialect == DatabaseType.MSSQL || dialect == DatabaseType.SQLITE) {
+                        inBracket = true
+                    }
+                    hasCode = true
+                    cur.append(ch)
+                }
                 else -> {
                     if (!ch.isWhitespace()) hasCode = true
                     cur.append(ch)
@@ -261,11 +301,12 @@ object DataImporter {
      * Strips SQL comments and string/dollar-quoted literals, replacing them with spaces so
      * keyword analysis never matches text inside literals or comments.
      */
-    internal fun stripCommentsAndLiterals(sql: String): String {
+    internal fun stripCommentsAndLiterals(sql: String, dialect: DatabaseType? = null): String {
         val sb = StringBuilder(sql.length)
         var inSingle = false
         var inDouble = false
         var inBacktick = false
+        var inBracket = false
         var inLineComment = false
         var inBlockComment = false
         var dollarTag: String? = null
@@ -344,6 +385,18 @@ object DataImporter {
                 i++
                 continue
             }
+            if (inBracket) {
+                if (ch == ']') {
+                    if (next == ']') {
+                        i += 2
+                        continue
+                    }
+                    inBracket = false
+                    sb.append(' ')
+                }
+                i++
+                continue
+            }
 
             if (ch == '-' && next == '-') {
                 inLineComment = true
@@ -351,7 +404,7 @@ object DataImporter {
                 i += 2
                 continue
             }
-            if (ch == '#') {
+            if (ch == '#' && isHashCommentStart(sql, i, dialect)) {
                 inLineComment = true
                 sb.append(' ')
                 i++
@@ -385,6 +438,14 @@ object DataImporter {
                     inBacktick = true
                     sb.append(' ')
                 }
+                '[' -> {
+                    if (dialect == null || dialect == DatabaseType.MSSQL || dialect == DatabaseType.SQLITE) {
+                        inBracket = true
+                        sb.append(' ')
+                    } else {
+                        sb.append(ch)
+                    }
+                }
                 else -> sb.append(ch)
             }
             i++
@@ -392,8 +453,8 @@ object DataImporter {
         return sb.toString()
     }
 
-    fun isWriteSql(sql: String): Boolean {
-        val codeOnly = stripCommentsAndLiterals(sql)
+    fun isWriteSql(sql: String, dialect: DatabaseType? = null): Boolean {
+        val codeOnly = stripCommentsAndLiterals(sql, dialect)
         return WRITE_SQL_REGEX.containsMatchIn(codeOnly)
     }
 
@@ -407,7 +468,7 @@ object DataImporter {
         return firstToken in WRITE_REDIS_COMMANDS
     }
 
-    fun formatSqlBeautify(sql: String): String {
+    fun formatSqlBeautify(sql: String, dialect: DatabaseType? = null): String {
         val raw = sql.trim()
         if (raw.isEmpty()) return ""
 
@@ -430,8 +491,8 @@ object DataImporter {
             val ch = raw[i]
             val next = if (i + 1 < len) raw[i + 1] else '\u0000'
 
-            // Line comment -- or #
-            if ((ch == '-' && next == '-') || ch == '#') {
+            // Line comment -- or dialect-aware #
+            if ((ch == '-' && next == '-') || (ch == '#' && isHashCommentStart(raw, i, dialect))) {
                 flush(false)
                 val start = i
                 while (i < len && raw[i] != '\n') i++
@@ -513,6 +574,25 @@ object DataImporter {
                 segments.add(Segment(raw.substring(start, i), true))
                 continue
             }
+            // Bracket identifier [a;b]
+            if (ch == '[' && (dialect == null || dialect == DatabaseType.MSSQL || dialect == DatabaseType.SQLITE)) {
+                flush(false)
+                val start = i
+                i++
+                while (i < len) {
+                    if (raw[i] == ']') {
+                        if (i + 1 < len && raw[i + 1] == ']') {
+                            i += 2
+                            continue
+                        }
+                        i++
+                        break
+                    }
+                    i++
+                }
+                segments.add(Segment(raw.substring(start, i), true))
+                continue
+            }
 
             buf.append(ch)
             i++
@@ -524,36 +604,39 @@ object DataImporter {
             "FULL JOIN ", "JOIN ", "GROUP BY ", "HAVING ", "ORDER BY ", "LIMIT ",
             "OFFSET ", "UNION ", "VALUES ", "SET ", "AND ", "OR "
         )
+        val breakRegex = Regex("(?i)\\s+(?=${breakBefore.joinToString("|") { Regex.escape(it) }})")
 
-        // Format only unprotected code segments; keep protected literals/comments intact
-        val placeholders = mutableListOf<String>()
-        val assembled = StringBuilder()
-        segments.forEach { seg ->
+        // Format directly on segment list so literal strings matching any marker are never altered
+        val result = StringBuilder()
+        var pendingLineBreak = false
+        for (seg in segments) {
             if (seg.isProtected) {
-                val idx = placeholders.size
-                placeholders.add(seg.text)
-                assembled.append("__DBVR_LIT_${idx}__")
+                if (seg.text == "\n") {
+                    result.append('\n')
+                    pendingLineBreak = true
+                } else {
+                    if (pendingLineBreak) {
+                        pendingLineBreak = false
+                    }
+                    result.append(seg.text)
+                }
             } else {
-                assembled.append(seg.text.replace(Regex("[ \\t\\r\\n]+"), " "))
+                var code = seg.text.replace(Regex("[ \\t\\r\\n]+"), " ")
+                if (pendingLineBreak) {
+                    code = code.trimStart()
+                    pendingLineBreak = false
+                }
+                code = breakRegex.replace(code, "\n")
+                result.append(code)
             }
         }
 
-        var formatted = assembled.toString().trim()
-        breakBefore.forEach { kw ->
-            formatted = Regex("(?i)\\s+(?=${Regex.escape(kw)})").replace(formatted, "\n")
-        }
-
-        val indented = formatted.lines().joinToString("\n") { line ->
+        // Apply indentation to lines starting with AND / OR
+        return result.toString().trim().lines().joinToString("\n") { line ->
             val trimmed = line.trim()
             val upper = trimmed.uppercase(Locale.ROOT)
             if (upper.startsWith("AND ") || upper.startsWith("OR ")) "  $trimmed" else trimmed
         }
-
-        var restored = indented
-        placeholders.forEachIndexed { idx, original ->
-            restored = restored.replace("__DBVR_LIT_${idx}__", original)
-        }
-        return restored
     }
 
     private fun detectCsvDelimiter(content: String): Char {
@@ -574,7 +657,7 @@ object DataImporter {
 
     private data class CsvCell(val value: String, val quoted: Boolean)
 
-    fun parseCsv(content: String): Pair<List<String>, List<List<String?>>> {
+    fun parseCsv(content: String, validateCsvWidths: Boolean = false): Pair<List<String>, List<List<String?>>> {
         val cleanContent = content.removePrefix("\uFEFF")
         val delimiter = detectCsvDelimiter(cleanContent)
         val rows = mutableListOf<List<CsvCell>>()
@@ -637,7 +720,12 @@ object DataImporter {
         }
         if (rows.isEmpty()) return emptyList<String>() to emptyList()
         val headers = rows.first().map { it.value.trim().removePrefix("\uFEFF") }
-        val dataRows = rows.drop(1).map { r ->
+        val dataRows = rows.drop(1).mapIndexed { rowIdx, r ->
+            if (validateCsvWidths && r.size != headers.size) {
+                throw IllegalArgumentException(
+                    "CSV строка ${rowIdx + 2}: ожидалось ${headers.size} колонок, получено ${r.size}"
+                )
+            }
             headers.indices.map { idx ->
                 val c = r.getOrNull(idx)
                 when {

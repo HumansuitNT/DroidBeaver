@@ -43,15 +43,15 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          V_NAME="5.1.0-build.${GITHUB_RUN_NUMBER}"
-          V_CODE=$((21 + GITHUB_RUN_NUMBER))
+          V_NAME="6.0.0-build.${GITHUB_RUN_NUMBER}"
+          V_CODE=$((60 + GITHUB_RUN_NUMBER))
           gradle assembleGithubRelease -PappVersionName="${V_NAME}" -PappVersionCode="${V_CODE}" --no-daemon
 
       - name: Prepare Versioned APK & SHA-256
         id: meta
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
-          TAG="v5.1.0-build.${GITHUB_RUN_NUMBER}"
+          TAG="v6.0.0-build.${GITHUB_RUN_NUMBER}"
           APK_NAME="DroidBeaver-${TAG}.apk"
           SHA_NAME="${APK_NAME}.sha256"
           cp app/build/outputs/apk/github/release/app-github-release.apk "${APK_NAME}"

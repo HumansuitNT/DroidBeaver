@@ -145,10 +145,12 @@ fun TableDataTab(
         showInsertDialog ||
         showBulkDeleteConfirm
 
-    // Live Auto-Refresh coroutine loop (paused while any edit/delete dialog is open)
-    LaunchedEffect(tab.id, tab.autoRefreshSec, hasActiveEditDialog) {
+    val isAutoRefreshPaused = hasActiveEditDialog || tab.selectedRowIndices.isNotEmpty()
+
+    // Live Auto-Refresh coroutine loop (paused while any edit/delete dialog is open or rows are selected)
+    LaunchedEffect(tab.id, tab.autoRefreshSec, isAutoRefreshPaused) {
         val sec = tab.autoRefreshSec
-        if (sec > 0 && !hasActiveEditDialog) {
+        if (sec > 0 && !isAutoRefreshPaused) {
             while (true) {
                 delay(sec * 1000L)
                 viewModel.silentRefreshActiveTable()
@@ -1426,11 +1428,28 @@ fun TableDataTab(
 
     // Insert / Duplicate Row Dialog (morphing from "+" button)
     run {
-        val valuesMap = remember(tab.columns, insertPrefill, showInsertDialog) {
-            mutableStateMapOf<String, String?>().apply {
-                tab.columns.forEach { col ->
+        val insertableColumns = remember(tab.columns) { tab.columns.filterNot { it.isGenerated } }
+        // Mode per column: "DEFAULT" (omit from INSERT), "NULL" (send explicit null), "VALUE" (send string)
+        val modeMap = remember(insertableColumns, insertPrefill, showInsertDialog) {
+            mutableStateMapOf<String, String>().apply {
+                insertableColumns.forEach { col ->
                     val pre = insertPrefill[col.name]
-                    put(col.name, pre)
+                    val hasDefault = !col.defaultValue.isNullOrBlank()
+                    val initialMode = when {
+                        col.isAutoIncrement -> "DEFAULT"
+                        pre != null -> "VALUE"
+                        hasDefault -> "DEFAULT"
+                        col.nullable -> "NULL"
+                        else -> "VALUE"
+                    }
+                    put(col.name, initialMode)
+                }
+            }
+        }
+        val valuesMap = remember(insertableColumns, insertPrefill, showInsertDialog) {
+            mutableStateMapOf<String, String>().apply {
+                insertableColumns.forEach { col ->
+                    put(col.name, insertPrefill[col.name] ?: "")
                 }
             }
         }
@@ -1450,33 +1469,50 @@ fun TableDataTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    str.insertEmptyHint,
+                    if (isRu) "DEF — пропустить колонку (авто/значение по умолчанию), NULL — явный NULL"
+                    else "DEF — omit column (auto/default value), NULL — explicit NULL",
                     color = IdeColors.OnSurfaceMuted,
                     fontSize = 11.sp
                 )
-                tab.columns.forEach { col ->
-                    val cur = valuesMap[col.name]
-                    val isFieldNull = cur == null
+                insertableColumns.forEach { col ->
+                    val mode = modeMap[col.name] ?: "VALUE"
+                    val cur = valuesMap[col.name] ?: ""
+                    val isEditable = mode == "VALUE"
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         OutlinedTextField(
-                            value = cur ?: "",
-                            onValueChange = { valuesMap[col.name] = it },
-                            enabled = !isFieldNull,
+                            value = if (isEditable) cur else "",
+                            onValueChange = {
+                                valuesMap[col.name] = it
+                                modeMap[col.name] = "VALUE"
+                            },
+                            enabled = isEditable,
                             label = {
-                                val nullSuffix = if (isFieldNull) " (NULL/DEF)" else ""
-                                Text("${col.name} (${col.dataType})${if (col.isPrimaryKey) " PK" else ""}$nullSuffix")
+                                val modeSuffix = when (mode) {
+                                    "DEFAULT" -> " (DEF)"
+                                    "NULL" -> " (NULL)"
+                                    else -> ""
+                                }
+                                Text("${col.name} (${col.dataType})${if (col.isPrimaryKey) " PK" else ""}$modeSuffix")
                             },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                         HyperChip(
-                            selected = isFieldNull,
+                            selected = mode == "DEFAULT",
                             onClick = {
-                                valuesMap[col.name] = if (isFieldNull) "" else null
+                                modeMap[col.name] = if (mode == "DEFAULT") "VALUE" else "DEFAULT"
+                            },
+                            label = "DEF",
+                            fontSizeSp = 10f
+                        )
+                        HyperChip(
+                            selected = mode == "NULL",
+                            onClick = {
+                                modeMap[col.name] = if (mode == "NULL") "VALUE" else "NULL"
                             },
                             label = str.setNull,
                             fontSizeSp = 10f
@@ -1494,7 +1530,15 @@ fun TableDataTab(
                 }
                 HyperButton(
                     onClick = {
-                        viewModel.insertRow(valuesMap.toMap())
+                        val payload = linkedMapOf<String, String?>()
+                        insertableColumns.forEach { col ->
+                            when (modeMap[col.name] ?: "VALUE") {
+                                "DEFAULT" -> Unit // Omit so DB applies SERIAL/IDENTITY/DEFAULT
+                                "NULL" -> payload[col.name] = null
+                                else -> payload[col.name] = valuesMap[col.name] ?: ""
+                            }
+                        }
+                        viewModel.insertRow(payload)
                         showInsertDialog = false
                     },
                     style = HyperButtonStyle.FILLED,

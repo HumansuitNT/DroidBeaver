@@ -22,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 object AppUpdater {
     const val REPO_OWNER = "HumansuitNT"
     const val REPO_NAME = "DroidBeaver"
-    const val CURRENT_VERSION = "5.1.0"
+    const val CURRENT_VERSION = "6.0.0"
     const val isSelfUpdateSupported = true
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
 

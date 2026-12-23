@@ -78,8 +78,9 @@ fun DatabaseDataGrid(
             .ifEmpty { result.columns.indices.toList() }
     }
 
-    val rowHeight = remember(fontSizeSp, rowDensity) { (fontSizeSp * 2.1f + rowDensity.extraPaddingDp).dp }
-    val headerHeight = remember(fontSizeSp) { (fontSizeSp * 2.7f + 12f).dp }
+    val fontScale = density.fontScale.coerceAtLeast(1f)
+    val rowHeight = remember(fontSizeSp, rowDensity, fontScale) { (fontSizeSp * fontScale * 2.1f + rowDensity.extraPaddingDp).dp }
+    val headerHeight = remember(fontSizeSp, fontScale) { (fontSizeSp * fontScale * 2.7f + 12f).dp }
 
     val colWidthsDp: List<Dp> = remember(result.columns, result.rows, visibleColIndices, fontSizeSp, nullDisplayText) {
         val charFactor = fontSizeSp * 0.72f

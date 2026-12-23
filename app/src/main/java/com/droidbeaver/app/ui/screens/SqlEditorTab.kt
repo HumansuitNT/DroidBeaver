@@ -281,7 +281,7 @@ fun SqlEditorTab(
                 )
             }
 
-            if (activeRes != null && activeRes.isTabular) {
+            if (activeRes != null && activeRes.isTabular && !(sqlTab.error != null && sqlTab.results.isEmpty())) {
                 Box {
                     HyperIconButton(
                         icon = Icons.Default.FileDownload,

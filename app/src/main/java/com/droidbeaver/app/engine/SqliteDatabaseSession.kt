@@ -7,6 +7,7 @@ import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
+import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.IndexInfo
 import com.droidbeaver.app.model.InsertResult
 import com.droidbeaver.app.model.QueryResult
@@ -175,27 +176,64 @@ class SqliteDatabaseSession(
                 }
 
                 val cols = mutableListOf<ColumnInfo>()
-                database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val name = cursor.getString(1)
-                        val type = cursor.getString(2).ifBlank { "ANY" }
-                        val notNull = cursor.getInt(3) == 1
-                        val defaultVal = cursor.getString(4)
-                        val pk = cursor.getInt(5) > 0
-                        val isAutoInc = pk && hasTableAutoInc && type.uppercase(Locale.ROOT).contains("INT")
-                        val isGen = name in generatedCols
-                        cols.add(
-                            ColumnInfo(
-                                name = name,
-                                dataType = type,
-                                nullable = !notNull,
-                                isPrimaryKey = pk,
-                                defaultValue = defaultVal,
-                                foreignKeyRef = fkMap[name],
-                                isAutoIncrement = isAutoInc,
-                                isGenerated = isGen
+                val usedXInfo = runCatching {
+                    database.rawQuery("PRAGMA table_xinfo(${quote(table)})", null).use { cursor ->
+                        val nameIdx = cursor.getColumnIndex("name")
+                        val typeIdx = cursor.getColumnIndex("type")
+                        val notNullIdx = cursor.getColumnIndex("notnull")
+                        val dfltIdx = cursor.getColumnIndex("dflt_value")
+                        val pkIdx = cursor.getColumnIndex("pk")
+                        val hiddenIdx = cursor.getColumnIndex("hidden")
+                        if (nameIdx < 0 || hiddenIdx < 0) return@runCatching false
+                        while (cursor.moveToNext()) {
+                            val hidden = cursor.getInt(hiddenIdx)
+                            if (hidden == 1) continue // internal hidden column
+                            val name = cursor.getString(nameIdx)
+                            val type = if (typeIdx >= 0) cursor.getString(typeIdx).orEmpty().ifBlank { "ANY" } else "ANY"
+                            val notNull = notNullIdx >= 0 && cursor.getInt(notNullIdx) == 1
+                            val defaultVal = if (dfltIdx >= 0) cursor.getString(dfltIdx) else null
+                            val pk = pkIdx >= 0 && cursor.getInt(pkIdx) > 0
+                            val isAutoInc = pk && hasTableAutoInc && type.uppercase(Locale.ROOT).contains("INT")
+                            val isGen = (hidden == 2 || hidden == 3)
+                            cols.add(
+                                ColumnInfo(
+                                    name = name,
+                                    dataType = type,
+                                    nullable = !notNull,
+                                    isPrimaryKey = pk,
+                                    defaultValue = defaultVal,
+                                    foreignKeyRef = fkMap[name],
+                                    isAutoIncrement = isAutoInc,
+                                    isGenerated = isGen
+                                )
                             )
-                        )
+                        }
+                        cols.isNotEmpty()
+                    }
+                }.getOrDefault(false)
+
+                if (!usedXInfo) {
+                    database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val name = cursor.getString(1)
+                            val type = cursor.getString(2).ifBlank { "ANY" }
+                            val notNull = cursor.getInt(3) == 1
+                            val defaultVal = cursor.getString(4)
+                            val pk = cursor.getInt(5) > 0
+                            val isAutoInc = pk && hasTableAutoInc && type.uppercase(Locale.ROOT).contains("INT")
+                            cols.add(
+                                ColumnInfo(
+                                    name = name,
+                                    dataType = type,
+                                    nullable = !notNull,
+                                    isPrimaryKey = pk,
+                                    defaultValue = defaultVal,
+                                    foreignKeyRef = fkMap[name],
+                                    isAutoIncrement = isAutoInc,
+                                    isGenerated = name in generatedCols
+                                )
+                            )
+                        }
                     }
                 }
                 cols
@@ -421,25 +459,14 @@ class SqliteDatabaseSession(
                     var totalMatches = 0L
 
                     while (cursor.moveToNext()) {
-                        val row = ArrayList<String?>(cols.size)
-                        for (i in cols.indices) {
-                            val type = cursor.getType(i)
-                            if (type == Cursor.FIELD_TYPE_BLOB) {
-                                binaryCols.add(i)
-                            }
-                            if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
-                                colTypes[i] = when (type) {
-                                    Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
-                                    Cursor.FIELD_TYPE_FLOAT -> "REAL"
-                                    Cursor.FIELD_TYPE_STRING -> "TEXT"
-                                    Cursor.FIELD_TYPE_BLOB -> "BLOB"
-                                    else -> ""
-                                }
-                            }
-                            row.add(readCursorValue(cursor, i, type))
-                        }
                         val matches = searchIndices.any { idx ->
-                            val hay = row.getOrNull(idx)?.lowercase(Locale.getDefault()) ?: return@any false
+                            val type = cursor.getType(idx)
+                            if (type == Cursor.FIELD_TYPE_BLOB) {
+                                binaryCols.add(idx)
+                                return@any false
+                            }
+                            if (type == Cursor.FIELD_TYPE_NULL) return@any false
+                            val hay = readCursorValue(cursor, idx, type)?.lowercase(Locale.getDefault()) ?: return@any false
                             when (searchOperator) {
                                 SearchOperator.CONTAINS -> hay.contains(needle)
                                 SearchOperator.EQUALS -> hay == needle
@@ -448,6 +475,23 @@ class SqliteDatabaseSession(
                         }
                         if (matches) {
                             if (totalMatches >= offset && pageRows.size < limit) {
+                                val row = ArrayList<String?>(cols.size)
+                                for (i in cols.indices) {
+                                    val type = cursor.getType(i)
+                                    if (type == Cursor.FIELD_TYPE_BLOB) {
+                                        binaryCols.add(i)
+                                    }
+                                    if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
+                                        colTypes[i] = when (type) {
+                                            Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
+                                            Cursor.FIELD_TYPE_FLOAT -> "REAL"
+                                            Cursor.FIELD_TYPE_STRING -> "TEXT"
+                                            Cursor.FIELD_TYPE_BLOB -> "BLOB"
+                                            else -> ""
+                                        }
+                                    }
+                                    row.add(readCursorValue(cursor, i, type))
+                                }
                                 pageRows.add(row)
                             }
                             totalMatches++
@@ -546,11 +590,8 @@ class SqliteDatabaseSession(
             }
 
             val start = System.currentTimeMillis()
-            val upper = trimmed.uppercase(Locale.ROOT)
-            val returnsRows = upper.startsWith("SELECT") ||
-                upper.startsWith("PRAGMA") ||
-                upper.startsWith("WITH") ||
-                upper.startsWith("EXPLAIN")
+            val firstKw = DataImporter.firstSqlKeyword(trimmed, DatabaseType.SQLITE).orEmpty()
+            val returnsRows = firstKw in setOf("SELECT", "PRAGMA", "WITH", "EXPLAIN", "VALUES")
             val effectiveMaxRows = if (maxRows > 0) maxRows else sqlMaxRows
 
             if (returnsRows) {
@@ -610,10 +651,10 @@ class SqliteDatabaseSession(
             } else {
                 val stmt = database.compileStatement(trimmed)
                 val affected = try {
-                    if (upper.startsWith("INSERT")) {
-                        stmt.executeInsert()
-                        1
-                    } else if (upper.startsWith("UPDATE") || upper.startsWith("DELETE")) {
+                    if (firstKw == "INSERT") {
+                        val rowId = stmt.executeInsert()
+                        if (rowId == -1L) 0 else 1
+                    } else if (firstKw == "UPDATE" || firstKw == "DELETE") {
                         stmt.executeUpdateDelete()
                     } else {
                         stmt.execute()
@@ -798,43 +839,111 @@ class SqliteDatabaseSession(
         schema: String?,
         table: String,
         values: Map<String, String?>
+    ): Result<InsertResult> = insertRowReturningKeys(schema, table, values, emptyMap())
+
+    override suspend fun insertRowReturningKeys(
+        schema: String?,
+        table: String,
+        values: Map<String, String?>,
+        binaryValues: Map<String, ByteArray>
     ): Result<InsertResult> = withContext(Dispatchers.IO) {
         runCatching {
             val database = requireDb()
-            val cols = values.keys.toList()
-            val sql = if (cols.isEmpty()) {
+            val pkCols = mutableListOf<String>()
+            val allColNames = mutableSetOf<String>()
+            var singlePkIsInteger = false
+            runCatching {
+                database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { c ->
+                    var pkCount = 0
+                    var pkType = ""
+                    while (c.moveToNext()) {
+                        val name = c.getString(1)
+                        val type = c.getString(2).orEmpty().trim().uppercase(Locale.ROOT)
+                        allColNames.add(name.lowercase(Locale.ROOT))
+                        if (c.getInt(5) > 0) {
+                            pkCols.add(name)
+                            pkCount++
+                            pkType = type
+                        }
+                    }
+                    singlePkIsInteger = (pkCount == 1 && pkType == "INTEGER")
+                }
+            }
+            val isWithoutRowId = runCatching {
+                database.rawQuery(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    arrayOf(table)
+                ).use { c ->
+                    c.moveToFirst() && c.getString(0).orEmpty().uppercase(Locale.ROOT).contains("WITHOUT ROWID")
+                }
+            }.getOrDefault(false)
+            val hasShadowedRowId = "rowid" in allColNames
+
+            val allCols = (values.keys + binaryValues.keys).distinct()
+            val baseSql = if (allCols.isEmpty()) {
                 "INSERT INTO ${quote(table)} DEFAULT VALUES"
             } else {
-                val colList = cols.joinToString(", ") { quote(it) }
-                val placeholders = cols.joinToString(", ") { "?" }
+                val colList = allCols.joinToString(", ") { quote(it) }
+                val placeholders = allCols.joinToString(", ") { "?" }
                 "INSERT INTO ${quote(table)} ($colList) VALUES ($placeholders)"
             }
-            val stmt = database.compileStatement(sql)
+
+            // Prefer INSERT ... RETURNING <pkCols> when supported (SQLite 3.35+ / Android API 35+)
+            if (pkCols.isNotEmpty()) {
+                val returningSql = "$baseSql RETURNING ${pkCols.joinToString(", ") { quote(it) }}"
+                val args = Array<String?>(allCols.size) { idx ->
+                    val col = allCols[idx]
+                    if (col in binaryValues) return@Array null
+                    values[col]
+                }
+                if (binaryValues.isEmpty()) {
+                    val returningAttempt = runCatching {
+                        database.rawQuery(returningSql, args).use { c ->
+                            val returned = linkedMapOf<String, String?>()
+                            if (c.moveToFirst()) {
+                                pkCols.forEachIndexed { idx, pkName ->
+                                    returned[pkName] = if (c.isNull(idx)) null else c.getString(idx)
+                                }
+                                InsertResult(affectedRows = 1, generatedKeys = returned)
+                            } else {
+                                InsertResult(affectedRows = 0, generatedKeys = emptyMap())
+                            }
+                        }
+                    }
+                    if (returningAttempt.isSuccess) {
+                        return@runCatching returningAttempt.getOrThrow()
+                    }
+                }
+            }
+
+            // Fallback for older SQLite without RETURNING or with binary bindings
+            val stmt = database.compileStatement(baseSql)
             val rowId = try {
-                cols.forEachIndexed { idx, col ->
-                    val v = values[col]
-                    if (v == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, v)
+                allCols.forEachIndexed { idx, col ->
+                    when {
+                        col in binaryValues -> {
+                            val bytes = binaryValues[col]
+                            if (bytes == null) stmt.bindNull(idx + 1) else stmt.bindBlob(idx + 1, bytes)
+                        }
+                        values[col] == null -> stmt.bindNull(idx + 1)
+                        else -> stmt.bindString(idx + 1, values[col])
+                    }
                 }
                 stmt.executeInsert()
             } finally {
                 stmt.close()
             }
 
-            val pkCols = mutableListOf<String>()
-            runCatching {
-                database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { c ->
-                    while (c.moveToNext()) {
-                        if (c.getInt(5) > 0) {
-                            pkCols.add(c.getString(1))
-                        }
-                    }
-                }
+            if (rowId == -1L) {
+                return@runCatching InsertResult(affectedRows = 0, generatedKeys = emptyMap())
             }
 
             val generatedKeys = linkedMapOf<String, String?>()
-            if (rowId > 0L && pkCols.isNotEmpty()) {
-                val fetched = runCatching {
-                    val selectCols = pkCols.joinToString(", ") { quote(it) }
+            if (!isWithoutRowId && !hasShadowedRowId && pkCols.isNotEmpty() && singlePkIsInteger) {
+                generatedKeys[pkCols[0]] = rowId.toString()
+            } else if (!isWithoutRowId && !hasShadowedRowId && pkCols.isNotEmpty()) {
+                val selectCols = pkCols.joinToString(", ") { quote(it) }
+                runCatching {
                     database.rawQuery(
                         "SELECT $selectCols FROM ${quote(table)} WHERE rowid = ?",
                         arrayOf(rowId.toString())
@@ -843,16 +952,12 @@ class SqliteDatabaseSession(
                             pkCols.forEachIndexed { idx, pkName ->
                                 generatedKeys[pkName] = if (c.isNull(idx)) null else c.getString(idx)
                             }
-                            true
-                        } else false
+                        }
                     }
-                }.getOrDefault(false)
-                if (!fetched && pkCols.size == 1) {
-                    generatedKeys[pkCols[0]] = rowId.toString()
                 }
-            } else if (rowId > 0L) {
-                generatedKeys["rowid"] = rowId.toString()
             }
+            // Note: if rowid is shadowed or table is WITHOUT ROWID and RETURNING wasn't available,
+            // return emptyMap() rather than risking a wrong row lookup (#9).
             InsertResult(affectedRows = 1, generatedKeys = generatedKeys)
         }
     }

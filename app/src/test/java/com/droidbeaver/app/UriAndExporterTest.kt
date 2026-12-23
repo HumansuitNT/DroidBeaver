@@ -114,7 +114,7 @@ class UriAndExporterTest {
         assertTrue(csv.contains("id,имя,комментарий\n"))
         assertTrue("CR must be quoted", csv.contains("1,Иван,\"строка1\rстрока2\"\n"))
         assertTrue("Quotes and commas must be escaped", csv.contains("2,\"Мария, \"\"ООО\"\"\",обычный текст\n"))
-        assertTrue(csv.contains("3,Олег,\n"))
+        assertTrue(csv.contains("3,Олег,NULL\n"))
     }
 
     // ---- DataExporter.formatSingleRowAsInsert & formatResult ----

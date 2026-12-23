@@ -28,9 +28,30 @@ object DataExporter {
         ExportFormat.SQL -> toSqlInserts(result, tableName, dbType)
     }
 
+    private fun deduplicateColumnLabels(columns: List<String>): List<String> {
+        val reserved = columns.toSet()
+        val used = mutableSetOf<String>()
+        return columns.map { raw ->
+            val candidate = if (used.add(raw)) {
+                raw
+            } else {
+                var suffix = 2
+                var next = "${raw}_$suffix"
+                while (next in used || next in reserved) {
+                    suffix++
+                    next = "${raw}_$suffix"
+                }
+                used.add(next)
+                next
+            }
+            candidate
+        }
+    }
+
     fun formatSingleRowAsJson(columns: List<String>, row: List<String?>): String {
+        val uniqueCols = deduplicateColumnLabels(columns)
         val obj = JSONObject()
-        columns.forEachIndexed { i, col ->
+        uniqueCols.forEachIndexed { i, col ->
             obj.put(col, row.getOrNull(i) ?: JSONObject.NULL)
         }
         return obj.toString(2)
@@ -91,14 +112,22 @@ object DataExporter {
         sb.append(result.columns.joinToString(",") { escapeCsv(it) }).append("\n")
         result.rows.forEach { row ->
             sb.append(result.columns.indices.joinToString(",") { i ->
-                escapeCsv(row.getOrNull(i) ?: "")
+                val v = row.getOrNull(i)
+                if (v == null) "NULL" else escapeCsv(v)
             }).append("\n")
         }
         return sb.toString()
     }
 
     private fun escapeCsv(value: String): String {
-        return if (value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')) {
+        val needsQuotes = value.isEmpty() ||
+            value.isBlank() ||
+            value.equals("NULL", ignoreCase = true) ||
+            value.contains(',') ||
+            value.contains('"') ||
+            value.contains('\n') ||
+            value.contains('\r')
+        return if (needsQuotes) {
             "\"${value.replace("\"", "\"\"")}\""
         } else {
             value
@@ -106,10 +135,11 @@ object DataExporter {
     }
 
     private fun toJson(result: QueryResult): String {
+        val uniqueCols = deduplicateColumnLabels(result.columns)
         val arr = JSONArray()
         result.rows.forEach { row ->
             val obj = JSONObject()
-            result.columns.forEachIndexed { idx, col ->
+            uniqueCols.forEachIndexed { idx, col ->
                 obj.put(col, row.getOrNull(idx) ?: JSONObject.NULL)
             }
             arr.put(obj)

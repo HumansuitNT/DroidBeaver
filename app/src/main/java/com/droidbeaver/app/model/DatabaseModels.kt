@@ -126,7 +126,8 @@ data class ColumnInfo(
     val defaultValue: String? = null,
     val foreignKeyRef: String? = null,
     val isAutoIncrement: Boolean = false,
-    val isGenerated: Boolean = false
+    val isGenerated: Boolean = false,
+    val typeDetails: String = ""
 )
 
 data class IndexInfo(
@@ -157,12 +158,24 @@ data class QueryResult(
     val message: String? = null,
     val title: String = "Result",
     val truncated: Boolean = false,
-    val binaryColumnIndices: Set<Int> = emptySet()
+    val binaryColumnIndices: Set<Int> = emptySet(),
+    val rowBinaryValues: List<Map<Int, ByteArray>> = emptyList()
+)
+
+data class RedisKeyMeta(
+    val dbIndex: Int,
+    val key: String,
+    val keyType: String,
+    val member: String? = null,
+    val score: Double? = null,
+    val listIndex: Long? = null,
+    val pttlMs: Long = -1L
 )
 
 data class InsertResult(
     val affectedRows: Int,
-    val generatedKeys: Map<String, String?> = emptyMap()
+    val generatedKeys: Map<String, String?> = emptyMap(),
+    val redisKeyMeta: RedisKeyMeta? = null
 )
 
 data class QueryHistoryItem(
@@ -269,7 +282,9 @@ data class AuditLogEntry(
     val pkValues: Map<String, String?> = emptyMap(),
     val oldRowValues: Map<String, String?> = emptyMap(),
     val newValues: Map<String, String?> = emptyMap(),
-    val reverted: Boolean = false
+    val reverted: Boolean = false,
+    val redisKeyMeta: RedisKeyMeta? = null,
+    val oldBinaryValues: Map<String, ByteArray?> = emptyMap()
 )
 
 data class ServerProcessInfo(

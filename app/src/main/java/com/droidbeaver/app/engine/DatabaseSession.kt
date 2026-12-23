@@ -63,13 +63,31 @@ interface DatabaseSession {
         newValue: String?
     ): Result<Int>
 
+    val currentDbIndex: Int get() = 0
+
     suspend fun updateRow(
         schema: String?,
         table: String,
         primaryKeys: Map<String, String?>,
         updates: Map<String, String?>
+    ): Result<Int> = updateRow(
+        schema = schema,
+        table = table,
+        primaryKeys = primaryKeys,
+        updates = updates,
+        expectedValues = null,
+        binaryUpdates = emptyMap()
+    )
+
+    suspend fun updateRow(
+        schema: String?,
+        table: String,
+        primaryKeys: Map<String, String?>,
+        updates: Map<String, String?>,
+        expectedValues: Map<String, String?>? = null,
+        binaryUpdates: Map<String, ByteArray?> = emptyMap()
     ): Result<Int> = runCatching {
-        if (updates.isEmpty()) return@runCatching 0
+        if (updates.isEmpty() && binaryUpdates.isEmpty()) return@runCatching 0
         var lastAffected = 0
         var currentPk = primaryKeys
         for ((col, newVal) in updates) {
@@ -91,6 +109,13 @@ interface DatabaseSession {
         schema: String?,
         table: String,
         values: Map<String, String?>
+    ): Result<InsertResult> = insertRowReturningKeys(schema, table, values, emptyMap())
+
+    suspend fun insertRowReturningKeys(
+        schema: String?,
+        table: String,
+        values: Map<String, String?>,
+        binaryValues: Map<String, ByteArray> = emptyMap()
     ): Result<InsertResult> = insertRow(schema, table, values).map { affected ->
         InsertResult(affectedRows = affected)
     }
@@ -100,4 +125,11 @@ interface DatabaseSession {
         table: String,
         pkValues: Map<String, String?>
     ): Result<Int>
+
+    suspend fun deleteRow(
+        schema: String?,
+        table: String,
+        pkValues: Map<String, String?>,
+        expectedValues: Map<String, String?>?
+    ): Result<Int> = deleteRow(schema, table, pkValues)
 }

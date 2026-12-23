@@ -17,6 +17,10 @@ import com.droidbeaver.app.model.TableSizeInfo
 import com.droidbeaver.app.model.TableType
 import com.droidbeaver.app.model.TableUndoSafety
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.sql.Connection
@@ -32,9 +36,14 @@ class JdbcDatabaseSession(
     private val knownHostStore: KnownHostStore? = null
 ) : DatabaseSession {
 
+    companion object {
+        private const val MAX_BINARY_CELL_BYTES = 256 * 1024
+    }
+
     @Volatile
     private var connection: Connection? = null
-    private val connLock = Any()
+    private val connMutex = Mutex()
+    private val stateLock = Any()
     private val sshTunnel = SshTunnelManager(knownHostStore)
     @Volatile
     private var activeStatement: Statement? = null
@@ -164,7 +173,7 @@ class JdbcDatabaseSession(
         }
     }
 
-    private fun requireConnection(): Connection = synchronized(connLock) {
+    private fun requireConnection(): Connection = synchronized(stateLock) {
         val current = connection
         if (current != null && !current.isClosed) return current
         val opened = openNewConnection()
@@ -183,17 +192,22 @@ class JdbcDatabaseSession(
             msg.contains("No operations allowed after connection closed", ignoreCase = true)
     }
 
-    private fun closeConnectionLocked() {
+    private fun closeConnectionLocked() = synchronized(stateLock) {
         runCatching { connection?.close() }
         connection = null
         sshTunnel.closeTunnel()
     }
 
-    private fun <T> withReadRetry(block: (Connection) -> T): T = synchronized(connLock) {
+    private suspend fun <T> withReadRetry(block: (Connection) -> T): T = connMutex.withLock {
+        currentCoroutineContext().ensureActive()
+        if (Thread.currentThread().isInterrupted) {
+            throw InterruptedException("Операция отменена")
+        }
         try {
             block(requireConnection())
         } catch (e: Exception) {
             if (isNetworkDropError(e)) {
+                currentCoroutineContext().ensureActive()
                 closeConnectionLocked()
                 block(requireConnection())
             } else {
@@ -202,9 +216,18 @@ class JdbcDatabaseSession(
         }
     }
 
-    private fun <T> withWriteConnection(block: (Connection) -> T): T = synchronized(connLock) {
+    private suspend fun <T> withWriteConnection(block: (Connection) -> T): T = connMutex.withLock {
+        currentCoroutineContext().ensureActive()
+        if (Thread.currentThread().isInterrupted) {
+            throw InterruptedException("Операция отменена перед записью")
+        }
         try {
-            block(requireConnection())
+            val conn = requireConnection()
+            currentCoroutineContext().ensureActive()
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedException("Операция отменена перед записью")
+            }
+            block(conn)
         } catch (e: Exception) {
             if (isNetworkDropError(e)) {
                 closeConnectionLocked()
@@ -280,9 +303,9 @@ class JdbcDatabaseSession(
     }
 
     override fun disconnect() {
-        // Cancel any in-flight statement outside connLock so disconnect doesn't deadlock
+        // Cancel any in-flight statement outside stateLock so disconnect doesn't deadlock
         runCatching { activeStatement?.cancel() }
-        synchronized(connLock) {
+        synchronized(stateLock) {
             closeConnectionLocked()
         }
     }
@@ -532,10 +555,17 @@ class JdbcDatabaseSession(
                         val colName = rs.getString("COLUMN_NAME")
                         val typeName = rs.getString("TYPE_NAME") ?: "UNKNOWN"
                         val size = rs.getInt("COLUMN_SIZE")
-                        val displayType = if (size > 0 && typeName.uppercase() in setOf("VARCHAR", "CHAR", "CHARACTER VARYING")) {
-                            "$typeName($size)"
-                        } else {
-                            typeName
+                        val decimalDigits = runCatching { rs.getInt("DECIMAL_DIGITS") }.getOrDefault(0)
+                        val upperType = typeName.uppercase(Locale.ROOT)
+                        val displayType = when {
+                            size > 0 && upperType in setOf("NUMERIC", "DECIMAL", "NUMBER") -> {
+                                if (decimalDigits > 0) "$typeName($size,$decimalDigits)" else "$typeName($size)"
+                            }
+                            size > 0 && upperType in setOf(
+                                "VARCHAR", "CHAR", "CHARACTER VARYING", "CHARACTER",
+                                "NVARCHAR", "NCHAR", "VARBINARY", "BINARY"
+                            ) -> "$typeName($size)"
+                            else -> typeName
                         }
                         val nullable = rs.getInt("NULLABLE") != 0
                         val defVal = rs.getString("COLUMN_DEF")
@@ -552,7 +582,8 @@ class JdbcDatabaseSession(
                                 defaultValue = defVal,
                                 foreignKeyRef = fkMap[colName],
                                 isAutoIncrement = isAutoInc,
-                                isGenerated = isGen
+                                isGenerated = isGen,
+                                typeDetails = displayType
                             )
                         )
                     }
@@ -579,7 +610,8 @@ class JdbcDatabaseSession(
                                             defaultValue = defVal,
                                             foreignKeyRef = fkMap[field],
                                             isAutoIncrement = isAutoInc,
-                                            isGenerated = isGen
+                                            isGenerated = isGen,
+                                            typeDetails = type
                                         )
                                     )
                                 }
@@ -859,23 +891,46 @@ class JdbcDatabaseSession(
                     }.getOrNull()
                 } else null
 
-                val sb = if (config.type == DatabaseType.MSSQL) {
-                    val orderClause = if (!orderBy.isNullOrBlank()) {
-                        " ORDER BY ${quote(orderBy)} ${if (ascending) "ASC" else "DESC"}"
-                    } else {
-                        " ORDER BY (SELECT NULL)"
+                val effectiveOrderBy = if (!orderBy.isNullOrBlank()) {
+                    " ORDER BY ${quote(orderBy)} ${if (ascending) "ASC" else "DESC"}"
+                } else {
+                    val pkCols = mutableListOf<String>()
+                    runCatching {
+                        val meta = conn.metaData
+                        val catalog = when (config.type) {
+                            DatabaseType.POSTGRESQL -> null
+                            DatabaseType.MSSQL -> config.database.ifBlank { conn.catalog }
+                            else -> schema ?: conn.catalog
+                        }
+                        val schemaPattern = when (config.type) {
+                            DatabaseType.POSTGRESQL -> schema ?: "public"
+                            DatabaseType.MSSQL -> schema ?: "dbo"
+                            else -> null
+                        }
+                        meta.getPrimaryKeys(catalog, schemaPattern, table).use { rs ->
+                            while (rs.next()) {
+                                if (!matchesExactTable(rs, table, schemaPattern)) continue
+                                rs.getString("COLUMN_NAME")?.let { pkCols.add(it) }
+                            }
+                        }
                     }
+                    when {
+                        pkCols.isNotEmpty() -> " ORDER BY ${pkCols.joinToString(", ") { quote(it) }} ASC"
+                        config.type == DatabaseType.MSSQL -> " ORDER BY (SELECT NULL)"
+                        else -> ""
+                    }
+                }
+
+                val sb = if (config.type == DatabaseType.MSSQL) {
                     StringBuilder("SELECT * FROM $qualified")
                         .append(whereSql)
-                        .append(orderClause)
+                        .append(effectiveOrderBy)
                         .append(" OFFSET ").append(offset).append(" ROWS FETCH NEXT ").append(limit).append(" ROWS ONLY")
                 } else {
-                    StringBuilder("SELECT * FROM $qualified").append(whereSql).apply {
-                        if (!orderBy.isNullOrBlank()) {
-                            append(" ORDER BY ").append(quote(orderBy)).append(if (ascending) " ASC" else " DESC")
-                        }
-                        append(" LIMIT ").append(limit).append(" OFFSET ").append(offset)
-                    }
+                    StringBuilder("SELECT * FROM $qualified")
+                        .append(whereSql)
+                        .append(effectiveOrderBy)
+                        .append(" LIMIT ").append(limit).append(" OFFSET ").append(offset)
                 }
 
                 val start = System.currentTimeMillis()
@@ -907,13 +962,12 @@ class JdbcDatabaseSession(
                     message = "Пустой запрос"
                 )
             }
-            val isWrite = DataImporter.isWriteSql(trimmed)
+            val isWrite = DataImporter.isWriteSql(trimmed, config.type)
             if (config.readOnly && isWrite) {
                 throw SecurityException("Режим только для чтения (Read-Only): изменение данных (включая EXPLAIN ANALYZE) запрещено.")
             }
             val effectiveMaxRows = if (maxRows > 0) maxRows else sqlMaxRows
-            val runner: ((Connection) -> QueryResult) -> QueryResult = if (isWrite) ::withWriteConnection else ::withReadRetry
-            runner { conn ->
+            val block: (Connection) -> QueryResult = { conn ->
                 val start = System.currentTimeMillis()
                 conn.createStatement().use { st ->
                     activeOperationId = operationId
@@ -946,6 +1000,7 @@ class JdbcDatabaseSession(
                     }
                 }
             }
+            if (isWrite) withWriteConnection(block) else withReadRetry(block)
         }
     }
 
@@ -976,6 +1031,8 @@ class JdbcDatabaseSession(
         }
 
         val rows = mutableListOf<List<String?>>()
+        val rowBinaries = mutableListOf<Map<Int, ByteArray>>()
+        var anyBinary = false
         var truncated = false
         while (rs.next()) {
             if (maxRowsLimit != null && rows.size >= maxRowsLimit) {
@@ -983,6 +1040,7 @@ class JdbcDatabaseSession(
                 break
             }
             val row = ArrayList<String?>(colCount)
+            var binMap: MutableMap<Int, ByteArray>? = null
             for (i in 1..colCount) {
                 val value = runCatching {
                     val obj = rs.getObject(i)
@@ -990,11 +1048,23 @@ class JdbcDatabaseSession(
                         obj == null -> null
                         obj is ByteArray -> {
                             binaryCols.add(i - 1)
+                            if (obj.size <= MAX_BINARY_CELL_BYTES) {
+                                if (binMap == null) binMap = mutableMapOf()
+                                binMap!![i - 1] = obj
+                                anyBinary = true
+                            }
                             "<BLOB ${obj.size} bytes>"
                         }
                         obj is java.sql.Blob -> {
                             binaryCols.add(i - 1)
-                            "<BLOB ${obj.length()} bytes>"
+                            val blobLen = obj.length()
+                            if (blobLen in 0..MAX_BINARY_CELL_BYTES.toLong()) {
+                                val bytes = obj.getBytes(1L, blobLen.toInt())
+                                if (binMap == null) binMap = mutableMapOf()
+                                binMap!![i - 1] = bytes
+                                anyBinary = true
+                            }
+                            "<BLOB $blobLen bytes>"
                         }
                         else -> obj.toString()
                     }
@@ -1004,6 +1074,7 @@ class JdbcDatabaseSession(
                 row.add(value)
             }
             rows.add(row)
+            rowBinaries.add(binMap ?: emptyMap())
         }
         return QueryResult(
             columns = cols,
@@ -1014,7 +1085,8 @@ class JdbcDatabaseSession(
             isTabular = true,
             message = if (truncated) "Показаны первые ${rows.size} строк (усечено)" else "Найдено строк: ${rows.size}",
             truncated = truncated,
-            binaryColumnIndices = binaryCols.toSet()
+            binaryColumnIndices = binaryCols.toSet(),
+            rowBinaryValues = if (anyBinary) rowBinaries else emptyList()
         )
     }
 
@@ -1034,30 +1106,67 @@ class JdbcDatabaseSession(
                 withReadRetry { conn ->
                     val qCol = quote(column)
                     val qTbl = qualifiedTable(schema, table)
-                    val baseSql = "SELECT COUNT(*), COUNT($qCol), COUNT(DISTINCT $qCol), MIN($qCol), MAX($qCol) FROM $qTbl"
                     var total = 0L
                     var nonNull = 0L
                     var distinct = 0L
-                    var minV: String? = null
-                    var maxV: String? = null
                     conn.createStatement().use { st ->
-                        st.executeQuery(baseSql).use { rs ->
+                        st.executeQuery("SELECT COUNT(*), COUNT($qCol), COUNT(DISTINCT $qCol) FROM $qTbl").use { rs ->
                             if (rs.next()) {
                                 total = rs.getLong(1)
                                 nonNull = rs.getLong(2)
                                 distinct = rs.getLong(3)
-                                minV = rs.getObject(4)?.toString()
-                                maxV = rs.getObject(5)?.toString()
                             }
                         }
                     }
-                    val avgV = runCatching {
+
+                    val colTypeUpper = runCatching {
                         conn.createStatement().use { st ->
-                            st.executeQuery("SELECT AVG($qCol) FROM $qTbl").use { rs ->
-                                if (rs.next()) rs.getObject(1)?.toString() else null
+                            st.executeQuery("SELECT $qCol FROM $qTbl WHERE 1 = 0").use { rs ->
+                                rs.metaData.getColumnTypeName(1).orEmpty().uppercase(Locale.ROOT)
                             }
                         }
-                    }.getOrNull()
+                    }.getOrDefault("")
+
+                    val skipMinMax = colTypeUpper.contains("BOOL") ||
+                        colTypeUpper.contains("BLOB") ||
+                        colTypeUpper.contains("BYTEA") ||
+                        colTypeUpper.contains("BINARY") ||
+                        colTypeUpper.contains("IMAGE") ||
+                        colTypeUpper.contains("JSON") ||
+                        colTypeUpper.contains("XML")
+                    val isNumeric = colTypeUpper.contains("INT") ||
+                        colTypeUpper.contains("DECIMAL") ||
+                        colTypeUpper.contains("NUMERIC") ||
+                        colTypeUpper.contains("FLOAT") ||
+                        colTypeUpper.contains("DOUBLE") ||
+                        colTypeUpper.contains("REAL") ||
+                        colTypeUpper.contains("SERIAL") ||
+                        colTypeUpper.contains("NUMBER") ||
+                        colTypeUpper.contains("MONEY")
+
+                    var minV: String? = null
+                    var maxV: String? = null
+                    if (!skipMinMax) {
+                        runCatching {
+                            conn.createStatement().use { st ->
+                                st.executeQuery("SELECT MIN($qCol), MAX($qCol) FROM $qTbl").use { rs ->
+                                    if (rs.next()) {
+                                        minV = rs.getObject(1)?.toString()
+                                        maxV = rs.getObject(2)?.toString()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    val avgV = if (isNumeric) {
+                        runCatching {
+                            conn.createStatement().use { st ->
+                                st.executeQuery("SELECT AVG($qCol) FROM $qTbl").use { rs ->
+                                    if (rs.next()) rs.getObject(1)?.toString() else null
+                                }
+                            }
+                        }.getOrNull()
+                    } else null
                     ColumnStats(
                         columnName = column,
                         totalRows = total,
@@ -1230,44 +1339,95 @@ class JdbcDatabaseSession(
         newValue: String?
     ): Result<Int> = updateRow(schema, table, pkValues, mapOf(column to newValue))
 
+    private fun isBlobPlaceholder(value: String?): Boolean =
+        value != null && value.startsWith("<BLOB ") && value.endsWith(" bytes>")
+
     override suspend fun updateRow(
         schema: String?,
         table: String,
         primaryKeys: Map<String, String?>,
         updates: Map<String, String?>
+    ): Result<Int> = updateRow(
+        schema = schema,
+        table = table,
+        primaryKeys = primaryKeys,
+        updates = updates,
+        expectedValues = null,
+        binaryUpdates = emptyMap()
+    )
+
+    override suspend fun updateRow(
+        schema: String?,
+        table: String,
+        primaryKeys: Map<String, String?>,
+        updates: Map<String, String?>,
+        expectedValues: Map<String, String?>?,
+        binaryUpdates: Map<String, ByteArray?>
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            if (updates.isEmpty()) return@runCatching 0
+            if (updates.isEmpty() && binaryUpdates.isEmpty()) return@runCatching 0
             withWriteConnection { conn ->
-                val usableKeys = primaryKeys.filterValues { it == null || !it.startsWith("<BLOB ") }
-                require(usableKeys.isNotEmpty()) { "Невозможно обновить строку без первичного ключа" }
+                require(primaryKeys.isNotEmpty()) { "Невозможно обновить строку без первичного ключа" }
+                if (primaryKeys.values.any { isBlobPlaceholder(it) }) {
+                    error("Невозможно обновить строку: первичный ключ содержит бинарное значение без исходных байт")
+                }
 
                 val setParts = mutableListOf<String>()
                 val whereParts = mutableListOf<String>()
-                val args = mutableListOf<String?>()
+                val bindValues = mutableListOf<Any?>()
+                val bindIsBinary = mutableListOf<Boolean>()
 
                 updates.forEach { (col, v) ->
+                    if (col in binaryUpdates) return@forEach
                     setParts.add("${quote(col)} = ?")
-                    args.add(v)
+                    bindValues.add(v)
+                    bindIsBinary.add(false)
                 }
-                usableKeys.forEach { (k, v) ->
+                binaryUpdates.forEach { (col, bytes) ->
+                    setParts.add("${quote(col)} = ?")
+                    bindValues.add(bytes)
+                    bindIsBinary.add(true)
+                }
+                primaryKeys.forEach { (k, v) ->
                     if (v == null) {
                         whereParts.add("${quote(k)} IS NULL")
                     } else {
                         whereParts.add("${quote(k)} = ?")
-                        args.add(v)
+                        bindValues.add(v)
+                        bindIsBinary.add(false)
+                    }
+                }
+                // Optimistic concurrency checks (#8) in the SAME conditional UPDATE WHERE clause
+                expectedValues?.forEach { (col, expectedVal) ->
+                    if (col in primaryKeys) return@forEach
+                    if (isBlobPlaceholder(expectedVal)) return@forEach
+                    if (expectedVal == null) {
+                        whereParts.add("${quote(col)} IS NULL")
+                    } else {
+                        whereParts.add("${quote(col)} = ?")
+                        bindValues.add(expectedVal)
+                        bindIsBinary.add(false)
                     }
                 }
 
                 val sql = "UPDATE ${qualifiedTable(schema, table)} SET ${setParts.joinToString(", ")} WHERE ${whereParts.joinToString(" AND ")}"
                 executeSingleRowWrite(conn) {
                     conn.prepareStatement(sql).use { ps ->
-                        args.forEachIndexed { idx, value ->
-                            if (value == null) {
-                                runCatching { ps.setNull(idx + 1, Types.NULL) }
-                                    .onFailure { ps.setNull(idx + 1, Types.VARCHAR) }
-                            } else {
-                                ps.setString(idx + 1, value)
+                        bindValues.forEachIndexed { idx, value ->
+                            when {
+                                bindIsBinary[idx] -> {
+                                    val bytes = value as? ByteArray
+                                    if (bytes == null) {
+                                        ps.setNull(idx + 1, Types.BINARY)
+                                    } else {
+                                        ps.setBytes(idx + 1, bytes)
+                                    }
+                                }
+                                value == null -> {
+                                    runCatching { ps.setNull(idx + 1, Types.NULL) }
+                                        .onFailure { ps.setNull(idx + 1, Types.VARCHAR) }
+                                }
+                                else -> ps.setString(idx + 1, value as String)
                             }
                         }
                         ps.executeUpdate()
@@ -1281,25 +1441,32 @@ class JdbcDatabaseSession(
         schema: String?,
         table: String,
         values: Map<String, String?>
-    ): Result<Int> = insertRowReturningKeys(schema, table, values).map { it.affectedRows }
+    ): Result<Int> = insertRowReturningKeys(schema, table, values, emptyMap()).map { it.affectedRows }
 
     override suspend fun insertRowReturningKeys(
         schema: String?,
         table: String,
         values: Map<String, String?>
+    ): Result<InsertResult> = insertRowReturningKeys(schema, table, values, emptyMap())
+
+    override suspend fun insertRowReturningKeys(
+        schema: String?,
+        table: String,
+        values: Map<String, String?>,
+        binaryValues: Map<String, ByteArray>
     ): Result<InsertResult> = withContext(Dispatchers.IO) {
         runCatching {
             withWriteConnection { conn ->
-                val cols = values.keys.toList()
-                val sql = if (cols.isEmpty()) {
+                val allCols = (values.keys + binaryValues.keys).distinct()
+                val sql = if (allCols.isEmpty()) {
                     if (config.type == DatabaseType.MYSQL || config.type == DatabaseType.MARIADB) {
                         "INSERT INTO ${qualifiedTable(schema, table)} () VALUES ()"
                     } else {
                         "INSERT INTO ${qualifiedTable(schema, table)} DEFAULT VALUES"
                     }
                 } else {
-                    val colList = cols.joinToString(", ") { quote(it) }
-                    val placeholders = cols.joinToString(", ") { "?" }
+                    val colList = allCols.joinToString(", ") { quote(it) }
+                    val placeholders = allCols.joinToString(", ") { "?" }
                     "INSERT INTO ${qualifiedTable(schema, table)} ($colList) VALUES ($placeholders)"
                 }
 
@@ -1332,17 +1499,21 @@ class JdbcDatabaseSession(
                 }
 
                 ps.use { stmt ->
-                    cols.forEachIndexed { idx, col ->
-                        val v = values[col]
-                        if (v == null) {
-                            runCatching { stmt.setNull(idx + 1, Types.NULL) }
-                                .onFailure { stmt.setNull(idx + 1, Types.VARCHAR) }
-                        } else {
-                            stmt.setString(idx + 1, v)
+                    allCols.forEachIndexed { idx, col ->
+                        when {
+                            col in binaryValues -> stmt.setBytes(idx + 1, binaryValues[col])
+                            values[col] == null -> {
+                                runCatching { stmt.setNull(idx + 1, Types.NULL) }
+                                    .onFailure { stmt.setNull(idx + 1, Types.VARCHAR) }
+                            }
+                            else -> stmt.setString(idx + 1, values[col])
                         }
                     }
                     val affected = stmt.executeUpdate()
-                    val generated = linkedMapOf<String, String?>()
+                    if (affected == 0) {
+                        return@withWriteConnection InsertResult(affectedRows = 0, generatedKeys = emptyMap())
+                    }
+                    val rawGenerated = linkedMapOf<String, String?>()
                     runCatching {
                         stmt.generatedKeys?.use { rs ->
                             val rsMeta = rs.metaData
@@ -1352,11 +1523,32 @@ class JdbcDatabaseSession(
                                     val label = runCatching {
                                         rsMeta.getColumnLabel(i).ifBlank { rsMeta.getColumnName(i) }
                                     }.getOrDefault("key_$i")
-                                    generated[label] = rs.getObject(i)?.toString()
+                                    rawGenerated[label] = rs.getObject(i)?.toString()
                                 }
-                                if (pkCols.size == 1 && pkCols[0] !in generated && generated.size == 1) {
-                                    generated[pkCols[0]] = generated.values.first()
-                                }
+                            }
+                        }
+                    }
+                    // Map MariaDB's insert_id / driver-generated columns strictly to real PK columns (#12)
+                    val generated = linkedMapOf<String, String?>()
+                    if (pkCols.size == 1) {
+                        val pkName = pkCols[0]
+                        val mappedVal = rawGenerated[pkName]
+                            ?: rawGenerated["insert_id"]
+                            ?: rawGenerated["GENERATED_KEY"]
+                            ?: rawGenerated.values.firstOrNull()
+                        if (rawGenerated.isNotEmpty()) {
+                            generated[pkName] = mappedVal
+                        }
+                    } else if (pkCols.isNotEmpty()) {
+                        pkCols.forEach { pkName ->
+                            if (pkName in rawGenerated) {
+                                generated[pkName] = rawGenerated[pkName]
+                            }
+                        }
+                    } else {
+                        rawGenerated.forEach { (k, v) ->
+                            if (!k.equals("insert_id", ignoreCase = true)) {
+                                generated[k] = v
                             }
                         }
                     }
@@ -1370,19 +1562,39 @@ class JdbcDatabaseSession(
         schema: String?,
         table: String,
         pkValues: Map<String, String?>
+    ): Result<Int> = deleteRow(schema, table, pkValues, expectedValues = null)
+
+    override suspend fun deleteRow(
+        schema: String?,
+        table: String,
+        pkValues: Map<String, String?>,
+        expectedValues: Map<String, String?>?
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             withWriteConnection { conn ->
-                val usableKeys = pkValues.filterValues { it == null || !it.startsWith("<BLOB ") }
-                require(usableKeys.isNotEmpty()) { "Невозможно удалить строку без первичного ключа" }
+                require(pkValues.isNotEmpty()) { "Невозможно удалить строку без первичного ключа" }
+                if (pkValues.values.any { isBlobPlaceholder(it) }) {
+                    error("Невозможно удалить строку: первичный ключ содержит бинарное значение без исходных байт")
+                }
                 val whereParts = mutableListOf<String>()
                 val args = mutableListOf<String>()
-                usableKeys.forEach { (k, v) ->
+                pkValues.forEach { (k, v) ->
                     if (v == null) {
                         whereParts.add("${quote(k)} IS NULL")
                     } else {
                         whereParts.add("${quote(k)} = ?")
                         args.add(v)
+                    }
+                }
+                // Optimistic concurrency checks (#8) in the SAME conditional DELETE WHERE clause
+                expectedValues?.forEach { (col, expectedVal) ->
+                    if (col in pkValues) return@forEach
+                    if (isBlobPlaceholder(expectedVal)) return@forEach
+                    if (expectedVal == null) {
+                        whereParts.add("${quote(col)} IS NULL")
+                    } else {
+                        whereParts.add("${quote(col)} = ?")
+                        args.add(expectedVal)
                     }
                 }
                 val sql = "DELETE FROM ${qualifiedTable(schema, table)} WHERE ${whereParts.joinToString(" AND ")}"
