@@ -131,10 +131,16 @@ fun ConnectionsScreen(
                             inactiveTint = IdeColors.OnSurfaceMuted,
                             modifier = Modifier.hyperAnchor(securityAnchor)
                         )
+                        val settingsAnchor = rememberHyperAnchor()
                         HyperIconButton(
                             icon = Icons.Default.Settings,
                             contentDescription = str.settings,
-                            onClick = { viewModel.openSettings() }
+                            modifier = Modifier.hyperAnchor(settingsAnchor),
+                            onClick = {
+                                HyperScreenMorph.lastSourceBounds = settingsAnchor.boundsInRoot
+                                HyperScreenMorph.lastSourceColor = null
+                                viewModel.openSettings()
+                            }
                         )
                     }
                 }

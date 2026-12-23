@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -71,13 +72,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -85,13 +87,47 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.droidbeaver.app.ui.theme.IdeColors
 import kotlinx.coroutines.delay
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+/**
+ * Global finger position tracker (window coordinates) so buttons and DB cards feel a held finger
+ * gliding across or near them with subtle glass reflection and micro-tilt.
+ */
+object HyperGlobalPointer {
+    var positionInWindow by mutableStateOf(Offset.Unspecified)
+    var isDown by mutableStateOf(false)
+}
+
+/**
+ * Attach once on the root app container in MainActivity to broadcast held finger coordinates
+ * without ever consuming pointer events.
+ */
+fun Modifier.hyperPointerTracker(): Modifier = this.pointerInput(Unit) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        HyperGlobalPointer.positionInWindow = down.position
+        HyperGlobalPointer.isDown = true
+        try {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val active = event.changes.firstOrNull { it.pressed }
+                if (active == null) break
+                HyperGlobalPointer.positionInWindow = active.position
+            }
+        } finally {
+            HyperGlobalPointer.isDown = false
+            HyperGlobalPointer.positionInWindow = Offset.Unspecified
+        }
+    }
+}
 
 /**
  * HyperOS 4 tactile modifier:
  * - Captures exact finger press coordinates without blocking scroll or click handlers.
- * - Compresses with a bouncy spring on press and springs back with crisp overshoot on release.
- * - Applies directional 3D press tilt inward at the exact side/corner under the finger.
- * - Renders a subtle radial tactile spotlight centered at the finger's press coordinates.
+ * - Also reacts to a held finger gliding across or near the surface (subtle glass reflection + gentle tilt).
+ * - Hinges on the opposite side of the finger so the pressed side visibly caves inward.
+ * - Clips the 3D hardware layer strictly to [glowShape] so no sharp rectangular corners ever appear.
  */
 fun Modifier.hyperTactile(
     enabled: Boolean = true,
@@ -106,68 +142,142 @@ fun Modifier.hyperTactile(
 
     val density = LocalDensity.current
     val maxShiftPx = with(density) { maxShiftDp.toPx() }
+    val proximityRadiusPx = with(density) { 88.dp.toPx() }
 
-    var isPressed by remember { mutableStateOf(false) }
-    var normalizedX by remember { mutableFloatStateOf(0f) }
-    var normalizedY by remember { mutableFloatStateOf(0f) }
-    var pressOffset by remember { mutableStateOf(Offset.Unspecified) }
+    var isDirectPressed by remember { mutableStateOf(false) }
+    var directNormX by remember { mutableFloatStateOf(0f) }
+    var directNormY by remember { mutableFloatStateOf(0f) }
+    var directPressOffset by remember { mutableStateOf(Offset.Unspecified) }
+    var myBounds by remember { mutableStateOf<Rect?>(null) }
+
+    // Compute finger-glide hover/proximity influence when finger is held anywhere on screen
+    var glideIntensity = 0f
+    var glideNormX = 0f
+    var glideNormY = 0f
+    var glideLocalOffset = Offset.Unspecified
+
+    val globalPos = HyperGlobalPointer.positionInWindow
+    val bounds = myBounds
+    if (!isDirectPressed && HyperGlobalPointer.isDown && globalPos != Offset.Unspecified && bounds != null && bounds.width > 1f && bounds.height > 1f) {
+        val localX = globalPos.x - bounds.left
+        val localY = globalPos.y - bounds.top
+        val dxOutside = when {
+            globalPos.x < bounds.left -> bounds.left - globalPos.x
+            globalPos.x > bounds.right -> globalPos.x - bounds.right
+            else -> 0f
+        }
+        val dyOutside = when {
+            globalPos.y < bounds.top -> bounds.top - globalPos.y
+            globalPos.y > bounds.bottom -> globalPos.y - bounds.bottom
+            else -> 0f
+        }
+        val distOutside = hypot(dxOutside, dyOutside)
+        if (distOutside <= proximityRadiusPx) {
+            // 1.0 when finger is directly over the card/button, fading smoothly to 0 at proximityRadiusPx
+            val rawProximity = 1f - (distOutside / proximityRadiusPx)
+            glideIntensity = if (distOutside == 0f) 0.58f else (rawProximity * rawProximity * 0.32f)
+            glideNormX = (((localX / bounds.width) - 0.5f) * 2f).coerceIn(-1f, 1f)
+            glideNormY = (((localY / bounds.height) - 0.5f) * 2f).coerceIn(-1f, 1f)
+            glideLocalOffset = Offset(localX, localY)
+        }
+    }
+
+    val activeNormX = if (isDirectPressed) directNormX else glideNormX
+    val activeNormY = if (isDirectPressed) directNormY else glideNormY
+    val activeOffset = if (isDirectPressed) directPressOffset else glideLocalOffset
+
+    val targetScale = when {
+        isDirectPressed -> pressedScale
+        glideIntensity > 0.01f -> 1f - (1f - pressedScale) * (glideIntensity * 0.65f)
+        else -> 1f
+    }
+    val targetRotY = when {
+        isDirectPressed -> directNormX * maxTiltDeg
+        glideIntensity > 0.01f -> glideNormX * maxTiltDeg * glideIntensity * 0.7f
+        else -> 0f
+    }
+    val targetRotX = when {
+        isDirectPressed -> -directNormY * maxTiltDeg
+        glideIntensity > 0.01f -> -glideNormY * maxTiltDeg * glideIntensity * 0.7f
+        else -> 0f
+    }
+    val targetShiftX = when {
+        isDirectPressed -> directNormX * maxShiftPx
+        glideIntensity > 0.01f -> glideNormX * maxShiftPx * glideIntensity * 0.5f
+        else -> 0f
+    }
+    val targetShiftY = when {
+        isDirectPressed -> directNormY * maxShiftPx
+        glideIntensity > 0.01f -> glideNormY * maxShiftPx * glideIntensity * 0.5f
+        else -> 0f
+    }
+    val targetGlow = when {
+        isDirectPressed -> glowAlpha
+        glideIntensity > 0.01f -> (glowAlpha * 0.85f * glideIntensity).coerceAtLeast(0.02f)
+        else -> 0f
+    }
 
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) pressedScale else 1f,
+        targetValue = targetScale,
         animationSpec = spring(
-            dampingRatio = 0.40f,
+            dampingRatio = 0.42f,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "hyperScale"
     )
     val rotY by animateFloatAsState(
-        targetValue = if (isPressed) normalizedX * maxTiltDeg else 0f,
+        targetValue = targetRotY,
         animationSpec = spring(
-            dampingRatio = 0.46f,
+            dampingRatio = 0.48f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperRotY"
     )
     val rotX by animateFloatAsState(
-        targetValue = if (isPressed) -normalizedY * maxTiltDeg else 0f,
+        targetValue = targetRotX,
         animationSpec = spring(
-            dampingRatio = 0.46f,
+            dampingRatio = 0.48f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperRotX"
     )
     val shiftX by animateFloatAsState(
-        targetValue = if (isPressed) normalizedX * maxShiftPx else 0f,
+        targetValue = targetShiftX,
         animationSpec = spring(
-            dampingRatio = 0.50f,
+            dampingRatio = 0.52f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperShiftX"
     )
     val shiftY by animateFloatAsState(
-        targetValue = if (isPressed) normalizedY * maxShiftPx else 0f,
+        targetValue = targetShiftY,
         animationSpec = spring(
-            dampingRatio = 0.50f,
+            dampingRatio = 0.52f,
             stiffness = Spring.StiffnessMedium
         ),
         label = "hyperShiftY"
     )
     val animatedGlow by animateFloatAsState(
-        targetValue = if (isPressed) glowAlpha else 0f,
-        animationSpec = tween(durationMillis = if (isPressed) 85 else 210),
+        targetValue = targetGlow,
+        animationSpec = tween(durationMillis = if (targetGlow > 0f) 75 else 210),
         label = "hyperGlow"
     )
 
     this
+        .onGloballyPositioned { coords ->
+            if (coords.isAttached) {
+                myBounds = coords.boundsInWindow()
+            }
+        }
         .pointerInput(enabled) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 val w = size.width.coerceAtLeast(1).toFloat()
                 val h = size.height.coerceAtLeast(1).toFloat()
-                pressOffset = down.position
-                normalizedX = (((down.position.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                normalizedY = (((down.position.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                isPressed = true
+                directPressOffset = down.position
+                directNormX = (((down.position.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                directNormY = (((down.position.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                isDirectPressed = true
 
                 try {
                     while (true) {
@@ -180,20 +290,19 @@ fun Modifier.hyperTactile(
                             break
                         }
                         val pos = change.position
-                        pressOffset = pos
-                        normalizedX = (((pos.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                        normalizedY = (((pos.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                        directPressOffset = pos
+                        directNormX = (((pos.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                        directNormY = (((pos.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
                     }
                 } finally {
-                    isPressed = false
+                    isDirectPressed = false
                 }
             }
         }
         .graphicsLayer {
-            // Hinge on the opposite side of the finger so the pressed side visibly caves inward (HyperOS 4 style)
             transformOrigin = TransformOrigin(
-                pivotFractionX = (0.5f - normalizedX * 0.30f).coerceIn(0.15f, 0.85f),
-                pivotFractionY = (0.5f - normalizedY * 0.30f).coerceIn(0.15f, 0.85f)
+                pivotFractionX = (0.5f - activeNormX * 0.30f).coerceIn(0.15f, 0.85f),
+                pivotFractionY = (0.5f - activeNormY * 0.30f).coerceIn(0.15f, 0.85f)
             )
             scaleX = scale
             scaleY = scale
@@ -207,17 +316,18 @@ fun Modifier.hyperTactile(
         }
         .drawWithContent {
             drawContent()
-            if (animatedGlow > 0.005f && pressOffset != Offset.Unspecified) {
-                val radius = maxOf(size.width, size.height).coerceAtLeast(48f) * 0.72f
+            if (animatedGlow > 0.004f && activeOffset != Offset.Unspecified) {
+                val radius = maxOf(size.width, size.height).coerceAtLeast(56f) * 0.82f
                 val outline = glowShape.createOutline(size, layoutDirection, this)
                 drawOutline(
                     outline = outline,
                     brush = Brush.radialGradient(
                         colors = listOf(
                             glowColor.copy(alpha = animatedGlow),
+                            glowColor.copy(alpha = animatedGlow * 0.35f),
                             Color.Transparent
                         ),
-                        center = pressOffset,
+                        center = activeOffset,
                         radius = radius
                     )
                 )
@@ -544,7 +654,7 @@ fun HyperCard(
 }
 
 /**
- * Tracks a trigger button's screen bounds so dialogs and sheets can morph directly out of it.
+ * Tracks a trigger button's window bounds so dialogs, sheets, and screens morph directly out of it.
  */
 @Stable
 class HyperAnchorBounds {
@@ -557,20 +667,24 @@ fun rememberHyperAnchor(): HyperAnchorBounds = remember { HyperAnchorBounds() }
 fun Modifier.hyperAnchor(anchor: HyperAnchorBounds): Modifier =
     this.onGloballyPositioned { coords ->
         if (coords.isAttached) {
-            anchor.boundsInRoot = coords.boundsInRoot()
+            anchor.boundsInRoot = coords.boundsInWindow()
         }
     }
 
 /**
- * Shared registry for full-screen morph transitions (e.g., tapping a database card to morph into WorkspaceScreen).
+ * Shared registry for full-screen morph transitions (DB cards -> Workspace, Settings button -> Settings).
  */
 object HyperScreenMorph {
     var lastSourceBounds by mutableStateOf<Rect?>(null)
+    var lastSourceColor by mutableStateOf<Color?>(null)
 }
 
+private fun lerpFloat(start: Float, end: Float, fraction: Float): Float =
+    start + (end - start) * fraction
+
 /**
- * Wraps a destination screen so it morphs directly from [HyperScreenMorph.lastSourceBounds]
- * into full screen when [transitionKey] changes.
+ * Morphs a full-screen destination directly from [HyperScreenMorph.lastSourceBounds]'s exact
+ * button/card rectangle into full screen with zero squishing or layout splitting.
  */
 @Composable
 fun HyperScreenMorphReveal(
@@ -578,8 +692,10 @@ fun HyperScreenMorphReveal(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
+    val density = LocalDensity.current
     val sourceRect = remember(transitionKey) { HyperScreenMorph.lastSourceBounds }
-    var targetRect by remember { mutableStateOf<Rect?>(null) }
+    val sourceColor = remember(transitionKey) { HyperScreenMorph.lastSourceColor }
+    var rootBounds by remember { mutableStateOf<Rect?>(null) }
     var entered by remember(transitionKey) { mutableStateOf(false) }
 
     LaunchedEffect(transitionKey) {
@@ -590,66 +706,79 @@ fun HyperScreenMorphReveal(
     val progress by animateFloatAsState(
         targetValue = if (entered) 1f else 0f,
         animationSpec = spring(
-            dampingRatio = 0.82f,
+            dampingRatio = 0.85f,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "screenMorphProgress"
     )
 
     val p = progress.coerceIn(0f, 1f)
-    val startScaleX = if (sourceRect != null && targetRect != null && targetRect!!.width > 1f) {
-        (sourceRect.width / targetRect!!.width).coerceIn(0.18f, 1f)
-    } else 0.86f
-    val startScaleY = if (sourceRect != null && targetRect != null && targetRect!!.height > 1f) {
-        (sourceRect.height / targetRect!!.height).coerceIn(0.08f, 1f)
-    } else 0.86f
-    val startTx = if (sourceRect != null && targetRect != null) {
-        sourceRect.center.x - targetRect!!.center.x
-    } else 0f
-    val startTy = if (sourceRect != null && targetRect != null) {
-        sourceRect.center.y - targetRect!!.center.y
-    } else 40f
-
-    val currentScaleX = startScaleX + (1f - startScaleX) * p
-    val currentScaleY = startScaleY + (1f - startScaleY) * p
-    val currentTx = startTx * (1f - p)
-    val currentTy = startTy * (1f - p)
-    val cornerDp = (22f * (1f - p)).coerceAtLeast(0f).dp
-    val contentAlpha = ((p - 0.08f) / 0.92f).coerceIn(0f, 1f)
+    val rb = rootBounds
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .onGloballyPositioned { coords ->
                 if (coords.isAttached) {
-                    val b = coords.boundsInRoot()
-                    if (b.width > 0f && b.height > 0f) targetRect = b
+                    val b = coords.boundsInWindow()
+                    if (b.width > 0f && b.height > 0f) rootBounds = b
                 }
             }
-            .graphicsLayer {
-                if (p < 0.999f) {
-                    scaleX = currentScaleX
-                    scaleY = currentScaleY
-                    translationX = currentTx
-                    translationY = currentTy
-                    shape = RoundedCornerShape(cornerDp)
-                    clip = true
-                }
-            }
-            .background(IdeColors.Background)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { alpha = if (p >= 0.99f) 1f else contentAlpha }
-        ) {
-            content()
+        if (sourceRect != null && rb != null && p < 0.995f) {
+            val curLeft = lerpFloat(sourceRect.left - rb.left, 0f, p)
+            val curTop = lerpFloat(sourceRect.top - rb.top, 0f, p)
+            val curW = lerpFloat(sourceRect.width, rb.width, p).coerceAtLeast(1f)
+            val curH = lerpFloat(sourceRect.height, rb.height, p).coerceAtLeast(1f)
+            val cornerDp = (18f * (1f - p)).coerceAtLeast(0f).dp
+            val contentAlpha = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
+            val scrimAlpha = (0.36f * p).coerceIn(0f, 0.36f)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = scrimAlpha))
+            )
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(curLeft.roundToInt(), curTop.roundToInt()) }
+                    .size(
+                        width = with(density) { curW.toDp() },
+                        height = with(density) { curH.toDp() }
+                    )
+                    .clip(RoundedCornerShape(cornerDp))
+                    .background(IdeColors.Background)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = contentAlpha }
+                ) {
+                    content()
+                }
+                if (sourceColor != null && p < 0.35f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(sourceColor.copy(alpha = (1f - p / 0.35f).coerceIn(0f, 1f) * 0.45f))
+                    )
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(IdeColors.Background)
+            ) {
+                content()
+            }
         }
     }
 }
 
 /**
- * HyperOS 4 container-morph dialog that flows directly from [anchor]'s exact button rectangle into the dialog window.
+ * HyperOS 4 container-morph dialog that flows pixel-for-pixel out of [anchor]'s exact button rectangle.
  */
 @Composable
 fun HyperMorphDialog(
@@ -669,7 +798,7 @@ fun HyperMorphDialog(
             animateIn = true
         } else if (renderDialog) {
             animateIn = false
-            delay(210L)
+            delay(220L)
             renderDialog = false
         }
     }
@@ -685,7 +814,9 @@ fun HyperMorphDialog(
     ) {
         SecureDialogWindow(screenProtection)
 
-        var targetRect by remember { mutableStateOf<Rect?>(null) }
+        val density = LocalDensity.current
+        var rootBounds by remember { mutableStateOf<Rect?>(null) }
+        var targetBounds by remember { mutableStateOf<Rect?>(null) }
         var entered by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { entered = true }
         val active = animateIn && entered
@@ -693,91 +824,111 @@ fun HyperMorphDialog(
         val progress by animateFloatAsState(
             targetValue = if (active) 1f else 0f,
             animationSpec = spring(
-                dampingRatio = 0.80f,
+                dampingRatio = 0.84f,
                 stiffness = Spring.StiffnessMediumLow
             ),
             label = "morphDialogProgress"
         )
         val scrimAlpha by animateFloatAsState(
             targetValue = if (active) 0.56f else 0f,
-            animationSpec = tween(durationMillis = if (active) 210 else 160),
+            animationSpec = tween(durationMillis = if (active) 200 else 160),
             label = "morphDialogScrim"
         )
 
         val p = progress.coerceIn(0f, 1f)
         val anchorRect = anchor?.boundsInRoot
-        val startScaleX = if (anchorRect != null && targetRect != null && targetRect!!.width > 1f) {
-            (anchorRect.width / targetRect!!.width).coerceIn(0.10f, 1f)
-        } else 0.28f
-        val startScaleY = if (anchorRect != null && targetRect != null && targetRect!!.height > 1f) {
-            (anchorRect.height / targetRect!!.height).coerceIn(0.08f, 1f)
-        } else 0.24f
-        val startTx = if (anchorRect != null && targetRect != null) {
-            anchorRect.center.x - targetRect!!.center.x
-        } else 0f
-        val startTy = if (anchorRect != null && targetRect != null) {
-            anchorRect.center.y - targetRect!!.center.y
-        } else 0f
-
-        val currentScaleX = startScaleX + (1f - startScaleX) * p
-        val currentScaleY = startScaleY + (1f - startScaleY) * p
-        val currentTx = startTx * (1f - p)
-        val currentTy = startTy * (1f - p)
-        val cornerRadius = (14f + 8f * p).dp
-        val containerAlpha = (p / 0.14f).coerceIn(0f, 1f)
-        val contentAlpha = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
+        val rb = rootBounds
+        val tb = targetBounds
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) {
+                        val b = coords.boundsInWindow()
+                        if (b.width > 0f && b.height > 0f) rootBounds = b
+                    }
+                }
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismissRequest
                 )
-                .systemBarsPadding()
-                .imePadding()
-                .padding(horizontal = 16.dp, vertical = 20.dp),
-            contentAlignment = Alignment.Center
         ) {
+            // Invisible measurement slot to get exact centered dialog bounds
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = maxWidth)
-                    .onGloballyPositioned { coords ->
-                        if (coords.isAttached) {
-                            val b = coords.boundsInRoot()
-                            if (b.width > 0f && b.height > 0f) targetRect = b
-                        }
-                    }
+                    .fillMaxSize()
+                    .systemBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Surface(
-                    color = IdeColors.Surface,
-                    shape = RoundedCornerShape(cornerRadius),
-                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f)),
-                    shadowElevation = 18.dp,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .widthIn(max = maxWidth)
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) {
+                                val b = coords.boundsInWindow()
+                                if (b.width > 0f && b.height > 0f) targetBounds = b
+                            }
+                        }
+                        .graphicsLayer { alpha = if (anchorRect != null && rb != null && tb != null && p < 0.995f) 0f else if (anchorRect == null) p else 1f }
+                ) {
+                    Surface(
+                        color = IdeColors.Surface,
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f)),
+                        shadowElevation = 18.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {}
+                            )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            content = content
+                        )
+                    }
+                }
+            }
+
+            // Active morphing container interpolating exact pixel rect from anchor -> target
+            if (anchorRect != null && rb != null && tb != null && p < 0.995f) {
+                val curLeft = lerpFloat(anchorRect.left - rb.left, tb.left - rb.left, p)
+                val curTop = lerpFloat(anchorRect.top - rb.top, tb.top - rb.top, p)
+                val curW = lerpFloat(anchorRect.width, tb.width, p).coerceAtLeast(1f)
+                val curH = lerpFloat(anchorRect.height, tb.height, p).coerceAtLeast(1f)
+                val cornerDp = lerpFloat(14f, 22f, p).dp
+                val shellAlpha = (p / 0.12f).coerceIn(0f, 1f)
+                val innerAlpha = ((p - 0.18f) / 0.82f).coerceIn(0f, 1f)
+
+                Surface(
+                    color = IdeColors.Surface,
+                    shape = RoundedCornerShape(cornerDp),
+                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f * shellAlpha)),
+                    shadowElevation = (18f * p).dp,
+                    modifier = Modifier
+                        .offset { IntOffset(curLeft.roundToInt(), curTop.roundToInt()) }
+                        .size(
+                            width = with(density) { curW.toDp() },
+                            height = with(density) { curH.toDp() }
+                        )
                         .graphicsLayer {
-                            scaleX = currentScaleX
-                            scaleY = currentScaleY
-                            translationX = currentTx
-                            translationY = currentTy
-                            alpha = containerAlpha
-                            shape = RoundedCornerShape(cornerRadius)
+                            alpha = shellAlpha
+                            shape = RoundedCornerShape(cornerDp)
                             clip = true
                         }
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {}
-                        )
                 ) {
                     Column(
                         modifier = Modifier
                             .padding(18.dp)
-                            .graphicsLayer { alpha = contentAlpha },
+                            .graphicsLayer { alpha = innerAlpha },
                         content = content
                     )
                 }
@@ -787,7 +938,7 @@ fun HyperMorphDialog(
 }
 
 /**
- * HyperOS 4 expandable half-screen / full-screen morph sheet flowing directly from [anchor]'s exact rectangle.
+ * HyperOS 4 expandable half-screen / full-screen morph sheet flowing pixel-for-pixel from [anchor]'s rectangle.
  */
 @Composable
 fun HyperMorphSheet(
@@ -828,7 +979,9 @@ fun HyperMorphSheet(
     ) {
         SecureDialogWindow(screenProtection)
 
-        var targetRect by remember { mutableStateOf<Rect?>(null) }
+        val density = LocalDensity.current
+        var rootBounds by remember { mutableStateOf<Rect?>(null) }
+        var targetBounds by remember { mutableStateOf<Rect?>(null) }
         var entered by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { entered = true }
         val active = animateIn && entered
@@ -845,83 +998,65 @@ fun HyperMorphSheet(
         val progress by animateFloatAsState(
             targetValue = if (active) 1f else 0f,
             animationSpec = spring(
-                dampingRatio = 0.80f,
+                dampingRatio = 0.84f,
                 stiffness = Spring.StiffnessMediumLow
             ),
             label = "morphSheetProgress"
         )
         val scrimAlpha by animateFloatAsState(
             targetValue = if (active) 0.54f else 0f,
-            animationSpec = tween(durationMillis = if (active) 210 else 160),
+            animationSpec = tween(durationMillis = if (active) 200 else 160),
             label = "morphSheetScrim"
         )
 
         val p = progress.coerceIn(0f, 1f)
         val anchorRect = anchor?.boundsInRoot
-        val startScaleX = if (anchorRect != null && targetRect != null && targetRect!!.width > 1f) {
-            (anchorRect.width / targetRect!!.width).coerceIn(0.10f, 1f)
-        } else 0.92f
-        val startScaleY = if (anchorRect != null && targetRect != null && targetRect!!.height > 1f) {
-            (anchorRect.height / targetRect!!.height).coerceIn(0.06f, 1f)
-        } else 0.25f
-        val startTx = if (anchorRect != null && targetRect != null) {
-            anchorRect.center.x - targetRect!!.center.x
-        } else 0f
-        val startTy = if (anchorRect != null && targetRect != null) {
-            anchorRect.center.y - targetRect!!.center.y
-        } else 240f
-
-        val currentScaleX = startScaleX + (1f - startScaleX) * p
-        val currentScaleY = startScaleY + (1f - startScaleY) * p
-        val currentTx = startTx * (1f - p)
-        val currentTy = startTy * (1f - p)
-        val sheetShape = RoundedCornerShape(
-            topStart = 24.dp,
-            topEnd = 24.dp,
-            bottomStart = (18f * (1f - p)).dp,
-            bottomEnd = (18f * (1f - p)).dp
-        )
-        val containerAlpha = (p / 0.14f).coerceIn(0f, 1f)
-        val contentAlpha = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
+        val rb = rootBounds
+        val tb = targetBounds
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) {
+                        val b = coords.boundsInWindow()
+                        if (b.width > 0f && b.height > 0f) rootBounds = b
+                    }
+                }
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismissRequest
                 )
-                .statusBarsPadding(),
-            contentAlignment = Alignment.BottomCenter
         ) {
+            val isMorphing = anchorRect != null && rb != null && tb != null && p < 0.995f
+            val fallbackSlideY = if (anchorRect == null) (1f - p) * 260f else 0f
+
+            // Target bottom-sheet layout (also measures exact targetBounds)
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(animatedHeightFraction)
-                    .onGloballyPositioned { coords ->
-                        if (coords.isAttached) {
-                            val b = coords.boundsInRoot()
-                            if (b.width > 0f && b.height > 0f) targetRect = b
-                        }
-                    }
+                    .fillMaxSize()
+                    .statusBarsPadding(),
+                contentAlignment = Alignment.BottomCenter
             ) {
                 Surface(
                     color = IdeColors.Surface,
-                    shape = sheetShape,
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
                     border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.75f)),
                     shadowElevation = 22.dp,
                     modifier = Modifier
-                        .fillMaxSize()
+                        .fillMaxWidth()
+                        .fillMaxHeight(animatedHeightFraction)
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) {
+                                val b = coords.boundsInWindow()
+                                if (b.width > 0f && b.height > 0f) targetBounds = b
+                            }
+                        }
                         .graphicsLayer {
-                            scaleX = currentScaleX
-                            scaleY = currentScaleY
-                            translationX = currentTx
-                            translationY = currentTy
-                            alpha = containerAlpha
-                            shape = sheetShape
-                            clip = true
+                            translationY = fallbackSlideY
+                            alpha = if (isMorphing) 0f else if (anchorRect == null) p else 1f
                         }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -935,9 +1070,7 @@ fun HyperMorphSheet(
                             .navigationBarsPadding()
                             .imePadding()
                             .padding(horizontal = 16.dp, vertical = 10.dp)
-                            .graphicsLayer { alpha = contentAlpha }
                     ) {
-                        // Drag / expand pill handle
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1005,6 +1138,41 @@ fun HyperMorphSheet(
                             content = content
                         )
                     }
+                }
+            }
+
+            // Morphing shell expanding directly out of the tapped button's exact rectangle
+            if (isMorphing && anchorRect != null && rb != null && tb != null) {
+                val curLeft = lerpFloat(anchorRect.left - rb.left, tb.left - rb.left, p)
+                val curTop = lerpFloat(anchorRect.top - rb.top, tb.top - rb.top, p)
+                val curW = lerpFloat(anchorRect.width, tb.width, p).coerceAtLeast(1f)
+                val curH = lerpFloat(anchorRect.height, tb.height, p).coerceAtLeast(1f)
+                val sheetShape = RoundedCornerShape(
+                    topStart = lerpFloat(14f, 24f, p).dp,
+                    topEnd = lerpFloat(14f, 24f, p).dp,
+                    bottomStart = lerpFloat(14f, 0f, p).dp,
+                    bottomEnd = lerpFloat(14f, 0f, p).dp
+                )
+                val shellAlpha = (p / 0.12f).coerceIn(0f, 1f)
+
+                Surface(
+                    color = IdeColors.Surface,
+                    shape = sheetShape,
+                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.75f * shellAlpha)),
+                    shadowElevation = (20f * p).dp,
+                    modifier = Modifier
+                        .offset { IntOffset(curLeft.roundToInt(), curTop.roundToInt()) }
+                        .size(
+                            width = with(density) { curW.toDp() },
+                            height = with(density) { curH.toDp() }
+                        )
+                        .graphicsLayer {
+                            alpha = shellAlpha
+                            shape = sheetShape
+                            clip = true
+                        }
+                ) {
+                    Box(modifier = Modifier.fillMaxSize())
                 }
             }
         }

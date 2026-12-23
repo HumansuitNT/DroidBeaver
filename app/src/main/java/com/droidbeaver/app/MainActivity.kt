@@ -7,10 +7,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import com.droidbeaver.app.ui.components.HyperScreenMorphReveal
+import com.droidbeaver.app.ui.components.hyperPointerTracker
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -80,25 +84,31 @@ class MainActivity : FragmentActivity() {
             ) {
                 val str = L10n
 
-                when {
-                    state.isAppLocked -> LockScreen(
-                        expectedPin = state.settings.pinCode,
-                        onUnlocked = { vm.unlockApp() }
-                    )
-                    state.showSettingsScreen -> com.droidbeaver.app.ui.components.HyperScreenMorphReveal(
-                        transitionKey = "settings"
-                    ) {
-                        SettingsScreen(
-                            state = state,
-                            viewModel = vm,
-                            onClose = { vm.closeSettings() }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .hyperPointerTracker()
+                ) {
+                    when {
+                        state.isAppLocked -> LockScreen(
+                            expectedPin = state.settings.pinCode,
+                            onUnlocked = { vm.unlockApp() }
                         )
-                    }
-                    state.activeConnection == null -> ConnectionsScreen(state = state, viewModel = vm)
-                    else -> com.droidbeaver.app.ui.components.HyperScreenMorphReveal(
-                        transitionKey = state.activeConnection?.id
-                    ) {
-                        WorkspaceScreen(state = state, viewModel = vm)
+                        state.showSettingsScreen -> HyperScreenMorphReveal(
+                            transitionKey = "settings"
+                        ) {
+                            SettingsScreen(
+                                state = state,
+                                viewModel = vm,
+                                onClose = { vm.closeSettings() }
+                            )
+                        }
+                        state.activeConnection == null -> ConnectionsScreen(state = state, viewModel = vm)
+                        else -> HyperScreenMorphReveal(
+                            transitionKey = state.activeConnection?.id
+                        ) {
+                            WorkspaceScreen(state = state, viewModel = vm)
+                        }
                     }
                 }
 

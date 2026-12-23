@@ -219,10 +219,16 @@ fun WorkspaceScreen(
                                     )
                                 }
                             }
+                            val settingsAnchor = rememberHyperAnchor()
                             HyperIconButton(
                                 icon = Icons.Default.Settings,
                                 contentDescription = str.settings,
-                                onClick = { viewModel.openSettings() },
+                                modifier = Modifier.hyperAnchor(settingsAnchor),
+                                onClick = {
+                                    com.droidbeaver.app.ui.components.HyperScreenMorph.lastSourceBounds = settingsAnchor.boundsInRoot
+                                    com.droidbeaver.app.ui.components.HyperScreenMorph.lastSourceColor = null
+                                    viewModel.openSettings()
+                                },
                                 size = 36.dp
                             )
                         }
