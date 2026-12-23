@@ -110,6 +110,9 @@ object AppUpdater {
                 setRequestProperty("User-Agent", "DroidBeaver-Android/$CURRENT_VERSION")
             }
             try {
+                if (conn.responseCode == HttpURLConnection.HTTP_FORBIDDEN || conn.responseCode == 429) {
+                    return@runCatching checkForUpdateViaRedirect(currentVersion, lastKnownTag)
+                }
                 if (conn.responseCode !in 200..299) {
                     error("GitHub API HTTP ${conn.responseCode}")
                 }
@@ -168,6 +171,55 @@ object AppUpdater {
             } finally {
                 conn.disconnect()
             }
+        }
+    }
+
+    /**
+     * Fallback when api.github.com hits the 60 req/hr unauthenticated IP rate limit (HTTP 403/429).
+     * Resolves the redirect of https://github.com/<owner>/<repo>/releases/latest -> .../tag/<tag>.
+     */
+    private fun checkForUpdateViaRedirect(
+        currentVersion: String,
+        lastKnownTag: String
+    ): AppUpdateInfo? {
+        val latestPage = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/latest"
+        val conn = (URL(latestPage).openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+            instanceFollowRedirects = false
+            connectTimeout = 8000
+            readTimeout = 8000
+            setRequestProperty("User-Agent", "DroidBeaver-Android/$CURRENT_VERSION")
+        }
+        return try {
+            val code = conn.responseCode
+            val location = conn.getHeaderField("Location").orEmpty()
+            if (code !in 300..399 || location.isBlank()) {
+                error("GitHub API HTTP 403 (rate limit), fallback HTTP $code")
+            }
+            val tag = location.substringAfter("/releases/tag/", "").substringBefore('?').substringBefore('#').trim()
+            if (tag.isBlank()) {
+                error("GitHub API HTTP 403 (rate limit), cannot parse release tag")
+            }
+            val apkUrl = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/$tag/DroidBeaver-$tag.apk"
+            val sha256Url = "$apkUrl.sha256"
+            validateDownloadUrl(apkUrl)
+            validateDownloadUrl(sha256Url)
+            sha256UrlByApkUrl[apkUrl] = sha256Url
+
+            if (isNewerRelease(tag, currentVersion, "", lastKnownTag)) {
+                AppUpdateInfo(
+                    tagName = tag,
+                    releaseName = "DroidBeaver Pro $tag",
+                    body = "",
+                    apkDownloadUrl = apkUrl,
+                    publishedAt = "",
+                    sha256DownloadUrl = sha256Url
+                )
+            } else {
+                null
+            }
+        } finally {
+            conn.disconnect()
         }
     }
 
