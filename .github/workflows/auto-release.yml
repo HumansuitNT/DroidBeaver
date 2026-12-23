@@ -25,7 +25,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.8'
 
       - name: Decode Release Keystore
         env:
@@ -39,19 +39,22 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          V_NAME="5.0.0-build.${GITHUB_RUN_NUMBER}"
-          V_CODE=$((20 + GITHUB_RUN_NUMBER))
-          gradle assembleRelease -PappVersionName="${V_NAME}" -PappVersionCode="${V_CODE}" --no-daemon
+          V_NAME="5.1.0-build.${GITHUB_RUN_NUMBER}"
+          V_CODE=$((21 + GITHUB_RUN_NUMBER))
+          gradle assembleGithubRelease -PappVersionName="${V_NAME}" -PappVersionCode="${V_CODE}" --no-daemon
 
-      - name: Prepare Versioned APK
+      - name: Prepare Versioned APK & SHA-256
         id: meta
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
-          TAG="v5.0.0-build.${GITHUB_RUN_NUMBER}"
+          TAG="v5.1.0-build.${GITHUB_RUN_NUMBER}"
           APK_NAME="DroidBeaver-${TAG}.apk"
-          cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
+          SHA_NAME="${APK_NAME}.sha256"
+          cp app/build/outputs/apk/github/release/app-github-release.apk "${APK_NAME}"
+          sha256sum "${APK_NAME}" > "${SHA_NAME}"
           echo "tag=${TAG}" >> $GITHUB_OUTPUT
           echo "apk=${APK_NAME}" >> $GITHUB_OUTPUT
+          echo "sha_file=${SHA_NAME}" >> $GITHUB_OUTPUT
           echo "sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
 
       - name: Publish GitHub Release
@@ -61,6 +64,8 @@ jobs:
           name: "DroidBeaver Pro ${{ steps.meta.outputs.tag }}"
           body: |
             Automatic build from commit `${{ steps.meta.outputs.sha }}`.
-            Installed DroidBeaver apps will automatically detect this release and offer a 1-tap update.
-          files: ${{ steps.meta.outputs.apk }}
+            Installed DroidBeaver apps will automatically detect this release and offer a 1-tap update (verified with SHA-256 and signing certificate).
+          files: |
+            ${{ steps.meta.outputs.apk }}
+            ${{ steps.meta.outputs.sha_file }}
           make_latest: true

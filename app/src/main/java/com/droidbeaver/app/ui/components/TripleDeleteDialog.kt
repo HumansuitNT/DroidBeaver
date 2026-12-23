@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.model.DeleteConfirmMode
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.theme.IdeColors
 
 @Composable
@@ -32,6 +33,7 @@ fun TripleConfirmDeleteDialog(
     onConfirmFinal: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val str = L10n
     if (confirmMode == DeleteConfirmMode.OFF && allowSkipForLocal) {
         LaunchedEffect(Unit) { onConfirmFinal() }
         return
@@ -43,23 +45,23 @@ fun TripleConfirmDeleteDialog(
     val isFinal = step >= totalSteps
     val stepTitle = when {
         totalSteps == 1 -> title
-        step == 1 -> "$title (Шаг 1 из 3)"
-        step == 2 -> "Подтвердите удаление (Шаг 2 из 3)"
-        else -> "ПОСЛЕДНЕЕ ПРЕДУПРЕЖДЕНИЕ (Шаг 3 из 3)"
+        step == 1 -> "$title ${str.deleteStep1Suffix}"
+        step == 2 -> str.deleteStep2Title
+        else -> str.deleteStep3Title
     }
 
     val stepText = when {
         totalSteps == 1 -> description
         step == 1 -> description
-        step == 2 -> "Вы уверены? Это действие нельзя отменить.\n\n$description"
-        else -> "Нажмите «Удалить навсегда», чтобы окончательно выполнить удаление."
+        step == 2 -> "${str.deleteStep2Prefix}\n\n$description"
+        else -> str.deleteStep3Text
     }
 
     val confirmLabel = when {
-        totalSteps == 1 -> "Удалить"
-        step == 1 -> "Да, продолжить (1/3)"
-        step == 2 -> "Точно удалить (2/3)"
-        else -> "Удалить навсегда (3/3)"
+        totalSteps == 1 -> str.delete
+        step == 1 -> str.deleteBtn1
+        step == 2 -> str.deleteBtn2
+        else -> str.deleteBtn3
     }
 
     AlertDialog(
@@ -99,7 +101,7 @@ fun TripleConfirmDeleteDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Отмена") }
+            TextButton(onClick = onDismiss) { Text(str.cancel) }
         }
     )
 }

@@ -98,12 +98,11 @@ object IdeColors {
     val NullText: Color @Composable get() = LocalIdePalette.current.nullText
     val EditorBg: Color @Composable get() = LocalIdePalette.current.editorBg
 
-    val SqlKeyword = Color(0xFFCF8E6D)
-    val SqlFunction = Color(0xFF56A8F5)
-    val SqlString = Color(0xFF6AAB73)
-    val SqlNumber = Color(0xFF2AACB8)
-    val SqlComment = Color(0xFF7A7E85)
-    val OnSurfaceStatic = Color(0xFFDFE1E5)
+    val SqlKeyword: Color @Composable get() = LocalIdePalette.current.sqlKeyword
+    val SqlFunction: Color @Composable get() = LocalIdePalette.current.sqlFunction
+    val SqlString: Color @Composable get() = LocalIdePalette.current.sqlString
+    val SqlNumber: Color @Composable get() = LocalIdePalette.current.sqlNumber
+    val SqlComment: Color @Composable get() = LocalIdePalette.current.sqlComment
 }
 
 @Composable

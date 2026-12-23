@@ -12,6 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -20,12 +21,16 @@ import javax.crypto.spec.SecretKeySpec
 
 object BackupManager {
 
-    private const val MAGIC = "DROIDBEAVER_BACKUP_V1:"
+    private const val MAGIC_V1 = "DROIDBEAVER_BACKUP_V1:"
+    private const val MAGIC_V2 = "DROIDBEAVER_BACKUP_V2:"
+    private const val PBKDF2_ITERATIONS_V1 = 65_536
+    private const val PBKDF2_ITERATIONS_V2 = 210_000
 
-    private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {
+    private fun deriveKey(password: String, salt: ByteArray, iterations: Int): SecretKeySpec {
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val spec = PBEKeySpec(password.toCharArray(), salt, 65536, 256)
+        val spec = PBEKeySpec(password.toCharArray(), salt, iterations, 256)
         val encoded = factory.generateSecret(spec).encoded
+        spec.clearPassword()
         return SecretKeySpec(encoded, "AES")
     }
 
@@ -79,23 +84,31 @@ object BackupManager {
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, deriveKey(masterPassword, salt), GCMParameterSpec(128, iv))
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            deriveKey(masterPassword, salt, PBKDF2_ITERATIONS_V2),
+            GCMParameterSpec(128, iv)
+        )
         val encrypted = cipher.doFinal(root.toString().toByteArray(Charsets.UTF_8))
 
         val combined = ByteArray(salt.size + iv.size + encrypted.size)
         System.arraycopy(salt, 0, combined, 0, salt.size)
         System.arraycopy(iv, 0, combined, salt.size, iv.size)
         System.arraycopy(encrypted, 0, combined, salt.size + iv.size, encrypted.size)
-        return MAGIC + Base64.encodeToString(combined, Base64.NO_WRAP)
+        return MAGIC_V2 + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
     fun decryptBackup(
         encryptedContent: String,
         masterPassword: String
     ): Result<Pair<List<ConnectionConfig>, List<SavedScript>>> = runCatching {
-        val trimmed = encryptedContent.trim()
-        require(trimmed.startsWith(MAGIC)) { "Неверный формат файла бэкапа DroidBeaver" }
-        val raw = Base64.decode(trimmed.removePrefix(MAGIC), Base64.NO_WRAP)
+        val trimmed = encryptedContent.trim().removePrefix("\uFEFF")
+        val (payload, iterations) = when {
+            trimmed.startsWith(MAGIC_V2) -> trimmed.removePrefix(MAGIC_V2) to PBKDF2_ITERATIONS_V2
+            trimmed.startsWith(MAGIC_V1) -> trimmed.removePrefix(MAGIC_V1) to PBKDF2_ITERATIONS_V1
+            else -> throw IllegalArgumentException("Неверный формат файла бэкапа DroidBeaver")
+        }
+        val raw = Base64.decode(payload, Base64.NO_WRAP)
         require(raw.size > 28) { "Повреждённый файл бэкапа" }
 
         val salt = raw.copyOfRange(0, 16)
@@ -103,8 +116,16 @@ object BackupManager {
         val ciphertext = raw.copyOfRange(28, raw.size)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, deriveKey(masterPassword, salt), GCMParameterSpec(128, iv))
-        val plain = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            deriveKey(masterPassword, salt, iterations),
+            GCMParameterSpec(128, iv)
+        )
+        val plain = try {
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (e: AEADBadTagException) {
+            throw IllegalArgumentException("Неверный пароль / Wrong password", e)
+        }
         val root = JSONObject(plain)
 
         val conns = mutableListOf<ConnectionConfig>()
@@ -152,9 +173,18 @@ object BackupManager {
         conns to scripts
     }
 
+    fun cleanupOldBackupFiles(context: Context) {
+        val dir = File(context.cacheDir, "exports")
+        if (!dir.exists()) return
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".dbb", ignoreCase = true) }?.forEach { file ->
+            runCatching { file.delete() }
+        }
+    }
+
     fun shareEncryptedBackup(context: Context, encryptedText: String): Result<Unit> = runCatching {
         val dir = File(context.cacheDir, "exports")
         if (!dir.exists()) dir.mkdirs()
+        cleanupOldBackupFiles(context)
         val file = File(dir, "droidbeaver_backup_${System.currentTimeMillis()}.dbb")
         file.writeText(encryptedText, Charsets.UTF_8)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

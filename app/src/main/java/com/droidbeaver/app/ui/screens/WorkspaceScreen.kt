@@ -41,7 +41,9 @@ import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.OpenWorkspaceTab
 import com.droidbeaver.app.ui.WorkspaceTab
+import com.droidbeaver.app.ui.components.SshHostKeyPromptDialog
 import com.droidbeaver.app.ui.theme.IdeColors
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -55,12 +57,29 @@ fun WorkspaceScreen(
     val active = state.activeConnection ?: return
     val str = L10n
     var showAuditDialog by remember { mutableStateOf(false) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
+
+    // Auto-dismiss snackbar after 4 seconds
+    LaunchedEffect(state.statusBanner) {
+        if (state.statusBanner != null) {
+            delay(4000L)
+            viewModel.clearBanner()
+        }
+    }
 
     BackHandler(enabled = true) {
         when (state.currentTab) {
             WorkspaceTab.DATA, WorkspaceTab.SQL, WorkspaceTab.ER_DIAGRAM, WorkspaceTab.MONITOR ->
                 viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR)
-            WorkspaceTab.NAVIGATOR -> viewModel.disconnect()
+            WorkspaceTab.NAVIGATOR -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs <= 2500L) {
+                    viewModel.disconnect()
+                } else {
+                    lastBackPressMs = now
+                    viewModel.showBanner(str.backPressAgainToDisconnect)
+                }
+            }
         }
     }
 
@@ -86,7 +105,7 @@ fun WorkspaceScreen(
                     ) {
                         val parts = buildList {
                             if (active.envTag != EnvironmentTag.NONE) add(active.envTag.label)
-                            if (active.readOnly) add("READ-ONLY (ТОЛЬКО ЧТЕНИЕ)")
+                            if (active.readOnly) add(str.readOnlyBanner)
                         }
                         Text(
                             text = parts.joinToString(" • "),
@@ -112,7 +131,7 @@ fun WorkspaceScreen(
                         IconButton(onClick = { viewModel.disconnect() }) {
                             Icon(
                                 Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Отключиться",
+                                contentDescription = str.disconnect,
                                 tint = IdeColors.OnSurface
                             )
                         }
@@ -149,20 +168,36 @@ fun WorkspaceScreen(
                             IconButton(onClick = { viewModel.undoLastAction() }) {
                                 Icon(
                                     Icons.AutoMirrored.Filled.Undo,
-                                    contentDescription = "Откатить последнее действие",
+                                    contentDescription = str.undo,
                                     tint = IdeColors.Warning
                                 )
                             }
                         }
                         IconButton(onClick = { showAuditDialog = true }) {
-                            Icon(
-                                Icons.Default.History,
-                                contentDescription = "Аудит-журнал и откат",
-                                tint = if (state.auditLog.isNotEmpty()) IdeColors.Primary else IdeColors.OnSurfaceMuted
-                            )
+                            BadgedBox(
+                                badge = {
+                                    if (state.auditLog.isNotEmpty()) {
+                                        Badge(
+                                            containerColor = IdeColors.Primary,
+                                            contentColor = Color.White
+                                        ) {
+                                            Text(
+                                                text = if (state.auditLog.size > 99) "99+" else state.auditLog.size.toString(),
+                                                fontSize = 9.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    Icons.Default.History,
+                                    contentDescription = str.auditLogTitle,
+                                    tint = if (state.auditLog.isNotEmpty()) IdeColors.Primary else IdeColors.OnSurfaceMuted
+                                )
+                            }
                         }
                         IconButton(onClick = { viewModel.openSettings() }) {
-                            Icon(Icons.Default.Settings, contentDescription = "Настройки", tint = IdeColors.OnSurface)
+                            Icon(Icons.Default.Settings, contentDescription = str.settings, tint = IdeColors.OnSurface)
                         }
                     }
                 )
@@ -223,7 +258,7 @@ fun WorkspaceScreen(
                                 Spacer(Modifier.width(4.dp))
                                 Icon(
                                     imageVector = Icons.Default.Close,
-                                    contentDescription = "Закрыть вкладку",
+                                    contentDescription = str.close,
                                     tint = IdeColors.OnSurfaceMuted,
                                     modifier = Modifier
                                         .size(15.dp)
@@ -243,7 +278,7 @@ fun WorkspaceScreen(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.Add, contentDescription = "Новая SQL вкладка", tint = IdeColors.Success, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.Add, contentDescription = str.openNewSqlTab, tint = IdeColors.Success, modifier = Modifier.size(14.dp))
                                 Text("SQL", fontSize = 11.sp, color = IdeColors.OnSurface)
                             }
                         }
@@ -304,6 +339,7 @@ fun WorkspaceScreen(
             }
 
             state.statusBanner?.let { banner ->
+                val undoId = state.bannerUndoEntryId
                 Snackbar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -312,13 +348,13 @@ fun WorkspaceScreen(
                     contentColor = IdeColors.OnSurface,
                     action = {
                         Row {
-                            if (state.hasUndoableAction && banner.contains("↩")) {
-                                TextButton(onClick = { viewModel.undoLastAction() }) {
-                                    Text("Откатить", color = IdeColors.Warning)
+                            if (undoId != null) {
+                                TextButton(onClick = { viewModel.undoAuditEntry(undoId) }) {
+                                    Text(str.undo, color = IdeColors.Warning)
                                 }
                             }
                             TextButton(onClick = { viewModel.clearBanner() }) {
-                                Text("OK", color = IdeColors.Primary)
+                                Text(str.ok, color = IdeColors.Primary)
                             }
                         }
                     }
@@ -335,10 +371,10 @@ fun WorkspaceScreen(
         AlertDialog(
             onDismissRequest = { showAuditDialog = false },
             containerColor = IdeColors.Surface,
-            title = { Text("Аудит-журнал и откат (${state.auditLog.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+            title = { Text("${str.auditLogTitle} (${state.auditLog.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
             text = {
                 if (state.auditLog.isEmpty()) {
-                    Text("Изменений в этой сессии пока не было.", color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
+                    Text(str.auditEmpty, color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
                 } else {
                     LazyColumn(
                         modifier = Modifier
@@ -377,7 +413,7 @@ fun WorkspaceScreen(
                                                 fontSize = 10.sp
                                             )
                                             if (entry.reverted) {
-                                                Text("ОТКАЧЕНО", color = IdeColors.Success, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                Text(str.reverted, color = IdeColors.Success, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                             }
                                         }
                                         Spacer(Modifier.height(2.dp))
@@ -390,7 +426,7 @@ fun WorkspaceScreen(
                                     }
                                     if (!entry.reverted) {
                                         TextButton(onClick = { viewModel.undoAuditEntry(entry.id) }) {
-                                            Text("Откатить", color = IdeColors.Warning, fontSize = 12.sp)
+                                            Text(str.undo, color = IdeColors.Warning, fontSize = 12.sp)
                                         }
                                     }
                                 }
@@ -400,8 +436,17 @@ fun WorkspaceScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showAuditDialog = false }) { Text("Закрыть") }
+                TextButton(onClick = { showAuditDialog = false }) { Text(str.close) }
             }
+        )
+    }
+
+    state.pendingSshHostKeyPrompt?.let { prompt ->
+        SshHostKeyPromptDialog(
+            prompt = prompt,
+            screenProtection = state.settings.screenProtection,
+            onAccept = { viewModel.acceptSshHostKey() },
+            onDismiss = { viewModel.dismissSshHostKeyPrompt() }
         )
     }
 }

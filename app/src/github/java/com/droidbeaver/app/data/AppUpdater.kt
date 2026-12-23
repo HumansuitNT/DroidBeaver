@@ -1,0 +1,346 @@
+package com.droidbeaver.app.data
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.Signature
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import com.droidbeaver.app.model.AppUpdateInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+object AppUpdater {
+    const val REPO_OWNER = "HumansuitNT"
+    const val REPO_NAME = "DroidBeaver"
+    const val CURRENT_VERSION = "5.1.0"
+    const val isSelfUpdateSupported = true
+    private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
+
+    private val ALLOWED_DOWNLOAD_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+
+    private val sha256UrlByApkUrl = ConcurrentHashMap<String, String>()
+
+    fun getInstalledVersionName(context: Context): String {
+        return runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: CURRENT_VERSION
+        }.getOrDefault(CURRENT_VERSION)
+    }
+
+    fun canRequestPackageInstalls(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    fun openUnknownAppSourcesSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    internal fun validateDownloadUrl(rawUrl: String): URL {
+        val url = URL(rawUrl)
+        require(url.protocol.equals("https", ignoreCase = true)) {
+            "Разрешены только HTTPS-ссылки для обновлений"
+        }
+        val host = url.host.lowercase()
+        require(host in ALLOWED_DOWNLOAD_HOSTS) {
+            "Недоверенный хост загрузки обновления: $host"
+        }
+        return url
+    }
+
+    private fun openValidatedConnection(rawUrl: String, connectTimeoutMs: Int, readTimeoutMs: Int): HttpURLConnection {
+        var currentUrl = rawUrl
+        for (hop in 0 until 5) {
+            val validated = validateDownloadUrl(currentUrl)
+            val conn = (validated.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                setRequestProperty("User-Agent", "DroidBeaver-Android/$CURRENT_VERSION")
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                require(!location.isNullOrBlank()) { "Пустой redirect при загрузке обновления" }
+                currentUrl = URL(validated, location).toString()
+                continue
+            }
+            return conn
+        }
+        error("Слишком много перенаправлений при загрузке обновления")
+    }
+
+    suspend fun checkForUpdate(
+        context: Context? = null,
+        lastKnownTag: String = ""
+    ): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
+        val currentVersion = context?.let { getInstalledVersionName(it) } ?: CURRENT_VERSION
+        runCatching {
+            val conn = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "DroidBeaver-Android/$CURRENT_VERSION")
+            }
+            try {
+                if (conn.responseCode !in 200..299) {
+                    error("GitHub API HTTP ${conn.responseCode}")
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val json = JSONObject(body)
+                val tag = json.optString("tag_name", "").trim()
+                val name = json.optString("name", tag)
+                val notes = json.optString("body", "")
+                val publishedAt = json.optString("published_at", "")
+
+                var apkName = ""
+                var apkUrl = ""
+                var sha256Url: String? = null
+                val assets = json.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val asset = assets.optJSONObject(i) ?: continue
+                        val assetName = asset.optString("name", "")
+                        val downloadUrl = asset.optString("browser_download_url", "")
+                        if (apkUrl.isBlank() && assetName.endsWith(".apk", ignoreCase = true)) {
+                            apkName = assetName
+                            apkUrl = downloadUrl
+                        }
+                    }
+                    for (i in 0 until assets.length()) {
+                        val asset = assets.optJSONObject(i) ?: continue
+                        val assetName = asset.optString("name", "")
+                        val downloadUrl = asset.optString("browser_download_url", "")
+                        if (assetName.equals("$apkName.sha256", ignoreCase = true) ||
+                            (sha256Url == null && assetName.endsWith(".sha256", ignoreCase = true))
+                        ) {
+                            sha256Url = downloadUrl
+                        }
+                    }
+                }
+
+                if (tag.isBlank() || apkUrl.isBlank()) return@runCatching null
+                validateDownloadUrl(apkUrl)
+                if (!sha256Url.isNullOrBlank()) {
+                    validateDownloadUrl(sha256Url)
+                    sha256UrlByApkUrl[apkUrl] = sha256Url
+                }
+
+                val releaseIdKey = "$tag|$publishedAt"
+                if (lastKnownTag == releaseIdKey) return@runCatching null
+
+                if (isNewerRelease(tag, currentVersion, publishedAt, lastKnownTag)) {
+                    AppUpdateInfo(
+                        tagName = tag,
+                        releaseName = name,
+                        body = notes,
+                        apkDownloadUrl = apkUrl,
+                        publishedAt = publishedAt,
+                        sha256DownloadUrl = sha256Url
+                    )
+                } else {
+                    null
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    internal fun isNewerRelease(
+        remoteTag: String,
+        currentVersion: String,
+        publishedAt: String,
+        lastKnownTag: String
+    ): Boolean {
+        val cleanRemote = remoteTag.trimStart('v', 'V')
+        val cleanCurrent = currentVersion.trimStart('v', 'V')
+
+        if (cleanRemote.contains("build", ignoreCase = true) || cleanRemote.contains("commit", ignoreCase = true)) {
+            val key = "$remoteTag|$publishedAt"
+            return key != lastKnownTag && cleanRemote != cleanCurrent
+        }
+
+        val rParts = cleanRemote.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
+        val cParts = cleanCurrent.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
+        val maxLen = maxOf(rParts.size, cParts.size)
+        for (i in 0 until maxLen) {
+            val rv = rParts.getOrElse(i) { 0 }
+            val cv = cParts.getOrElse(i) { 0 }
+            if (rv > cv) return true
+            if (rv < cv) return false
+        }
+        return false
+    }
+
+    suspend fun downloadAndInstallApk(
+        context: Context,
+        downloadUrl: String,
+        sha256DownloadUrl: String? = null,
+        onProgress: (Int) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateDownloadUrl(downloadUrl)
+
+            if (!canRequestPackageInstalls(context)) {
+                withContext(Dispatchers.Main) {
+                    openUnknownAppSourcesSettings(context)
+                }
+                throw SecurityException(
+                    "Разрешите установку из неизвестных источников для DroidBeaver и повторите обновление."
+                )
+            }
+
+            val resolvedShaUrl = sha256DownloadUrl?.takeIf { it.isNotBlank() } ?: sha256UrlByApkUrl[downloadUrl]
+            val expectedSha256 = if (!resolvedShaUrl.isNullOrBlank()) {
+                fetchExpectedSha256(resolvedShaUrl)
+            } else {
+                null
+            }
+
+            val dir = File(context.cacheDir, "exports")
+            if (!dir.exists()) dir.mkdirs()
+            val apkFile = File(dir, "droidbeaver_update.apk")
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            val conn = openValidatedConnection(downloadUrl, 15_000, 30_000)
+            try {
+                if (conn.responseCode !in 200..299) {
+                    error("Ошибка скачивания APK: HTTP ${conn.responseCode}")
+                }
+                val total = conn.contentLengthLong.coerceAtLeast(1L)
+                var downloaded = 0L
+                var lastPct = -1
+                conn.inputStream.use { input ->
+                    apkFile.outputStream().use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                            downloaded += read
+                            val pct = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+            if (expectedSha256 != null && !actualSha256.equals(expectedSha256, ignoreCase = true)) {
+                runCatching { apkFile.delete() }
+                throw SecurityException("Контрольная сумма SHA-256 скачанного APK не совпадает!")
+            }
+
+            if (!verifyApkSignatureMatchesInstalled(context, apkFile)) {
+                runCatching { apkFile.delete() }
+                throw SecurityException("Подпись скачанного APK не совпадает с установленным приложением!")
+            }
+
+            withContext(Dispatchers.Main) {
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(installIntent)
+            }
+        }
+    }
+
+    private fun fetchExpectedSha256(shaUrl: String): String {
+        val conn = openValidatedConnection(shaUrl, 10_000, 10_000)
+        try {
+            if (conn.responseCode !in 200..299) {
+                error("Не удалось загрузить файл контрольной суммы SHA-256: HTTP ${conn.responseCode}")
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            val token = text.split(Regex("\\s+")).firstOrNull().orEmpty().trim()
+            require(token.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+                "Некорректный формат файла .sha256"
+            }
+            return token.lowercase()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun verifyApkSignatureMatchesInstalled(context: Context, apkFile: File): Boolean {
+        val pm = context.packageManager
+        val installedDigests = extractSigningCertDigests(getInstalledPackageInfo(pm, context.packageName))
+        val archiveInfo = getArchivePackageInfo(pm, apkFile.absolutePath) ?: return false
+        if (archiveInfo.packageName != context.packageName) return false
+        val archiveDigests = extractSigningCertDigests(archiveInfo)
+        if (installedDigests.isEmpty() || archiveDigests.isEmpty()) return false
+        return installedDigests == archiveDigests
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledPackageInfo(pm: PackageManager, packageName: String): PackageInfo {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getArchivePackageInfo(pm: PackageManager, apkPath: String): PackageInfo? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSigningCertDigests(info: PackageInfo): Set<String> {
+        val sigs: Array<Signature> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            } ?: emptyArray()
+        } else {
+            info.signatures ?: emptyArray()
+        }
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+}

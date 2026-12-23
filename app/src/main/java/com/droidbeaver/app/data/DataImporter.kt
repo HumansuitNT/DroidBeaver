@@ -2,6 +2,10 @@ package com.droidbeaver.app.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -14,18 +18,100 @@ data class SmartCellPreview(
 
 object DataImporter {
 
+    private val WRITE_SQL_REGEX = Regex(
+        "\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|CALL|EXEC|EXECUTE|COPY|ATTACH|DETACH|PRAGMA|VACUUM|DO|SET|LOAD|GRANT|REVOKE)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val WRITE_REDIS_COMMANDS = setOf(
+        "SET", "SETEX", "PSETEX", "SETNX", "MSET", "MSETNX", "APPEND",
+        "INCR", "INCRBY", "INCRBYFLOAT", "DECR", "DECRBY",
+        "DEL", "UNLINK", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST",
+        "RENAME", "RENAMENX", "COPY", "MOVE", "RESTORE",
+        "HSET", "HMSET", "HSETNX", "HDEL", "HINCRBY", "HINCRBYFLOAT",
+        "LPUSH", "RPUSH", "LPOP", "RPOP", "LSET", "LREM", "LTRIM", "LINSERT", "LMOVE", "RPOPLPUSH",
+        "SADD", "SREM", "SPOP", "SMOVE", "SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE",
+        "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX",
+        "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX",
+        "XADD", "XDEL", "XTRIM", "XGROUP", "XACK",
+        "FLUSHDB", "FLUSHALL", "SWAPDB", "CONFIG", "SHUTDOWN",
+        "SAVE", "BGSAVE", "BGREWRITEAOF", "SLAVEOF", "REPLICAOF", "MIGRATE",
+        "EVAL", "EVALSHA", "SCRIPT", "FUNCTION", "FCALL", "ACL", "CLIENT",
+        "PUBLISH", "GEOADD", "PFADD", "PFMERGE", "SETBIT", "BITOP", "BITFIELD"
+    )
+
+    /**
+     * Decodes raw text bytes with BOM detection (UTF-8, UTF-16LE, UTF-16BE) and
+     * automatic fallback to Windows-1251 (CP1251) when invalid UTF-8 sequences are detected.
+     */
+    fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        // UTF-8 BOM: EF BB BF
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        // UTF-16LE BOM: FF FE
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        // UTF-16BE BOM: FE FF
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        // Strict UTF-8 validation; fall back to Windows-1251 for legacy Cyrillic exports
+        return try {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: CharacterCodingException) {
+            runCatching { String(bytes, Charset.forName("windows-1251")) }
+                .getOrElse { String(bytes, Charsets.UTF_8) }
+        }
+    }
+
+    /**
+     * Parses a PostgreSQL dollar-quote delimiter starting at [start] (e.g. `$$` or `$tag$`).
+     * Returns the full delimiter including both `$` signs, or null if [start] is not a valid dollar-quote.
+     */
+    private fun matchDollarQuoteTag(sql: String, start: Int): String? {
+        if (start >= sql.length || sql[start] != '$') return null
+        if (start + 1 < sql.length && sql[start + 1] == '$') return "$$"
+        var j = start + 1
+        if (j < sql.length && (sql[j].isLetter() || sql[j] == '_')) {
+            j++
+            while (j < sql.length && (sql[j].isLetterOrDigit() || sql[j] == '_')) {
+                j++
+            }
+            if (j < sql.length && sql[j] == '$') {
+                return sql.substring(start, j + 1)
+            }
+        }
+        return null
+    }
+
     fun splitSqlStatements(sql: String): List<String> {
+        val cleanSql = sql.removePrefix("\uFEFF")
         val out = mutableListOf<String>()
         val cur = StringBuilder()
+        var hasCode = false
+
         var inSingle = false
         var inDouble = false
         var inBacktick = false
         var inLineComment = false
         var inBlockComment = false
+        var dollarTag: String? = null
+
         var i = 0
-        while (i < sql.length) {
-            val ch = sql[i]
-            val next = if (i + 1 < sql.length) sql[i + 1] else '\u0000'
+        val len = cleanSql.length
+        while (i < len) {
+            val ch = cleanSql[i]
+            val next = if (i + 1 < len) cleanSql[i + 1] else '\u0000'
 
             if (inLineComment) {
                 cur.append(ch)
@@ -44,93 +130,459 @@ object DataImporter {
                 i++
                 continue
             }
-
-            if (!inSingle && !inDouble && !inBacktick) {
-                if (ch == '-' && next == '-') {
-                    inLineComment = true
-                    cur.append(ch).append(next)
-                    i += 2
+            if (dollarTag != null) {
+                if (cleanSql.startsWith(dollarTag, i)) {
+                    cur.append(dollarTag)
+                    i += dollarTag.length
+                    dollarTag = null
                     continue
                 }
-                if (ch == '/' && next == '*') {
-                    inBlockComment = true
-                    cur.append(ch).append(next)
-                    i += 2
-                    continue
-                }
-                if (ch == ';') {
-                    val stmt = cur.toString().trim()
-                    if (stmt.isNotEmpty()) out.add(stmt)
-                    cur.clear()
-                    i++
-                    continue
-                }
+                cur.append(ch)
+                i++
+                continue
             }
-
-            when {
-                ch == '\'' && !inDouble && !inBacktick -> {
-                    cur.append(ch)
-                    if (inSingle && next == '\'') {
+            if (inSingle) {
+                cur.append(ch)
+                if (ch == '\\' && next != '\u0000') {
+                    cur.append(next)
+                    i += 2
+                    continue
+                }
+                if (ch == '\'') {
+                    if (next == '\'') {
                         cur.append(next)
                         i += 2
                         continue
                     }
-                    inSingle = !inSingle
+                    inSingle = false
                 }
-                ch == '"' && !inSingle && !inBacktick -> {
+                i++
+                continue
+            }
+            if (inDouble) {
+                cur.append(ch)
+                if (ch == '"') {
+                    if (next == '"') {
+                        cur.append(next)
+                        i += 2
+                        continue
+                    }
+                    inDouble = false
+                }
+                i++
+                continue
+            }
+            if (inBacktick) {
+                cur.append(ch)
+                if (ch == '`') {
+                    if (next == '`') {
+                        cur.append(next)
+                        i += 2
+                        continue
+                    }
+                    inBacktick = false
+                }
+                i++
+                continue
+            }
+
+            // Outside any string/comment/identifier
+            if (ch == '-' && next == '-') {
+                inLineComment = true
+                cur.append(ch).append(next)
+                i += 2
+                continue
+            }
+            if (ch == '#') {
+                inLineComment = true
+                cur.append(ch)
+                i++
+                continue
+            }
+            if (ch == '/' && next == '*') {
+                inBlockComment = true
+                cur.append(ch).append(next)
+                i += 2
+                continue
+            }
+            if (ch == '$') {
+                val tag = matchDollarQuoteTag(cleanSql, i)
+                if (tag != null) {
+                    dollarTag = tag
+                    hasCode = true
+                    cur.append(tag)
+                    i += tag.length
+                    continue
+                }
+            }
+            if (ch == ';') {
+                val stmt = cur.toString().trim()
+                if (hasCode && stmt.isNotEmpty()) {
+                    out.add(stmt)
+                }
+                cur.clear()
+                hasCode = false
+                i++
+                continue
+            }
+
+            when (ch) {
+                '\'' -> {
+                    inSingle = true
+                    hasCode = true
                     cur.append(ch)
-                    inDouble = !inDouble
                 }
-                ch == '`' && !inSingle && !inDouble -> {
+                '"' -> {
+                    inDouble = true
+                    hasCode = true
                     cur.append(ch)
-                    inBacktick = !inBacktick
                 }
-                else -> cur.append(ch)
+                '`' -> {
+                    inBacktick = true
+                    hasCode = true
+                    cur.append(ch)
+                }
+                else -> {
+                    if (!ch.isWhitespace()) hasCode = true
+                    cur.append(ch)
+                }
             }
             i++
         }
+
         val tail = cur.toString().trim()
-        if (tail.isNotEmpty()) out.add(tail)
+        if (hasCode && tail.isNotEmpty()) {
+            out.add(tail)
+        }
         return out
     }
 
+    /**
+     * Strips SQL comments and string/dollar-quoted literals, replacing them with spaces so
+     * keyword analysis never matches text inside literals or comments.
+     */
+    internal fun stripCommentsAndLiterals(sql: String): String {
+        val sb = StringBuilder(sql.length)
+        var inSingle = false
+        var inDouble = false
+        var inBacktick = false
+        var inLineComment = false
+        var inBlockComment = false
+        var dollarTag: String? = null
+
+        var i = 0
+        val len = sql.length
+        while (i < len) {
+            val ch = sql[i]
+            val next = if (i + 1 < len) sql[i + 1] else '\u0000'
+
+            if (inLineComment) {
+                if (ch == '\n') {
+                    inLineComment = false
+                    sb.append('\n')
+                }
+                i++
+                continue
+            }
+            if (inBlockComment) {
+                if (ch == '*' && next == '/') {
+                    inBlockComment = false
+                    sb.append(' ')
+                    i += 2
+                    continue
+                }
+                i++
+                continue
+            }
+            if (dollarTag != null) {
+                if (sql.startsWith(dollarTag, i)) {
+                    i += dollarTag.length
+                    dollarTag = null
+                    sb.append(' ')
+                    continue
+                }
+                i++
+                continue
+            }
+            if (inSingle) {
+                if (ch == '\\' && next != '\u0000') {
+                    i += 2
+                    continue
+                }
+                if (ch == '\'') {
+                    if (next == '\'') {
+                        i += 2
+                        continue
+                    }
+                    inSingle = false
+                    sb.append(' ')
+                }
+                i++
+                continue
+            }
+            if (inDouble) {
+                if (ch == '"') {
+                    if (next == '"') {
+                        i += 2
+                        continue
+                    }
+                    inDouble = false
+                    sb.append(' ')
+                }
+                i++
+                continue
+            }
+            if (inBacktick) {
+                if (ch == '`') {
+                    if (next == '`') {
+                        i += 2
+                        continue
+                    }
+                    inBacktick = false
+                    sb.append(' ')
+                }
+                i++
+                continue
+            }
+
+            if (ch == '-' && next == '-') {
+                inLineComment = true
+                sb.append(' ')
+                i += 2
+                continue
+            }
+            if (ch == '#') {
+                inLineComment = true
+                sb.append(' ')
+                i++
+                continue
+            }
+            if (ch == '/' && next == '*') {
+                inBlockComment = true
+                sb.append(' ')
+                i += 2
+                continue
+            }
+            if (ch == '$') {
+                val tag = matchDollarQuoteTag(sql, i)
+                if (tag != null) {
+                    dollarTag = tag
+                    sb.append(' ')
+                    i += tag.length
+                    continue
+                }
+            }
+            when (ch) {
+                '\'' -> {
+                    inSingle = true
+                    sb.append(' ')
+                }
+                '"' -> {
+                    inDouble = true
+                    sb.append(' ')
+                }
+                '`' -> {
+                    inBacktick = true
+                    sb.append(' ')
+                }
+                else -> sb.append(ch)
+            }
+            i++
+        }
+        return sb.toString()
+    }
+
     fun isWriteSql(sql: String): Boolean {
-        val cleaned = sql
-            .replace(Regex("--[^\\n]*"), " ")
-            .replace(Regex("/\\*[\\s\\S]*?\\*/"), " ")
-            .uppercase()
-        return Regex("\\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|GRANT|REVOKE)\\b")
-            .containsMatchIn(cleaned)
+        val codeOnly = stripCommentsAndLiterals(sql)
+        return WRITE_SQL_REGEX.containsMatchIn(codeOnly)
+    }
+
+    fun isWriteRedisCommand(cmd: String): Boolean {
+        val trimmed = cmd.trim()
+        if (trimmed.isEmpty()) return false
+        val firstToken = trimmed.split(Regex("\\s+"), limit = 2).firstOrNull()
+            ?.trim('"', '\'')
+            ?.uppercase(Locale.ROOT)
+            .orEmpty()
+        return firstToken in WRITE_REDIS_COMMANDS
     }
 
     fun formatSqlBeautify(sql: String): String {
-        val normalized = sql.trim().replace(Regex("\\s+"), " ")
-        if (normalized.isEmpty()) return ""
+        val raw = sql.trim()
+        if (raw.isEmpty()) return ""
+
+        // Tokenize into protected (strings, quoted identifiers, comments) and unprotected (code) segments
+        data class Segment(val text: String, val isProtected: Boolean)
+
+        val segments = mutableListOf<Segment>()
+        val buf = StringBuilder()
+
+        fun flush(isProtected: Boolean) {
+            if (buf.isNotEmpty()) {
+                segments.add(Segment(buf.toString(), isProtected))
+                buf.clear()
+            }
+        }
+
+        var i = 0
+        val len = raw.length
+        while (i < len) {
+            val ch = raw[i]
+            val next = if (i + 1 < len) raw[i + 1] else '\u0000'
+
+            // Line comment -- or #
+            if ((ch == '-' && next == '-') || ch == '#') {
+                flush(false)
+                val start = i
+                while (i < len && raw[i] != '\n') i++
+                segments.add(Segment(raw.substring(start, i), true))
+                if (i < len && raw[i] == '\n') {
+                    segments.add(Segment("\n", true))
+                    i++
+                }
+                continue
+            }
+            // Block comment /* ... */
+            if (ch == '/' && next == '*') {
+                flush(false)
+                val start = i
+                i += 2
+                while (i < len) {
+                    if (raw[i] == '*' && i + 1 < len && raw[i + 1] == '/') {
+                        i += 2
+                        break
+                    }
+                    i++
+                }
+                segments.add(Segment(raw.substring(start, i), true))
+                continue
+            }
+            // Dollar-quoted literal
+            if (ch == '$') {
+                val tag = matchDollarQuoteTag(raw, i)
+                if (tag != null) {
+                    flush(false)
+                    val start = i
+                    i += tag.length
+                    while (i < len && !raw.startsWith(tag, i)) i++
+                    if (i < len) i += tag.length
+                    segments.add(Segment(raw.substring(start, i), true))
+                    continue
+                }
+            }
+            // Single-quoted string
+            if (ch == '\'') {
+                flush(false)
+                val start = i
+                i++
+                while (i < len) {
+                    if (raw[i] == '\\' && i + 1 < len) {
+                        i += 2
+                        continue
+                    }
+                    if (raw[i] == '\'') {
+                        if (i + 1 < len && raw[i + 1] == '\'') {
+                            i += 2
+                            continue
+                        }
+                        i++
+                        break
+                    }
+                    i++
+                }
+                segments.add(Segment(raw.substring(start, i), true))
+                continue
+            }
+            // Double-quoted or backtick identifier
+            if (ch == '"' || ch == '`') {
+                flush(false)
+                val q = ch
+                val start = i
+                i++
+                while (i < len) {
+                    if (raw[i] == q) {
+                        if (i + 1 < len && raw[i + 1] == q) {
+                            i += 2
+                            continue
+                        }
+                        i++
+                        break
+                    }
+                    i++
+                }
+                segments.add(Segment(raw.substring(start, i), true))
+                continue
+            }
+
+            buf.append(ch)
+            i++
+        }
+        flush(false)
+
         val breakBefore = listOf(
             "SELECT ", "FROM ", "WHERE ", "INNER JOIN ", "LEFT JOIN ", "RIGHT JOIN ",
             "FULL JOIN ", "JOIN ", "GROUP BY ", "HAVING ", "ORDER BY ", "LIMIT ",
             "OFFSET ", "UNION ", "VALUES ", "SET ", "AND ", "OR "
         )
-        var formatted = normalized
+
+        // Format only unprotected code segments; keep protected literals/comments intact
+        val placeholders = mutableListOf<String>()
+        val assembled = StringBuilder()
+        segments.forEach { seg ->
+            if (seg.isProtected) {
+                val idx = placeholders.size
+                placeholders.add(seg.text)
+                assembled.append("__DBVR_LIT_${idx}__")
+            } else {
+                assembled.append(seg.text.replace(Regex("[ \\t\\r\\n]+"), " "))
+            }
+        }
+
+        var formatted = assembled.toString().trim()
         breakBefore.forEach { kw ->
             formatted = Regex("(?i)\\s+(?=${Regex.escape(kw)})").replace(formatted, "\n")
         }
-        return formatted.lines().joinToString("\n") { line ->
+
+        val indented = formatted.lines().joinToString("\n") { line ->
             val trimmed = line.trim()
-            val upper = trimmed.uppercase()
+            val upper = trimmed.uppercase(Locale.ROOT)
             if (upper.startsWith("AND ") || upper.startsWith("OR ")) "  $trimmed" else trimmed
         }
+
+        var restored = indented
+        placeholders.forEachIndexed { idx, original ->
+            restored = restored.replace("__DBVR_LIT_${idx}__", original)
+        }
+        return restored
+    }
+
+    private fun detectCsvDelimiter(content: String): Char {
+        var inQuotes = false
+        var commaCount = 0
+        var semiCount = 0
+        for (i in content.indices) {
+            val ch = content[i]
+            when {
+                ch == '"' -> inQuotes = !inQuotes
+                !inQuotes && (ch == '\n' || ch == '\r') -> break
+                !inQuotes && ch == ',' -> commaCount++
+                !inQuotes && ch == ';' -> semiCount++
+            }
+        }
+        return if (semiCount > commaCount) ';' else ','
     }
 
     fun parseCsv(content: String): Pair<List<String>, List<List<String?>>> {
+        val cleanContent = content.removePrefix("\uFEFF")
+        val delimiter = detectCsvDelimiter(cleanContent)
         val rows = mutableListOf<List<String>>()
         val currentRow = mutableListOf<String>()
         val cell = StringBuilder()
         var inQuotes = false
         var i = 0
-        while (i < content.length) {
-            val ch = content[i]
-            val next = if (i + 1 < content.length) content[i + 1] else '\u0000'
+        while (i < cleanContent.length) {
+            val ch = cleanContent[i]
+            val next = if (i + 1 < cleanContent.length) cleanContent[i + 1] else '\u0000'
             when {
                 inQuotes -> {
                     if (ch == '"' && next == '"') {
@@ -144,7 +596,7 @@ object DataImporter {
                     }
                 }
                 ch == '"' -> inQuotes = true
-                ch == ',' -> {
+                ch == delimiter -> {
                     currentRow.add(cell.toString())
                     cell.clear()
                 }
@@ -182,7 +634,7 @@ object DataImporter {
     }
 
     fun parseJsonArray(content: String): Pair<List<String>, List<List<String?>>> {
-        val trimmed = content.trim()
+        val trimmed = content.removePrefix("\uFEFF").trim()
         val arr = if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONArray().put(JSONObject(trimmed))
         if (arr.length() == 0) return emptyList<String>() to emptyList()
         val colSet = linkedSetOf<String>()

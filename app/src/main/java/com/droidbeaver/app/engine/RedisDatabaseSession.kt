@@ -1,5 +1,6 @@
 package com.droidbeaver.app.engine
 
+import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -25,18 +27,22 @@ import javax.net.ssl.SSLSocketFactory
  * Supports AUTH, SELECT db0..db15, SCAN, GET/SET/DEL, HGETALL/HSET/HDEL, LRANGE, SMEMBERS, ZRANGE, TTL, INFO, and raw commands.
  */
 class RedisDatabaseSession(
-    override val config: ConnectionConfig
+    override val config: ConnectionConfig,
+    private val knownHostStore: KnownHostStore? = null
 ) : DatabaseSession {
 
     private var socket: Socket? = null
     private var input: BufferedInputStream? = null
     private var output: OutputStream? = null
-    private val sshTunnel = SshTunnelManager()
+    private val sshTunnel = SshTunnelManager(knownHostStore)
     private var currentDb: Int = config.database.trim().removePrefix("db").toIntOrNull()?.coerceIn(0, 15) ?: 0
     private var connectTimeoutMs = 10_000
+    private var queryTimeoutMs = 45_000
 
     override fun applyRuntimeSettings(connectTimeoutSec: Int, queryTimeoutSec: Int, maxRows: Int) {
-        connectTimeoutMs = connectTimeoutSec * 1000
+        connectTimeoutMs = connectTimeoutSec.coerceIn(3, 60) * 1000
+        queryTimeoutMs = queryTimeoutSec.coerceIn(5, 300) * 1000
+        runCatching { socket?.soTimeout = queryTimeoutMs }
     }
 
     private fun openSocket(tunnel: SshTunnelManager = sshTunnel): Triple<Socket, BufferedInputStream, OutputStream> {
@@ -44,32 +50,39 @@ class RedisDatabaseSession(
         val port: Int
         if (config.useSsh) {
             host = "127.0.0.1"
-            port = tunnel.openTunnel(config)
+            port = tunnel.openTunnel(config, connectTimeoutMs / 1000)
         } else {
             host = config.host.trim()
             port = config.port
         }
 
         val sock = if (config.useSsl) {
-            SSLSocketFactory.getDefault().createSocket(host, port)
+            SSLSocketFactory.getDefault().createSocket().apply {
+                connect(InetSocketAddress(host, port), connectTimeoutMs)
+            }
         } else {
             Socket().apply { connect(InetSocketAddress(host, port), connectTimeoutMs) }
         }
-        sock.soTimeout = 20_000
-        val inp = BufferedInputStream(sock.getInputStream())
-        val out = sock.getOutputStream()
+        try {
+            sock.soTimeout = queryTimeoutMs
+            val inp = BufferedInputStream(sock.getInputStream())
+            val out = sock.getOutputStream()
 
-        if (config.password.isNotEmpty()) {
-            if (config.username.isNotBlank()) {
-                sendCommandOn(inp, out, listOf("AUTH", config.username.trim(), config.password))
-            } else {
-                sendCommandOn(inp, out, listOf("AUTH", config.password))
+            if (config.password.isNotEmpty()) {
+                if (config.username.isNotBlank()) {
+                    sendCommandOn(inp, out, listOf("AUTH", config.username.trim(), config.password))
+                } else {
+                    sendCommandOn(inp, out, listOf("AUTH", config.password))
+                }
             }
+            if (currentDb > 0) {
+                sendCommandOn(inp, out, listOf("SELECT", currentDb.toString()))
+            }
+            return Triple(sock, inp, out)
+        } catch (e: Exception) {
+            runCatching { sock.close() }
+            throw e
         }
-        if (currentDb > 0) {
-            sendCommandOn(inp, out, listOf("SELECT", currentDb.toString()))
-        }
-        return Triple(sock, inp, out)
     }
 
     @Synchronized
@@ -84,7 +97,12 @@ class RedisDatabaseSession(
     @Synchronized
     private fun sendCommand(args: List<String>): Any? {
         ensureConnected()
-        return sendCommandOn(input!!, output!!, args)
+        return try {
+            sendCommandOn(input!!, output!!, args)
+        } catch (e: IOException) {
+            disconnect()
+            throw e
+        }
     }
 
     private fun sendCommandOn(inp: BufferedInputStream, out: OutputStream, args: List<String>): Any? {
@@ -120,7 +138,7 @@ class RedisDatabaseSession(
 
     private fun readResp(inp: BufferedInputStream): Any? {
         val prefix = inp.read()
-        if (prefix == -1) throw IllegalStateException("Соединение с Redis закрыто")
+        if (prefix == -1) throw IOException("Соединение с Redis закрыто")
         return when (prefix.toChar()) {
             '+' -> readLine(inp)
             '-' -> throw IllegalStateException("Redis error: ${readLine(inp)}")
@@ -149,15 +167,17 @@ class RedisDatabaseSession(
 
     override suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val tempTunnel = SshTunnelManager()
-            val (s, i, o) = openSocket(tempTunnel)
+            val tempTunnel = SshTunnelManager(knownHostStore)
+            var sock: Socket? = null
             try {
+                val (s, i, o) = openSocket(tempTunnel)
+                sock = s
                 val pong = sendCommandOn(i, o, listOf("PING"))?.toString() ?: "PONG"
                 val info = sendCommandOn(i, o, listOf("INFO", "server"))?.toString().orEmpty()
                 val ver = info.lines().firstOrNull { it.startsWith("redis_version:") }?.substringAfter(":") ?: ""
                 "Redis $ver ($pong)".trim()
             } finally {
-                runCatching { s.close() }
+                runCatching { sock?.close() }
                 tempTunnel.closeTunnel()
             }
         }
@@ -260,6 +280,10 @@ class RedisDatabaseSession(
             val start = System.currentTimeMillis()
             val type = sendCommand(listOf("TYPE", table))?.toString() ?: "none"
             val ttl = sendCommand(listOf("TTL", table))?.toString() ?: "-1"
+            val q = searchQuery?.trim().orEmpty()
+            var prePaginated = false
+            var knownTotal: Long? = null
+
             val (cols, rawRows) = when (type.lowercase()) {
                 "string" -> {
                     val v = sendCommand(listOf("GET", table))?.toString()
@@ -276,27 +300,54 @@ class RedisDatabaseSession(
                     listOf("field", "value") to rows
                 }
                 "list" -> {
-                    val arr = sendCommand(listOf("LRANGE", table, offset.toString(), (offset + limit - 1).toString())) as? List<*> ?: emptyList<Any>()
-                    listOf("index", "value") to arr.mapIndexed { idx, v -> listOf((offset + idx).toString(), v?.toString()) }
+                    if (q.isEmpty()) {
+                        prePaginated = true
+                        knownTotal = (sendCommand(listOf("LLEN", table)) as? Number)?.toLong()
+                        val arr = sendCommand(
+                            listOf("LRANGE", table, offset.toString(), (offset + limit - 1).toString())
+                        ) as? List<*> ?: emptyList<Any>()
+                        listOf("index", "value") to arr.mapIndexed { idx, v ->
+                            listOf((offset + idx).toString(), v?.toString())
+                        }
+                    } else {
+                        val arr = sendCommand(listOf("LRANGE", table, "0", "4999")) as? List<*> ?: emptyList<Any>()
+                        listOf("index", "value") to arr.mapIndexed { idx, v ->
+                            listOf(idx.toString(), v?.toString())
+                        }
+                    }
                 }
                 "set" -> {
                     val arr = sendCommand(listOf("SMEMBERS", table)) as? List<*> ?: emptyList<Any>()
                     listOf("member") to arr.map { listOf(it?.toString()) }
                 }
                 "zset" -> {
-                    val arr = sendCommand(listOf("ZRANGE", table, offset.toString(), (offset + limit - 1).toString(), "WITHSCORES")) as? List<*> ?: emptyList<Any>()
-                    val rows = mutableListOf<List<String?>>()
-                    var i = 0
-                    while (i + 1 < arr.size) {
-                        rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
-                        i += 2
+                    if (q.isEmpty()) {
+                        prePaginated = true
+                        knownTotal = (sendCommand(listOf("ZCARD", table)) as? Number)?.toLong()
+                        val arr = sendCommand(
+                            listOf("ZRANGE", table, offset.toString(), (offset + limit - 1).toString(), "WITHSCORES")
+                        ) as? List<*> ?: emptyList<Any>()
+                        val rows = mutableListOf<List<String?>>()
+                        var i = 0
+                        while (i + 1 < arr.size) {
+                            rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
+                            i += 2
+                        }
+                        listOf("member", "score") to rows
+                    } else {
+                        val arr = sendCommand(listOf("ZRANGE", table, "0", "4999", "WITHSCORES")) as? List<*> ?: emptyList<Any>()
+                        val rows = mutableListOf<List<String?>>()
+                        var i = 0
+                        while (i + 1 < arr.size) {
+                            rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
+                            i += 2
+                        }
+                        listOf("member", "score") to rows
                     }
-                    listOf("member", "score") to rows
                 }
                 else -> listOf("key", "type", "ttl_sec", "value") to emptyList()
             }
 
-            val q = searchQuery?.trim().orEmpty()
             val filtered = if (q.isEmpty()) rawRows else rawRows.filter { r ->
                 r.any { cell ->
                     val s = cell.orEmpty()
@@ -308,14 +359,17 @@ class RedisDatabaseSession(
                 }
             }
 
+            val pageRows = if (prePaginated) filtered else filtered.drop(offset).take(limit)
+            val totalCount = knownTotal ?: filtered.size.toLong()
+
             QueryResult(
                 columns = cols,
-                rows = filtered.drop(offset).take(limit),
-                affectedRows = filtered.size,
-                totalCount = filtered.size.toLong(),
+                rows = pageRows,
+                affectedRows = pageRows.size,
+                totalCount = totalCount,
                 executionTimeMs = System.currentTimeMillis() - start,
                 isTabular = true,
-                message = "Redis $type (TTL: $ttl) • ${filtered.size} элементов"
+                message = "Redis $type (TTL: $ttl) • $totalCount элементов"
             )
         }
     }
@@ -323,7 +377,11 @@ class RedisDatabaseSession(
     override suspend fun executeQuery(sql: String): Result<QueryResult> = withContext(Dispatchers.IO) {
         runCatching {
             val start = System.currentTimeMillis()
-            val tokens = tokenizeCommand(sql.trim())
+            val trimmed = sql.trim()
+            if (config.readOnly && DataImporter.isWriteRedisCommand(trimmed)) {
+                throw SecurityException("Режим только для чтения (Read-Only): команда изменения Redis запрещена.")
+            }
+            val tokens = tokenizeCommand(trimmed)
             if (tokens.isEmpty()) {
                 return@runCatching QueryResult(emptyList(), emptyList(), emptyList(), isTabular = false, message = "Пустая команда")
             }
@@ -350,30 +408,55 @@ class RedisDatabaseSession(
         }
     }
 
-    private fun tokenizeCommand(cmd: String): List<String> {
+    internal fun tokenizeCommand(cmd: String): List<String> {
         val out = mutableListOf<String>()
         val cur = StringBuilder()
         var inQuote = false
         var quoteChar = '"'
-        cmd.forEach { ch ->
+        var hasToken = false
+        var i = 0
+        while (i < cmd.length) {
+            val ch = cmd[i]
             when {
                 inQuote -> {
-                    if (ch == quoteChar) inQuote = false else cur.append(ch)
+                    if (ch == '\\' && i + 1 < cmd.length) {
+                        val next = cmd[++i]
+                        when (next) {
+                            'n' -> cur.append('\n')
+                            'r' -> cur.append('\r')
+                            't' -> cur.append('\t')
+                            else -> cur.append(next)
+                        }
+                    } else if (ch == quoteChar) {
+                        inQuote = false
+                    } else {
+                        cur.append(ch)
+                    }
+                }
+                ch == '\\' && i + 1 < cmd.length -> {
+                    hasToken = true
+                    cur.append(cmd[++i])
                 }
                 ch == '"' || ch == '\'' -> {
                     inQuote = true
+                    hasToken = true
                     quoteChar = ch
                 }
                 ch.isWhitespace() -> {
-                    if (cur.isNotEmpty()) {
+                    if (hasToken) {
                         out.add(cur.toString())
                         cur.clear()
+                        hasToken = false
                     }
                 }
-                else -> cur.append(ch)
+                else -> {
+                    hasToken = true
+                    cur.append(ch)
+                }
             }
+            i++
         }
-        if (cur.isNotEmpty()) out.add(cur.toString())
+        if (hasToken) out.add(cur.toString())
         return out
     }
 

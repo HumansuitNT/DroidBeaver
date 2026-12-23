@@ -19,9 +19,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,11 +31,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droidbeaver.app.BuildConfig
 import com.droidbeaver.app.data.AppUpdater
 import com.droidbeaver.app.model.AccentPreset
 import com.droidbeaver.app.model.AppLanguage
@@ -41,7 +47,9 @@ import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.RowDensity
 import com.droidbeaver.app.model.ThemeMode
 import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.components.SecureDialogWindow
 import com.droidbeaver.app.ui.theme.IdeColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -52,12 +60,14 @@ fun SettingsScreen(
     onClose: () -> Unit
 ) {
     val s = state.settings
+    val str = L10n
     val isRu = s.language == AppLanguage.RU
     val context = LocalContext.current
 
     var showExportBackupDialog by remember { mutableStateOf(false) }
     var pendingImportBackupUri by remember { mutableStateOf<Uri?>(null) }
     var showPinDialog by remember { mutableStateOf(false) }
+    var showKnownHostsDialog by remember { mutableStateOf(false) }
 
     val backupPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -77,7 +87,7 @@ fun SettingsScreen(
                 ),
                 navigationIcon = {
                     IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = str.back)
                     }
                 },
                 title = {
@@ -101,7 +111,10 @@ fun SettingsScreen(
             // 1. Appearance & UI
             SettingsCard(if (isRu) "Внешний вид и интерфейс" else "Appearance & UI") {
                 SettingLabel(if (isRu) "Тема оформления" else "Theme")
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     ThemeMode.entries.forEach { mode ->
                         FilterChip(
                             selected = s.themeMode == mode,
@@ -115,9 +128,11 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     AccentPreset.entries.forEach { preset ->
                         val selected = s.accentPreset == preset
+                        val swatchDesc = if (isRu) preset.labelRu else preset.labelEn
                         Box(
                             modifier = Modifier
                                 .size(32.dp)
+                                .semantics { contentDescription = swatchDesc }
                                 .clip(CircleShape)
                                 .background(Color(preset.hex))
                                 .border(
@@ -142,7 +157,10 @@ fun SettingsScreen(
                 }
 
                 SettingLabel(if (isRu) "Шрифт таблицы: ${s.tableFontSizeSp} sp" else "Table font size: ${s.tableFontSizeSp} sp")
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     listOf(10, 11, 12, 14, 16).forEach { sp ->
                         FilterChip(
                             selected = s.tableFontSizeSp == sp,
@@ -153,7 +171,10 @@ fun SettingsScreen(
                 }
 
                 SettingLabel(if (isRu) "Шрифт SQL-редактора: ${s.sqlFontSizeSp} sp" else "SQL Editor font: ${s.sqlFontSizeSp} sp")
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     listOf(11, 12, 13, 15, 17).forEach { sp ->
                         FilterChip(
                             selected = s.sqlFontSizeSp == sp,
@@ -164,7 +185,10 @@ fun SettingsScreen(
                 }
 
                 SettingLabel(if (isRu) "Плотность строк таблицы" else "Row Density")
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     RowDensity.entries.forEach { d ->
                         FilterChip(
                             selected = s.rowDensity == d,
@@ -282,7 +306,7 @@ fun SettingsScreen(
                     TextButton(onClick = { viewModel.clearQueryHistory() }) {
                         Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp), tint = IdeColors.Error)
                         Spacer(Modifier.width(4.dp))
-                        Text(if (isRu) "Очистить" else "Clear", color = IdeColors.Error, fontSize = 12.sp)
+                        Text(str.clear, color = IdeColors.Error, fontSize = 12.sp)
                     }
                 }
             }
@@ -298,6 +322,13 @@ fun SettingsScreen(
                 OutlinedButton(onClick = { showPinDialog = true }, modifier = Modifier.fillMaxWidth()) {
                     Text(if (isRu) "Настроить резервный PIN-код" else "Configure Backup PIN", fontSize = 12.sp)
                 }
+
+                SwitchRow(
+                    title = str.screenProtectionTitle,
+                    subtitle = str.screenProtectionSubtitle,
+                    checked = s.screenProtection,
+                    onCheckedChange = { v -> viewModel.updateScreenProtection(v) }
+                )
 
                 SettingLabel(if (isRu) "Автоблокировка при сворачивании" else "Auto-lock on background")
                 Row(
@@ -316,6 +347,16 @@ fun SettingsScreen(
                             label = { Text(label, fontSize = 11.sp) }
                         )
                     }
+                }
+
+                HorizontalDivider(color = IdeColors.Border)
+                OutlinedButton(
+                    onClick = { showKnownHostsDialog = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("${str.knownSshHostsTitle} (${state.knownHosts.size})", fontSize = 12.sp)
                 }
 
                 HorizontalDivider(color = IdeColors.Border)
@@ -345,39 +386,68 @@ fun SettingsScreen(
             }
 
             // 5. About & Auto-Updates
-            SettingsCard(if (isRu) "Обновления и о приложении" else "Updates & About") {
-                SwitchRow(
-                    title = if (isRu) "Автопроверка обновлений с GitHub" else "Auto-check GitHub Releases",
-                    subtitle = if (isRu) "Предлагает обновить APK одной кнопкой" else "Prompts for 1-tap APK update",
-                    checked = s.autoCheckUpdates,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(autoCheckUpdates = v) } }
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { viewModel.checkForUpdates(manual = true) },
-                        enabled = !state.isCheckingUpdate,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (state.isCheckingUpdate) (if (isRu) "Проверка..." else "Checking...")
-                            else (if (isRu) "Проверить обновления" else "Check Updates"),
-                            fontSize = 12.sp
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/${AppUpdater.REPO_OWNER}/${AppUpdater.REPO_NAME}"))
-                                )
-                            }
+            SettingsCard(
+                if (BuildConfig.SELF_UPDATE_ENABLED) {
+                    if (isRu) "Обновления и о приложении" else "Updates & About"
+                } else {
+                    if (isRu) "О приложении" else "About"
+                }
+            ) {
+                if (BuildConfig.SELF_UPDATE_ENABLED) {
+                    SwitchRow(
+                        title = if (isRu) "Автопроверка обновлений с GitHub" else "Auto-check GitHub Releases",
+                        subtitle = if (isRu) "Предлагает обновить APK одной кнопкой" else "Prompts for 1-tap APK update",
+                        checked = s.autoCheckUpdates,
+                        onCheckedChange = { v -> viewModel.updateSettings { it.copy(autoCheckUpdates = v) } }
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { viewModel.checkForUpdates(manual = true) },
+                            enabled = !state.isCheckingUpdate,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (state.isCheckingUpdate) (if (isRu) "Проверка..." else "Checking...")
+                                else (if (isRu) "Проверить обновления" else "Check Updates"),
+                                fontSize = 12.sp
+                            )
                         }
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("GitHub", fontSize = 12.sp)
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/${AppUpdater.REPO_OWNER}/${AppUpdater.REPO_NAME}"))
+                                    )
+                                }
+                            }
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("GitHub", fontSize = 12.sp)
+                        }
+                    }
+                    state.updateCheckMessage?.let { msg ->
+                        val color = when {
+                            state.isCheckingUpdate -> IdeColors.OnSurfaceMuted
+                            state.updateCheckIsError -> IdeColors.Error
+                            state.availableUpdate != null -> IdeColors.Primary
+                            else -> IdeColors.Success
+                        }
+                        Surface(
+                            color = color.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = msg,
+                                color = color,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
                     }
                 }
                 Text(
@@ -385,27 +455,6 @@ fun SettingsScreen(
                     color = IdeColors.OnSurfaceMuted,
                     fontSize = 11.sp
                 )
-                state.updateCheckMessage?.let { msg ->
-                    val color = when {
-                        state.isCheckingUpdate -> IdeColors.OnSurfaceMuted
-                        state.updateCheckIsError -> IdeColors.Error
-                        state.availableUpdate != null -> IdeColors.Primary
-                        else -> IdeColors.Success
-                    }
-                    Surface(
-                        color = color.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = msg,
-                            color = color,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
             }
         }
 
@@ -422,7 +471,7 @@ fun SettingsScreen(
                     contentColor = IdeColors.OnSurface,
                     action = {
                         TextButton(onClick = { viewModel.clearBanner() }) {
-                            Text("OK", color = IdeColors.Primary)
+                            Text(str.ok, color = IdeColors.Primary)
                         }
                     }
                 ) {
@@ -432,12 +481,90 @@ fun SettingsScreen(
         }
     }
 
+    if (showKnownHostsDialog) {
+        AlertDialog(
+            onDismissRequest = { showKnownHostsDialog = false },
+            containerColor = IdeColors.Surface,
+            title = {
+                SecureDialogWindow(s.screenProtection)
+                Text("${str.knownSshHostsTitle} (${state.knownHosts.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            },
+            text = {
+                if (state.knownHosts.isEmpty()) {
+                    Text(str.noKnownSshHosts, color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        state.knownHosts.forEach { entry ->
+                            Surface(
+                                color = IdeColors.Background,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${entry.host}:${entry.port}",
+                                            color = IdeColors.OnSurface,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                        Text(
+                                            text = entry.keyType,
+                                            color = IdeColors.OnSurfaceMuted,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp
+                                        )
+                                        Text(
+                                            text = entry.fingerprint,
+                                            color = IdeColors.Primary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.removeKnownHost(entry.host, entry.port) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = str.removeKnownHost,
+                                            tint = IdeColors.Error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showKnownHostsDialog = false }) { Text(str.close) }
+            }
+        )
+    }
+
     if (showPinDialog) {
         var pinDraft by remember { mutableStateOf(s.pinCode) }
         AlertDialog(
             onDismissRequest = { showPinDialog = false },
             containerColor = IdeColors.Surface,
-            title = { Text(if (isRu) "PIN-код приложения" else "App PIN Code", fontWeight = FontWeight.Bold) },
+            title = {
+                SecureDialogWindow(s.screenProtection)
+                Text(if (isRu) "PIN-код приложения" else "App PIN Code", fontWeight = FontWeight.Bold)
+            },
             text = {
                 OutlinedTextField(
                     value = pinDraft,
@@ -455,10 +582,10 @@ fun SettingsScreen(
                         viewModel.updateAppLock(s.lockEnabled || pinDraft.isNotEmpty(), pinDraft)
                         showPinDialog = false
                     }
-                ) { Text(if (isRu) "Сохранить" else "Save") }
+                ) { Text(str.save) }
             },
             dismissButton = {
-                TextButton(onClick = { showPinDialog = false }) { Text(if (isRu) "Отмена" else "Cancel") }
+                TextButton(onClick = { showPinDialog = false }) { Text(str.cancel) }
             }
         )
     }
@@ -468,7 +595,10 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showExportBackupDialog = false },
             containerColor = IdeColors.Surface,
-            title = { Text(if (isRu) "Мастер-пароль для бэкапа" else "Backup Master Password", fontWeight = FontWeight.Bold) },
+            title = {
+                SecureDialogWindow(s.screenProtection)
+                Text(if (isRu) "Мастер-пароль для бэкапа" else "Backup Master Password", fontWeight = FontWeight.Bold)
+            },
             text = {
                 OutlinedTextField(
                     value = masterPass,
@@ -489,7 +619,7 @@ fun SettingsScreen(
                 ) { Text(if (isRu) "Экспортировать" else "Export") }
             },
             dismissButton = {
-                TextButton(onClick = { showExportBackupDialog = false }) { Text(if (isRu) "Отмена" else "Cancel") }
+                TextButton(onClick = { showExportBackupDialog = false }) { Text(str.cancel) }
             }
         )
     }
@@ -499,7 +629,10 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { pendingImportBackupUri = null },
             containerColor = IdeColors.Surface,
-            title = { Text(if (isRu) "Расшифровка бэкапа" else "Decrypt Backup", fontWeight = FontWeight.Bold) },
+            title = {
+                SecureDialogWindow(s.screenProtection)
+                Text(if (isRu) "Расшифровка бэкапа" else "Decrypt Backup", fontWeight = FontWeight.Bold)
+            },
             text = {
                 OutlinedTextField(
                     value = masterPass,
@@ -520,7 +653,7 @@ fun SettingsScreen(
                 ) { Text(if (isRu) "Восстановить" else "Restore") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingImportBackupUri = null }) { Text(if (isRu) "Отмена" else "Cancel") }
+                TextButton(onClick = { pendingImportBackupUri = null }) { Text(str.cancel) }
             }
         )
     }

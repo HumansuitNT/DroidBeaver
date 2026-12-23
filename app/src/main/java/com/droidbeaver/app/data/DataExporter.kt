@@ -3,6 +3,7 @@ package com.droidbeaver.app.data
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.QueryResult
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,10 +17,15 @@ enum class ExportFormat(val label: String, val ext: String, val mime: String) {
 
 object DataExporter {
 
-    fun formatResult(result: QueryResult, tableName: String, format: ExportFormat): String = when (format) {
+    fun formatResult(
+        result: QueryResult,
+        tableName: String,
+        format: ExportFormat,
+        dbType: DatabaseType = DatabaseType.MYSQL
+    ): String = when (format) {
         ExportFormat.CSV -> toCsv(result)
         ExportFormat.JSON -> toJson(result)
-        ExportFormat.SQL -> toSqlInserts(result, tableName)
+        ExportFormat.SQL -> toSqlInserts(result, tableName, dbType)
     }
 
     fun formatSingleRowAsJson(columns: List<String>, row: List<String?>): String {
@@ -30,17 +36,36 @@ object DataExporter {
         return obj.toString(2)
     }
 
-    fun formatSingleRowAsInsert(tableName: String, columns: List<String>, row: List<String?>): String {
-        val colList = columns.joinToString(", ") { "`$it`" }
+    fun formatSingleRowAsInsert(
+        tableName: String,
+        columns: List<String>,
+        row: List<String?>,
+        dbType: DatabaseType = DatabaseType.MYSQL
+    ): String {
+        val colList = columns.joinToString(", ") { quoteIdentifier(it, dbType) }
         val valList = columns.indices.joinToString(", ") { i ->
             val v = row.getOrNull(i)
-            if (v == null) "NULL" else "'${v.replace("'", "''")}'"
+            if (v == null) "NULL" else escapeSqlLiteral(v, dbType)
         }
-        return "INSERT INTO `$tableName` ($colList) VALUES ($valList);"
+        return "INSERT INTO ${quoteIdentifier(tableName, dbType)} ($colList) VALUES ($valList);"
+    }
+
+    private fun quoteIdentifier(name: String, dbType: DatabaseType): String = when (dbType) {
+        DatabaseType.POSTGRESQL, DatabaseType.SQLITE -> "\"${name.replace("\"", "\"\"")}\""
+        DatabaseType.MSSQL -> "[${name.replace("]", "]]")}]"
+        else -> "`${name.replace("`", "``")}`"
+    }
+
+    private fun escapeSqlLiteral(value: String, dbType: DatabaseType): String {
+        val escaped = when (dbType) {
+            DatabaseType.MYSQL, DatabaseType.MARIADB -> value.replace("\\", "\\\\").replace("'", "''")
+            else -> value.replace("'", "''")
+        }
+        return "'$escaped'"
     }
 
     private fun toCsv(result: QueryResult): String {
-        val sb = StringBuilder()
+        val sb = StringBuilder("\uFEFF")
         sb.append(result.columns.joinToString(",") { escapeCsv(it) }).append("\n")
         result.rows.forEach { row ->
             sb.append(result.columns.indices.joinToString(",") { i ->
@@ -51,7 +76,7 @@ object DataExporter {
     }
 
     private fun escapeCsv(value: String): String {
-        return if (value.contains(',') || value.contains('"') || value.contains('\n')) {
+        return if (value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')) {
             "\"${value.replace("\"", "\"\"")}\""
         } else {
             value
@@ -70,11 +95,15 @@ object DataExporter {
         return arr.toString(2)
     }
 
-    private fun toSqlInserts(result: QueryResult, tableName: String): String {
+    private fun toSqlInserts(
+        result: QueryResult,
+        tableName: String,
+        dbType: DatabaseType = DatabaseType.MYSQL
+    ): String {
         val safeTable = tableName.ifBlank { "exported_table" }
         val sb = StringBuilder()
         result.rows.forEach { row ->
-            sb.append(formatSingleRowAsInsert(safeTable, result.columns, row)).append("\n")
+            sb.append(formatSingleRowAsInsert(safeTable, result.columns, row, dbType)).append("\n")
         }
         return sb.toString()
     }
@@ -83,7 +112,7 @@ object DataExporter {
         runCatching {
             val exportDir = File(context.cacheDir, "exports")
             if (!exportDir.exists()) exportDir.mkdirs()
-            val safeName = tableName.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").ifBlank { "export" }
+            val safeName = tableName.replace(Regex("[^\\p{L}\\p{N}_\\-]"), "_").ifBlank { "export" }
             val file = File(exportDir, "${safeName}_${System.currentTimeMillis()}.${format.ext}")
             file.writeText(content, Charsets.UTF_8)
 

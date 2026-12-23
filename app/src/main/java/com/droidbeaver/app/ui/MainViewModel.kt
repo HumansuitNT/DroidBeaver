@@ -5,15 +5,19 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.droidbeaver.app.BuildConfig
 import com.droidbeaver.app.data.AppUpdater
 import com.droidbeaver.app.data.BackupManager
 import com.droidbeaver.app.data.ConnectionStorage
 import com.droidbeaver.app.data.DataExporter
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.data.ExportFormat
+import com.droidbeaver.app.data.SecureVault
 import com.droidbeaver.app.engine.DatabaseSession
 import com.droidbeaver.app.engine.DemoDatabaseSeeder
 import com.droidbeaver.app.engine.SessionFactory
+import com.droidbeaver.app.engine.SshHostKeyException
+import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.AppSettings
 import com.droidbeaver.app.model.AppUpdateInfo
 import com.droidbeaver.app.model.AuditActionType
@@ -25,6 +29,7 @@ import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.ErRelation
 import com.droidbeaver.app.model.ErTableNode
 import com.droidbeaver.app.model.IndexInfo
+import com.droidbeaver.app.model.KnownHostEntry
 import com.droidbeaver.app.model.QueryHistoryItem
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SavedFilterPreset
@@ -33,6 +38,7 @@ import com.droidbeaver.app.model.SchemaDiffResult
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.TableInfo
+import com.droidbeaver.app.model.TableUndoSafety
 import com.droidbeaver.app.model.ThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.UUID
 
 enum class WorkspaceTab {
@@ -52,6 +59,17 @@ enum class WorkspaceTab {
 enum class TableSubTab {
     DATA, STRUCTURE, DDL
 }
+
+data class SshHostKeyPrompt(
+    val host: String,
+    val port: Int,
+    val keyType: String,
+    val fingerprint: String,
+    val expectedFingerprint: String? = null,
+    val isMismatch: Boolean = false,
+    val targetConfig: ConnectionConfig,
+    val isTestOnly: Boolean = false
+)
 
 sealed class OpenWorkspaceTab {
     abstract val id: String
@@ -64,6 +82,7 @@ sealed class OpenWorkspaceTab {
         val columns: List<ColumnInfo> = emptyList(),
         val indexes: List<IndexInfo> = emptyList(),
         val ddl: String = "",
+        val undoSafety: TableUndoSafety? = null,
         val data: QueryResult? = null,
         val isLoading: Boolean = false,
         val error: String? = null,
@@ -106,16 +125,20 @@ data class AppUiState(
     val settings: AppSettings = AppSettings(),
     val showSettingsScreen: Boolean = false,
     val isAppLocked: Boolean = false,
+    val vaultKeyResetWarning: Boolean = false,
     val availableUpdate: AppUpdateInfo? = null,
     val updateDownloadProgress: Int? = null,
     val isCheckingUpdate: Boolean = false,
     val updateCheckMessage: String? = null,
     val updateCheckIsError: Boolean = false,
     val connections: List<ConnectionConfig> = emptyList(),
+    val knownHosts: List<KnownHostEntry> = emptyList(),
+    val pendingSshHostKeyPrompt: SshHostKeyPrompt? = null,
     val activeConnection: ConnectionConfig? = null,
     val isConnecting: Boolean = false,
     val connectionError: String? = null,
     val statusBanner: String? = null,
+    val bannerUndoEntryId: String? = null,
     val importProgress: String? = null,
 
     // Workspace bottom section
@@ -168,7 +191,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = ConnectionStorage(application)
     private var session: DatabaseSession? = null
     private var sqlTabCounter = 1
-    private var sqlJob: Job? = null
+    private val sqlJobs = mutableMapOf<String, Job>()
+    private var pendingTestCallback: ((Result<String>) -> Unit)? = null
     private var backgroundTimestamp: Long = 0L
 
     private val _uiState = MutableStateFlow(AppUiState())
@@ -176,21 +200,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshSavedData()
-        if (_uiState.value.settings.autoCheckUpdates) {
+        if (BuildConfig.SELF_UPDATE_ENABLED && _uiState.value.settings.autoCheckUpdates) {
             checkForUpdates(manual = false)
         }
     }
 
+    private fun isRu(): Boolean = _uiState.value.settings.language == AppLanguage.RU
+
     private fun refreshSavedData() {
-        val loadedSettings = storage.loadSettings()
+        var loadedSettings = storage.loadSettings()
+        val loadedConns = storage.loadConnections()
+        val loadedHosts = storage.getAllKnownHosts()
+        if (SecureVault.keyResetDetected && loadedSettings.lockEnabled && loadedSettings.pinCode.isBlank()) {
+            loadedSettings = loadedSettings.copy(lockEnabled = false)
+            storage.saveSettings(loadedSettings)
+        }
         _uiState.update {
             it.copy(
                 settings = loadedSettings,
                 isAppLocked = loadedSettings.lockEnabled,
-                connections = storage.loadConnections(),
+                vaultKeyResetWarning = SecureVault.keyResetDetected,
+                connections = loadedConns,
+                knownHosts = loadedHosts,
                 queryHistory = storage.loadHistory(),
                 savedScripts = storage.loadSavedScripts(),
                 filterPresets = storage.loadFilterPresets()
+            )
+        }
+    }
+
+    fun dismissVaultKeyResetWarning() {
+        SecureVault.clearKeyResetFlag()
+        _uiState.update { it.copy(vaultKeyResetWarning = false) }
+    }
+
+    fun updateScreenProtection(enabled: Boolean) {
+        updateSettings { it.copy(screenProtection = enabled) }
+    }
+
+    fun removeKnownHost(host: String, port: Int) {
+        storage.removeKnownHostFingerprint(host, port)
+        _uiState.update {
+            it.copy(
+                knownHosts = storage.getAllKnownHosts(),
+                statusBanner = if (isRu()) "SSH-хост $host:$port удалён" else "SSH host $host:$port removed",
+                bannerUndoEntryId = null
             )
         }
     }
@@ -211,7 +265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSettings() {
-        _uiState.update { it.copy(showSettingsScreen = true) }
+        _uiState.update { it.copy(showSettingsScreen = true, knownHosts = storage.getAllKnownHosts()) }
     }
 
     fun closeSettings() {
@@ -227,16 +281,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearQueryHistory() {
         storage.clearHistory()
-        _uiState.update { it.copy(queryHistory = emptyList(), statusBanner = "История запросов очищена") }
+        _uiState.update {
+            it.copy(
+                queryHistory = emptyList(),
+                statusBanner = if (isRu()) "История запросов очищена" else "Query history cleared",
+                bannerUndoEntryId = null
+            )
+        }
     }
 
     fun exportEncryptedBackup(masterPassword: String) {
-        val res = runCatching {
-            val enc = BackupManager.encryptBackup(_uiState.value.connections, _uiState.value.savedScripts, masterPassword)
-            BackupManager.shareEncryptedBackup(getApplication(), enc).getOrThrow()
+        viewModelScope.launch {
+            val conns = _uiState.value.connections
+            val scripts = _uiState.value.savedScripts
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val enc = BackupManager.encryptBackup(conns, scripts, masterPassword)
+                    BackupManager.shareEncryptedBackup(getApplication(), enc).getOrThrow()
+                }
+            }
+            if (res.isSuccess) {
+                showBanner(if (isRu()) "Зашифрованный бэкап готов к сохранению" else "Encrypted backup ready to share")
+            } else {
+                showBanner(if (isRu()) "Ошибка бэкапа: ${res.exceptionOrNull()?.localizedMessage}" else "Backup error: ${res.exceptionOrNull()?.localizedMessage}")
+            }
         }
-        if (res.isSuccess) showBanner("Зашифрованный бэкап готов к сохранению")
-        else showBanner("Ошибка бэкапа: ${res.exceptionOrNull()?.localizedMessage}")
     }
 
     fun importEncryptedBackup(uri: Uri, masterPassword: String) {
@@ -266,13 +335,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkForUpdates(manual: Boolean = false) {
+        if (!BuildConfig.SELF_UPDATE_ENABLED) return
         viewModelScope.launch {
             val installedVer = AppUpdater.getInstalledVersionName(getApplication())
             if (manual) {
                 _uiState.update {
                     it.copy(
                         isCheckingUpdate = true,
-                        updateCheckMessage = "Проверка обновлений на GitHub...",
+                        updateCheckMessage = if (isRu()) "Проверка обновлений на GitHub..." else "Checking GitHub Releases...",
                         updateCheckIsError = false
                     )
                 }
@@ -280,8 +350,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = AppUpdater.checkForUpdate(getApplication(), storage.getLastInstalledReleaseTag())
             res.onSuccess { info ->
                 val msg = when {
-                    info != null -> "⬆ Найдено обновление: ${info.tagName}"
-                    manual -> "✓ Обновлений не найдено (у вас последняя версия v$installedVer)"
+                    info != null -> if (isRu()) "⬆ Найдено обновление: ${info.tagName}" else "⬆ Update available: ${info.tagName}"
+                    manual -> if (isRu()) "✓ Обновлений не найдено (у вас последняя версия v$installedVer)" else "✓ Up to date (v$installedVer)"
                     else -> _uiState.value.updateCheckMessage
                 }
                 _uiState.update {
@@ -296,7 +366,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isCheckingUpdate = false,
-                        updateCheckMessage = if (manual) "✕ Ошибка проверки: ${err.localizedMessage ?: "нет связи с GitHub"}" else it.updateCheckMessage,
+                        updateCheckMessage = if (manual) {
+                            if (isRu()) "✕ Ошибка проверки: ${err.localizedMessage ?: "нет связи с GitHub"}"
+                            else "✕ Check failed: ${err.localizedMessage ?: "GitHub unreachable"}"
+                        } else it.updateCheckMessage,
                         updateCheckIsError = manual
                     )
                 }
@@ -309,10 +382,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun installAvailableUpdate() {
+        if (!BuildConfig.SELF_UPDATE_ENABLED) return
         val info = _uiState.value.availableUpdate ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(updateDownloadProgress = 0) }
-            val res = AppUpdater.downloadAndInstallApk(getApplication(), info.apkDownloadUrl) { pct ->
+            val res = AppUpdater.downloadAndInstallApk(
+                context = getApplication(),
+                downloadUrl = info.apkDownloadUrl,
+                sha256DownloadUrl = info.sha256DownloadUrl
+            ) { pct ->
                 _uiState.update { it.copy(updateDownloadProgress = pct) }
             }
             if (res.isSuccess) {
@@ -322,7 +400,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         updateDownloadProgress = null,
-                        statusBanner = "Ошибка загрузки обновления: ${res.exceptionOrNull()?.localizedMessage}"
+                        statusBanner = if (isRu()) "Ошибка загрузки обновления: ${res.exceptionOrNull()?.localizedMessage}"
+                        else "Update download failed: ${res.exceptionOrNull()?.localizedMessage}",
+                        bannerUndoEntryId = null
                     )
                 }
             }
@@ -335,7 +415,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateAppLock(enabled: Boolean, pin: String) {
         updateSettings { it.copy(lockEnabled = enabled, pinCode = pin) }
-        showBanner(if (enabled) "Защита при входе включена" else "Защита при входе отключена")
+        showBanner(
+            if (enabled) (if (isRu()) "Защита при входе включена" else "App lock enabled")
+            else (if (isRu()) "Защита при входе отключена" else "App lock disabled")
+        )
     }
 
     fun toggleDarkTheme() {
@@ -350,11 +433,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearBanner() {
-        _uiState.update { it.copy(statusBanner = null, connectionError = null) }
+        _uiState.update { it.copy(statusBanner = null, bannerUndoEntryId = null, connectionError = null) }
     }
 
-    fun showBanner(msg: String) {
-        _uiState.update { it.copy(statusBanner = msg) }
+    fun showBanner(msg: String, undoEntryId: String? = null) {
+        _uiState.update { it.copy(statusBanner = msg, bannerUndoEntryId = undoEntryId) }
     }
 
     fun saveConnection(config: ConnectionConfig) {
@@ -362,28 +445,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val idx = current.indexOfFirst { it.id == config.id }
         if (idx >= 0) current[idx] = config else current.add(0, config)
         storage.saveConnections(current)
-        _uiState.update { it.copy(connections = current, statusBanner = "Подключение «${config.name}» сохранено") }
+        _uiState.update {
+            it.copy(
+                connections = current,
+                statusBanner = if (isRu()) "Подключение «${config.name}» сохранено" else "Connection '${config.name}' saved",
+                bannerUndoEntryId = null
+            )
+        }
     }
 
     fun deleteConnection(id: String) {
         if (_uiState.value.activeConnection?.id == id) disconnect()
         val updated = _uiState.value.connections.filterNot { it.id == id }
         storage.saveConnections(updated)
-        _uiState.update { it.copy(connections = updated, statusBanner = "Подключение удалено") }
+        _uiState.update {
+            it.copy(
+                connections = updated,
+                statusBanner = if (isRu()) "Подключение удалено" else "Connection deleted",
+                bannerUndoEntryId = null
+            )
+        }
+    }
+
+    private fun findSshHostKeyException(ex: Throwable?): SshHostKeyException? {
+        var cur: Throwable? = ex
+        while (cur != null) {
+            if (cur is SshHostKeyException) return cur
+            cur = cur.cause
+        }
+        return null
+    }
+
+    private fun toSshPrompt(
+        sshEx: SshHostKeyException,
+        config: ConnectionConfig,
+        isTestOnly: Boolean
+    ): SshHostKeyPrompt = when (sshEx) {
+        is SshHostKeyException.UnknownHost -> SshHostKeyPrompt(
+            host = sshEx.host,
+            port = sshEx.port,
+            keyType = sshEx.keyType,
+            fingerprint = sshEx.fingerprint,
+            expectedFingerprint = null,
+            isMismatch = false,
+            targetConfig = config,
+            isTestOnly = isTestOnly
+        )
+        is SshHostKeyException.KeyMismatch -> SshHostKeyPrompt(
+            host = sshEx.host,
+            port = sshEx.port,
+            keyType = sshEx.keyType,
+            fingerprint = sshEx.actualFingerprint,
+            expectedFingerprint = sshEx.expectedFingerprint,
+            isMismatch = true,
+            targetConfig = config,
+            isTestOnly = isTestOnly
+        )
+    }
+
+    fun acceptSshHostKey() {
+        val prompt = _uiState.value.pendingSshHostKeyPrompt ?: return
+        storage.saveKnownHostFingerprint(prompt.host, prompt.port, prompt.keyType, prompt.fingerprint)
+        val savedCallback = pendingTestCallback
+        pendingTestCallback = null
+        _uiState.update {
+            it.copy(
+                pendingSshHostKeyPrompt = null,
+                knownHosts = storage.getAllKnownHosts()
+            )
+        }
+        if (prompt.isTestOnly && savedCallback != null) {
+            testConnection(prompt.targetConfig, savedCallback)
+        } else {
+            connect(prompt.targetConfig)
+        }
+    }
+
+    fun dismissSshHostKeyPrompt() {
+        val savedCallback = pendingTestCallback
+        pendingTestCallback = null
+        _uiState.update { it.copy(pendingSshHostKeyPrompt = null, isConnecting = false) }
+        savedCallback?.invoke(
+            Result.failure(
+                SecurityException(if (isRu()) "Ключ SSH-хоста отклонён пользователем" else "SSH host key rejected by user")
+            )
+        )
     }
 
     fun testConnection(config: ConnectionConfig, onResult: (Result<String>) -> Unit) {
         viewModelScope.launch {
             val s = _uiState.value.settings
-            val tempSession = SessionFactory.create(config).also {
+            val tempSession = SessionFactory.create(config, knownHostStore = storage).also {
                 it.applyRuntimeSettings(s.connectTimeoutSec, s.queryTimeoutSec, s.sqlMaxRows)
             }
-            onResult(tempSession.testConnection())
+            val res = tempSession.testConnection()
+            val sshEx = findSshHostKeyException(res.exceptionOrNull())
+            if (sshEx != null) {
+                pendingTestCallback = onResult
+                _uiState.update { it.copy(pendingSshHostKeyPrompt = toSshPrompt(sshEx, config, isTestOnly = true)) }
+            } else {
+                onResult(res)
+            }
         }
     }
 
     fun importSqliteFile(uri: Uri, onImported: (Result<String>) -> Unit) {
-        onImported(storage.importSqliteFromUri(uri).map { it.absolutePath })
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                storage.importSqliteFromUri(uri).map { it.absolutePath }
+            }
+            onImported(res)
+        }
     }
 
     fun createNewSqliteFile(name: String): String =
@@ -395,8 +567,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun connect(config: ConnectionConfig) {
         viewModelScope.launch {
             session?.disconnect()
-            _uiState.update { it.copy(isConnecting = true, connectionError = null, statusBanner = null) }
-            val newSession = SessionFactory.create(config).also {
+            _uiState.update {
+                it.copy(
+                    isConnecting = true,
+                    connectionError = null,
+                    statusBanner = null,
+                    bannerUndoEntryId = null
+                )
+            }
+            val newSession = SessionFactory.create(config, knownHostStore = storage).also {
                 val s = _uiState.value.settings
                 it.applyRuntimeSettings(s.connectTimeoutSec, s.queryTimeoutSec, s.sqlMaxRows)
             }
@@ -427,6 +606,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadSchemasAndTables()
             } else {
                 val ex = result.exceptionOrNull()
+                val sshEx = findSshHostKeyException(ex)
+                if (sshEx != null) {
+                    _uiState.update {
+                        it.copy(
+                            isConnecting = false,
+                            pendingSshHostKeyPrompt = toSshPrompt(sshEx, config, isTestOnly = false)
+                        )
+                    }
+                    return@launch
+                }
                 val detailed = buildString {
                     if (ex != null) {
                         append(ex::class.java.simpleName)
@@ -435,7 +624,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (!msg.isNullOrBlank()) append(": ").append(msg)
                         if (!causeMsg.isNullOrBlank() && causeMsg != msg) append("\nПричина: ").append(causeMsg)
                     } else {
-                        append("Ошибка подключения")
+                        append(if (isRu()) "Ошибка подключения" else "Connection error")
                     }
                 }
                 _uiState.update { it.copy(isConnecting = false, connectionError = detailed) }
@@ -444,7 +633,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
-        sqlJob?.cancel()
+        sqlJobs.values.forEach { it.cancel() }
+        sqlJobs.clear()
         session?.disconnect()
         session = null
         _uiState.update {
@@ -457,7 +647,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeTabId = null,
                 auditLog = emptyList(),
                 erNodes = emptyList(),
-                erRelations = emptyList()
+                erRelations = emptyList(),
+                bannerUndoEntryId = null
             )
         }
     }
@@ -485,6 +676,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeOpenTab(tabId: String) {
+        sqlJobs.remove(tabId)?.cancel()
         val remaining = _uiState.value.openTabs.filterNot { it.id == tabId }
         val newActive = if (_uiState.value.activeTabId == tabId) remaining.lastOrNull()?.id else _uiState.value.activeTabId
         val nextSection = when (remaining.firstOrNull { it.id == newActive }) {
@@ -625,6 +817,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val cols = activeSession.getTableColumns(tab.table.schema, tab.table.name).getOrElse { emptyList() }
             val idxs = activeSession.getTableIndexes(tab.table.schema, tab.table.name).getOrElse { emptyList() }
             val ddl = activeSession.getTableDdl(tab.table.schema, tab.table.name).getOrElse { "-- DDL недоступен" }
+            val safety = activeSession.getTableUndoSafety(tab.table.schema, tab.table.name).getOrNull()
 
             if (cols.isNotEmpty()) {
                 _uiState.update { s ->
@@ -651,6 +844,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     columns = cols,
                     indexes = idxs,
                     ddl = ddl,
+                    undoSafety = safety,
                     data = dataRes.getOrNull(),
                     error = dataRes.exceptionOrNull()?.localizedMessage,
                     isLoading = false
@@ -859,6 +1053,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
             if (res.isSuccess) {
+                _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
                 showBanner("Колонка «${name.trim()}» добавлена")
                 loadTableTabAll(tab.id)
             } else {
@@ -881,6 +1076,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
             if (res.isSuccess) {
+                _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
                 showBanner("Колонка переименована: $oldName → ${newName.trim()}")
                 loadTableTabAll(tab.id)
             } else {
@@ -900,6 +1096,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
             if (res.isSuccess) {
+                _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
                 showBanner("Колонка «$colName» удалена")
                 loadTableTabAll(tab.id)
             } else {
@@ -1051,14 +1248,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val picked = tab.selectedRowIndices.sorted().mapNotNull { data.rows.getOrNull(it) }
         if (picked.isEmpty()) return
         val subset = data.copy(rows = picked, affectedRows = picked.size)
-        val content = DataExporter.formatResult(subset, "${tab.table.name}_selected", format)
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
+        val content = DataExporter.formatResult(subset, "${tab.table.name}_selected", format, dbType)
         DataExporter.shareExport(getApplication(), "${tab.table.name}_selected", content, format)
             .onFailure { showBanner("Ошибка экспорта: ${it.localizedMessage}") }
     }
 
     fun deleteSelectedRows() {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — удаление заблокировано")
+            showBanner(if (isRu()) "Режим «Только чтение» — удаление заблокировано" else "Read-only mode — delete blocked")
             return
         }
         val activeSession = session ?: return
@@ -1066,9 +1264,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val data = tab.data ?: return
         val indices = tab.selectedRowIndices.sortedDescending()
         if (indices.isEmpty()) return
+        val canSafeUndo = tab.undoSafety?.isSafeForDeleteUndo != false
 
         viewModelScope.launch {
             var deleted = 0
+            var lastEntryId: String? = null
             indices.forEach { rowIdx ->
                 val row = data.rows.getOrNull(rowIdx) ?: return@forEach
                 val pkValues = extractRowKey(tab.columns, data.columns, row)
@@ -1077,8 +1277,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
                 if (res.isSuccess) {
                     deleted += res.getOrDefault(0)
-                    recordAudit(
-                        AuditLogEntry(
+                    if (canSafeUndo) {
+                        val entry = AuditLogEntry(
                             schema = tab.table.schema,
                             tableName = tab.table.name,
                             action = AuditActionType.DELETE,
@@ -1086,11 +1286,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             pkValues = pkValues,
                             oldRowValues = fullRowMap
                         )
-                    )
+                        recordAudit(entry)
+                        lastEntryId = entry.id
+                    }
                 }
             }
             updateTableTab(tab.id) { it.copy(selectedRowIndices = emptySet(), multiSelectMode = false) }
-            showBanner("Удалено строк: $deleted (можно откатить ↩)")
+            if (canSafeUndo && lastEntryId != null) {
+                showBanner(
+                    if (isRu()) "Удалено строк: $deleted" else "Deleted rows: $deleted",
+                    undoEntryId = lastEntryId
+                )
+            } else {
+                showBanner(
+                    if (isRu()) "Удалено строк: $deleted (откат недоступен для этой таблицы)"
+                    else "Deleted rows: $deleted (Undo disabled for this table)"
+                )
+            }
             loadTableTabDataOnly(tab.id)
             loadSchemasAndTables()
         }
@@ -1112,7 +1324,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateCell(rowIndex: Int, colIndex: Int, newValue: String?) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — изменение заблокировано")
+            showBanner(if (isRu()) "Режим «Только чтение» — изменение заблокировано" else "Read-only mode — edit blocked")
             return
         }
         val activeSession = session ?: return
@@ -1121,16 +1333,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val row = data.rows.getOrNull(rowIndex) ?: return
         val targetCol = data.columns.getOrNull(colIndex) ?: return
         val oldValue = row.getOrNull(colIndex)
+        if (oldValue == newValue) {
+            showBanner(if (isRu()) "Нет изменений" else "No changes")
+            return
+        }
         val pkValues = extractRowKey(tab.columns, data.columns, row)
+        val canSafeUndo = tab.undoSafety?.isSafeForUpdateUndo != false
 
         viewModelScope.launch {
             val res = activeSession.updateCell(tab.table.schema, tab.table.name, pkValues, targetCol, newValue)
             if (res.isSuccess) {
-                val updatedPk = pkValues.toMutableMap().apply {
-                    if (containsKey(targetCol)) put(targetCol, newValue)
-                }
-                recordAudit(
-                    AuditLogEntry(
+                if (canSafeUndo) {
+                    val updatedPk = pkValues.toMutableMap().apply {
+                        if (containsKey(targetCol)) put(targetCol, newValue)
+                    }
+                    val entry = AuditLogEntry(
                         schema = tab.table.schema,
                         tableName = tab.table.name,
                         action = AuditActionType.UPDATE,
@@ -1139,8 +1356,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         oldRowValues = mapOf(targetCol to oldValue),
                         newValues = mapOf(targetCol to newValue)
                     )
-                )
-                showBanner("Обновлено (доступен откат ↩)")
+                    recordAudit(entry)
+                    showBanner(if (isRu()) "Обновлено" else "Updated", undoEntryId = entry.id)
+                } else {
+                    showBanner(
+                        if (isRu()) "Обновлено (откат отключён для этой таблицы)"
+                        else "Updated (Undo disabled for this table)"
+                    )
+                }
                 loadTableTabDataOnly(tab.id)
             } else {
                 updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка обновления") }
@@ -1150,14 +1373,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateRowMultipleColumns(rowIndex: Int, updatedValues: Map<String, String?>) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — изменение заблокировано")
+            showBanner(if (isRu()) "Режим «Только чтение» — изменение заблокировано" else "Read-only mode — edit blocked")
             return
         }
         val activeSession = session ?: return
         val tab = _uiState.value.activeTableTab ?: return
         val data = tab.data ?: return
         val row = data.rows.getOrNull(rowIndex) ?: return
-        var currentPk = extractRowKey(tab.columns, data.columns, row).toMutableMap()
+        val currentPk = extractRowKey(tab.columns, data.columns, row).toMutableMap()
+        val canSafeUndo = tab.undoSafety?.isSafeForUpdateUndo != false
 
         viewModelScope.launch {
             val oldChanged = linkedMapOf<String, String?>()
@@ -1178,23 +1402,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-            if (oldChanged.isNotEmpty()) {
-                recordAudit(
-                    AuditLogEntry(
-                        schema = tab.table.schema,
-                        tableName = tab.table.name,
-                        action = AuditActionType.UPDATE,
-                        summary = "Изменено ${oldChanged.size} полей в ${tab.table.name}",
-                        pkValues = currentPk,
-                        oldRowValues = oldChanged,
-                        newValues = newChanged
-                    )
+            if (oldChanged.isEmpty() && firstError == null) {
+                showBanner(if (isRu()) "Нет изменений" else "No changes")
+                return@launch
+            }
+            var entryId: String? = null
+            if (oldChanged.isNotEmpty() && canSafeUndo) {
+                val entry = AuditLogEntry(
+                    schema = tab.table.schema,
+                    tableName = tab.table.name,
+                    action = AuditActionType.UPDATE,
+                    summary = "Изменено ${oldChanged.size} полей в ${tab.table.name}",
+                    pkValues = currentPk,
+                    oldRowValues = oldChanged,
+                    newValues = newChanged
                 )
+                recordAudit(entry)
+                entryId = entry.id
             }
             if (firstError != null) {
                 updateTableTab(tab.id) { it.copy(error = firstError) }
+            } else if (canSafeUndo && entryId != null) {
+                showBanner(
+                    if (isRu()) "Сохранено изменений: ${oldChanged.size}" else "Saved changes: ${oldChanged.size}",
+                    undoEntryId = entryId
+                )
             } else {
-                showBanner("Сохранено изменений: ${oldChanged.size} (доступен откат ↩)")
+                showBanner(
+                    if (isRu()) "Сохранено изменений: ${oldChanged.size} (откат отключён)"
+                    else "Saved changes: ${oldChanged.size} (Undo disabled)"
+                )
             }
             loadTableTabDataOnly(tab.id)
         }
@@ -1202,24 +1439,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun insertRow(values: Map<String, String?>) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — вставка заблокирована")
+            showBanner(if (isRu()) "Режим «Только чтение» — вставка заблокирована" else "Read-only mode — insert blocked")
             return
         }
         val activeSession = session ?: return
         val tab = _uiState.value.activeTableTab ?: return
+        val nonNullValues = values.filterValues { it != null }
+        val canSafeUndo = tab.undoSafety?.isSafeForDeleteUndo != false && nonNullValues.isNotEmpty()
         viewModelScope.launch {
             val res = activeSession.insertRow(tab.table.schema, tab.table.name, values)
             if (res.isSuccess) {
-                recordAudit(
-                    AuditLogEntry(
+                if (canSafeUndo) {
+                    val entry = AuditLogEntry(
                         schema = tab.table.schema,
                         tableName = tab.table.name,
                         action = AuditActionType.INSERT,
                         summary = "Добавлена строка в ${tab.table.name}",
-                        newValues = values.filterValues { it != null }
+                        newValues = nonNullValues
                     )
-                )
-                showBanner("Строка добавлена (доступен откат ↩)")
+                    recordAudit(entry)
+                    showBanner(if (isRu()) "Строка добавлена" else "Row inserted", undoEntryId = entry.id)
+                } else {
+                    showBanner(
+                        if (isRu()) "Строка добавлена (откат отключён для этой таблицы)"
+                        else "Row inserted (Undo disabled for this table)"
+                    )
+                }
                 loadTableTabDataOnly(tab.id)
                 loadSchemasAndTables()
             } else {
@@ -1230,7 +1475,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteRow(rowIndex: Int) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — удаление заблокировано")
+            showBanner(if (isRu()) "Режим «Только чтение» — удаление заблокировано" else "Read-only mode — delete blocked")
             return
         }
         val activeSession = session ?: return
@@ -1240,12 +1485,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val pkValues = extractRowKey(tab.columns, data.columns, row)
         val fullRowMap = linkedMapOf<String, String?>()
         data.columns.forEachIndexed { idx, col -> fullRowMap[col] = row.getOrNull(idx) }
+        val canSafeUndo = tab.undoSafety?.isSafeForDeleteUndo != false
 
         viewModelScope.launch {
             val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
             if (res.isSuccess) {
-                recordAudit(
-                    AuditLogEntry(
+                if (canSafeUndo) {
+                    val entry = AuditLogEntry(
                         schema = tab.table.schema,
                         tableName = tab.table.name,
                         action = AuditActionType.DELETE,
@@ -1253,8 +1499,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         pkValues = pkValues,
                         oldRowValues = fullRowMap
                     )
-                )
-                showBanner("Строка удалена (нажмите ↩ чтобы вернуть)")
+                    recordAudit(entry)
+                    showBanner(if (isRu()) "Строка удалена" else "Row deleted", undoEntryId = entry.id)
+                } else {
+                    showBanner(
+                        if (isRu()) "Строка удалена (откат отключён для этой таблицы)"
+                        else "Row deleted (Undo disabled for this table)"
+                    )
+                }
                 loadTableTabDataOnly(tab.id)
                 loadSchemasAndTables()
             } else {
@@ -1306,13 +1558,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { state ->
                     state.copy(
                         auditLog = state.auditLog.map { if (it.id == entryId) it.copy(reverted = true) else it },
-                        statusBanner = "Откат выполнен: ${entry.summary}"
+                        statusBanner = if (isRu()) "Откат выполнен: ${entry.summary}" else "Reverted: ${entry.summary}",
+                        bannerUndoEntryId = null
                     )
                 }
-                _uiState.value.activeTableTab?.let { loadTableTabDataOnly(it.id) }
+                val matchingTabs = _uiState.value.openTabs
+                    .filterIsInstance<OpenWorkspaceTab.TableTab>()
+                    .filter { it.table.name.equals(entry.tableName, ignoreCase = true) && it.table.schema == entry.schema }
+                if (matchingTabs.isNotEmpty()) {
+                    matchingTabs.forEach { loadTableTabDataOnly(it.id) }
+                } else {
+                    _uiState.value.activeTableTab?.let { loadTableTabDataOnly(it.id) }
+                }
                 loadSchemasAndTables()
             } else {
-                showBanner("Не удалось откатить: ${res.exceptionOrNull()?.localizedMessage}")
+                showBanner(
+                    if (isRu()) "Не удалось откатить: ${res.exceptionOrNull()?.localizedMessage}"
+                    else "Undo failed: ${res.exceptionOrNull()?.localizedMessage}"
+                )
             }
         }
     }
@@ -1403,7 +1666,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     importProgress = null,
-                    statusBanner = "SQL-дамп выполнен: успешно $ok, ошибок $failed"
+                    erNodes = emptyList(),
+                    erRelations = emptyList(),
+                    statusBanner = "SQL-дамп выполнен: успешно $ok, ошибок $failed",
+                    bannerUndoEntryId = null
                 )
             }
             loadSchemasAndTables()
@@ -1417,15 +1683,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (idx >= 0 && c.moveToFirst()) name = c.getString(idx) ?: name
         }
-        val text = resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
             ?: error("Не удалось открыть файл")
+        val text = DataImporter.decodeTextBytes(bytes)
         name to text
     }
 
     fun exportActiveTable(format: ExportFormat) {
         val tab = _uiState.value.activeTableTab ?: return
         val data = tab.data ?: return
-        val content = DataExporter.formatResult(data, tab.table.name, format)
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
+        val content = DataExporter.formatResult(data, tab.table.name, format, dbType)
         DataExporter.shareExport(getApplication(), tab.table.name, content, format)
             .onFailure { showBanner("Ошибка экспорта: ${it.localizedMessage}") }
     }
@@ -1433,7 +1701,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportActiveSqlResult(format: ExportFormat) {
         val tab = _uiState.value.activeSqlTab ?: return
         val data = tab.activeResult ?: return
-        val content = DataExporter.formatResult(data, tab.title, format)
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
+        val content = DataExporter.formatResult(data, tab.title, format, dbType)
         DataExporter.shareExport(getApplication(), tab.title, content, format)
             .onFailure { showBanner("Ошибка экспорта: ${it.localizedMessage}") }
     }
@@ -1470,11 +1739,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelSql() {
-        session?.cancelCurrentQuery()
-        sqlJob?.cancel()
-        sqlJob = null
         val tabId = _uiState.value.activeSqlTab?.id ?: return
-        updateSqlTab(tabId) { it.copy(isRunning = false, error = "Запрос отменён пользователем") }
+        session?.cancelCurrentQuery()
+        sqlJobs.remove(tabId)?.cancel()
+        updateSqlTab(tabId) {
+            it.copy(
+                isRunning = false,
+                error = if (isRu()) "Запрос отменён пользователем" else "Query cancelled by user"
+            )
+        }
     }
 
     fun explainSql(sqlOverride: String? = null) {
@@ -1483,65 +1756,219 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val raw = (sqlOverride ?: sqlTab.sqlText).trim()
         val firstStmt = DataImporter.splitSqlStatements(raw).firstOrNull() ?: return
 
-        sqlJob?.cancel()
-        sqlJob = viewModelScope.launch {
+        sqlJobs.remove(sqlTab.id)?.cancel()
+        val job = viewModelScope.launch {
             updateSqlTab(sqlTab.id) { it.copy(isRunning = true, error = null) }
-            val res = activeSession.explainQuery(firstStmt)
-            if (res.isSuccess) {
-                val r = res.getOrThrow().copy(title = "EXPLAIN")
-                updateSqlTab(sqlTab.id) {
-                    it.copy(results = listOf(r), selectedResultIndex = 0, error = null, isRunning = false)
+            try {
+                val res = activeSession.explainQuery(firstStmt)
+                if (res.isSuccess) {
+                    val r = res.getOrThrow().copy(title = "EXPLAIN")
+                    updateSqlTab(sqlTab.id) {
+                        it.copy(results = listOf(r), selectedResultIndex = 0, error = null, isRunning = false)
+                    }
+                } else {
+                    updateSqlTab(sqlTab.id) {
+                        it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка EXPLAIN", isRunning = false)
+                    }
                 }
-            } else {
+            } catch (_: CancellationException) {
                 updateSqlTab(sqlTab.id) {
-                    it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка EXPLAIN", isRunning = false)
+                    it.copy(isRunning = false, error = if (isRu()) "Запрос отменён" else "Query cancelled")
                 }
+            } finally {
+                sqlJobs.remove(sqlTab.id)
             }
         }
+        sqlJobs[sqlTab.id] = job
+    }
+
+    fun findStatementAtCursor(sql: String, cursorPos: Int): String? {
+        if (sql.isBlank()) return null
+        val safeCursor = cursorPos.coerceIn(0, sql.length)
+        val isRedis = _uiState.value.activeConnection?.type == DatabaseType.REDIS
+        if (isRedis) {
+            var lineStart = 0
+            sql.lines().forEach { line ->
+                val lineEnd = lineStart + line.length
+                if (safeCursor in lineStart..lineEnd) {
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) return trimmed
+                }
+                lineStart = lineEnd + 1
+            }
+            return sql.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+        }
+
+        // Span-aware SQL statement splitter matching DataImporter.splitSqlStatements rules
+        val spans = mutableListOf<Triple<Int, Int, String>>()
+        var segStart = 0
+        var hasCode = false
+        var inSingle = false
+        var inDouble = false
+        var inBacktick = false
+        var inLineComment = false
+        var inBlockComment = false
+        var dollarTag: String? = null
+
+        var i = 0
+        val len = sql.length
+        while (i < len) {
+            val ch = sql[i]
+            val next = if (i + 1 < len) sql[i + 1] else '\u0000'
+            if (inLineComment) {
+                if (ch == '\n') inLineComment = false
+                i++; continue
+            }
+            if (inBlockComment) {
+                if (ch == '*' && next == '/') { inBlockComment = false; i += 2; continue }
+                i++; continue
+            }
+            if (dollarTag != null) {
+                if (sql.startsWith(dollarTag, i)) { i += dollarTag.length; dollarTag = null; continue }
+                i++; continue
+            }
+            if (inSingle) {
+                if (ch == '\\' && next != '\u0000') { i += 2; continue }
+                if (ch == '\'') {
+                    if (next == '\'') { i += 2; continue }
+                    inSingle = false
+                }
+                i++; continue
+            }
+            if (inDouble) {
+                if (ch == '"') {
+                    if (next == '"') { i += 2; continue }
+                    inDouble = false
+                }
+                i++; continue
+            }
+            if (inBacktick) {
+                if (ch == '`') {
+                    if (next == '`') { i += 2; continue }
+                    inBacktick = false
+                }
+                i++; continue
+            }
+            if (ch == '-' && next == '-') { inLineComment = true; i += 2; continue }
+            if (ch == '#') { inLineComment = true; i++; continue }
+            if (ch == '/' && next == '*') { inBlockComment = true; i += 2; continue }
+            if (ch == '$') {
+                val tag = matchDollarTag(sql, i)
+                if (tag != null) { dollarTag = tag; hasCode = true; i += tag.length; continue }
+            }
+            if (ch == ';') {
+                val stmt = sql.substring(segStart, i).trim()
+                if (hasCode && stmt.isNotEmpty()) {
+                    spans.add(Triple(segStart, i + 1, stmt))
+                }
+                segStart = i + 1
+                hasCode = false
+                i++; continue
+            }
+            when (ch) {
+                '\'' -> { inSingle = true; hasCode = true }
+                '"' -> { inDouble = true; hasCode = true }
+                '`' -> { inBacktick = true; hasCode = true }
+                else -> if (!ch.isWhitespace()) hasCode = true
+            }
+            i++
+        }
+        val tail = sql.substring(segStart).trim()
+        if (hasCode && tail.isNotEmpty()) {
+            spans.add(Triple(segStart, len, tail))
+        }
+        if (spans.isEmpty()) return DataImporter.splitSqlStatements(sql).firstOrNull()
+        return spans.firstOrNull { (start, end, _) -> safeCursor in start..end }?.third
+            ?: spans.lastOrNull { (start, _, _) -> start <= safeCursor }?.third
+            ?: spans.first().third
+    }
+
+    private fun matchDollarTag(sql: String, start: Int): String? {
+        if (start >= sql.length || sql[start] != '$') return null
+        if (start + 1 < sql.length && sql[start + 1] == '$') return "$$"
+        var j = start + 1
+        if (j < sql.length && (sql[j].isLetter() || sql[j] == '_')) {
+            j++
+            while (j < sql.length && (sql[j].isLetterOrDigit() || sql[j] == '_')) j++
+            if (j < sql.length && sql[j] == '$') return sql.substring(start, j + 1)
+        }
+        return null
+    }
+
+    fun executeSqlAtCursor(sql: String, cursorPos: Int) {
+        val stmt = findStatementAtCursor(sql, cursorPos) ?: return
+        executeSql(stmt)
     }
 
     fun executeSql(sqlOverride: String? = null) {
         val activeSession = session ?: return
-        val connId = _uiState.value.activeConnection?.id ?: return
+        val activeConn = _uiState.value.activeConnection ?: return
+        val connId = activeConn.id
+        val isRedis = activeConn.type == DatabaseType.REDIS
         val sqlTab = _uiState.value.activeSqlTab ?: return
         val rawQuery = (sqlOverride ?: sqlTab.sqlText).trim()
         if (rawQuery.isEmpty()) return
 
-        if (_uiState.value.isReadOnly && DataImporter.isWriteSql(rawQuery)) {
-            updateSqlTab(sqlTab.id) {
-                it.copy(error = "Режим «Только чтение» (Read-Only): запросы на изменение данных (INSERT/UPDATE/DELETE/DROP/ALTER) заблокированы.")
-            }
-            return
+        val statements = if (isRedis) {
+            rawQuery.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+        } else {
+            DataImporter.splitSqlStatements(rawQuery)
         }
-
-        val statements = DataImporter.splitSqlStatements(rawQuery)
         if (statements.isEmpty()) return
 
-        sqlJob?.cancel()
-        sqlJob = viewModelScope.launch {
+        if (_uiState.value.isReadOnly) {
+            val blocked = if (isRedis) {
+                statements.any { DataImporter.isWriteRedisCommand(it) }
+            } else {
+                DataImporter.isWriteSql(rawQuery)
+            }
+            if (blocked) {
+                updateSqlTab(sqlTab.id) {
+                    it.copy(
+                        error = if (isRu()) {
+                            "Режим «Только чтение» (Read-Only): запросы на изменение данных заблокированы."
+                        } else {
+                            "Read-Only mode: write/mutation statements are blocked."
+                        }
+                    )
+                }
+                return
+            }
+        }
+
+        sqlJobs.remove(sqlTab.id)?.cancel()
+        val job = viewModelScope.launch {
             updateSqlTab(sqlTab.id) { it.copy(isRunning = true, error = null) }
             val collectedResults = mutableListOf<QueryResult>()
             var schemaChanged = false
             var failedError: String? = null
 
             try {
-                statements.forEachIndexed { idx, stmt ->
+                for ((idx, stmt) in statements.withIndex()) {
                     val res = activeSession.executeQuery(stmt)
                     if (res.isSuccess) {
                         val r = res.getOrThrow().copy(title = if (statements.size > 1) "Result ${idx + 1}" else "Result")
                         collectedResults.add(r)
-                        val up = stmt.uppercase()
+                        val up = DataImporter.stripCommentsAndLiterals(stmt).trim().uppercase(Locale.ROOT)
                         if (up.startsWith("CREATE") || up.startsWith("DROP") || up.startsWith("ALTER")) {
                             schemaChanged = true
                         }
                     } else {
-                        failedError = "Запрос #${idx + 1}: ${res.exceptionOrNull()?.localizedMessage ?: "Ошибка SQL"}"
-                        return@forEachIndexed
+                        failedError = if (isRu()) {
+                            "Запрос #${idx + 1}: ${res.exceptionOrNull()?.localizedMessage ?: "Ошибка SQL"}"
+                        } else {
+                            "Statement #${idx + 1}: ${res.exceptionOrNull()?.localizedMessage ?: "SQL Error"}"
+                        }
+                        break
                     }
                 }
             } catch (_: CancellationException) {
-                updateSqlTab(sqlTab.id) { it.copy(isRunning = false, error = "Запрос отменён") }
+                updateSqlTab(sqlTab.id) {
+                    it.copy(isRunning = false, error = if (isRu()) "Запрос отменён" else "Query cancelled")
+                }
                 return@launch
+            } finally {
+                sqlJobs.remove(sqlTab.id)
             }
 
             val totalMs = collectedResults.sumOf { it.executionTimeMs }
@@ -1564,22 +1991,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isRunning = false
                 )
             }
-            _uiState.update { it.copy(queryHistory = updatedHistory) }
+            _uiState.update { state ->
+                state.copy(
+                    queryHistory = updatedHistory,
+                    erNodes = if (schemaChanged) emptyList() else state.erNodes,
+                    erRelations = if (schemaChanged) emptyList() else state.erRelations
+                )
+            }
             if (schemaChanged) loadSchemasAndTables()
         }
+        sqlJobs[sqlTab.id] = job
     }
 
     fun saveScript(title: String, sql: String) {
         val script = SavedScript(title = title.ifBlank { "Скрипт" }, sql = sql)
         val updated = listOf(script) + _uiState.value.savedScripts
         storage.saveScripts(updated)
-        _uiState.update { it.copy(savedScripts = updated, statusBanner = "Скрипт «${script.title}» сохранён") }
+        _uiState.update {
+            it.copy(
+                savedScripts = updated,
+                statusBanner = if (isRu()) "Скрипт «${script.title}» сохранён" else "Script '${script.title}' saved",
+                bannerUndoEntryId = null
+            )
+        }
     }
 
     fun deleteScript(id: String) {
         val updated = _uiState.value.savedScripts.filterNot { it.id == id }
         storage.saveScripts(updated)
-        _uiState.update { it.copy(savedScripts = updated, statusBanner = "Скрипт удалён") }
+        _uiState.update {
+            it.copy(
+                savedScripts = updated,
+                statusBanner = if (isRu()) "Скрипт удалён" else "Script deleted",
+                bannerUndoEntryId = null
+            )
+        }
     }
 
     fun createTableFromGui(createSql: String, onDone: (Result<Unit>) -> Unit) {
@@ -1591,7 +2037,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = activeSession.executeQuery(createSql)
             if (res.isSuccess) {
-                showBanner("Таблица создана")
+                _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
+                showBanner(if (isRu()) "Таблица создана" else "Table created")
                 loadSchemasAndTables()
                 onDone(Result.success(Unit))
             } else {
@@ -1637,7 +2084,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        sqlJob?.cancel()
+        sqlJobs.values.forEach { it.cancel() }
+        sqlJobs.clear()
         session?.disconnect()
     }
 }

@@ -8,7 +8,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
-import com.droidbeaver.app.ui.theme.IdeColors
+import com.droidbeaver.app.data.DataImporter
+import com.droidbeaver.app.ui.theme.DarkIdePalette
+import com.droidbeaver.app.ui.theme.IdePalette
+import java.util.Locale
+import java.util.regex.Pattern
 
 object SqlHighlighter {
     private val KEYWORDS = setOf(
@@ -33,30 +37,48 @@ object SqlHighlighter {
         "CONCAT", "GROUP_CONCAT", "STRING_AGG", "JSON_EXTRACT"
     )
 
-    private val TOKEN_REGEX = Regex(
-        """(--[^\n]*)|(/\*[\s\S]*?\*/)|('(?:''|[^'])*')|("(?:""|[^"])*")|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)"""
+    // Group 1: -- line comment
+    // Group 2: /* block comment */
+    // Group 3: PostgreSQL $tag$...$tag$ dollar-quoted block (backreference \3)
+    // Group 4: 'single-quoted string'
+    // Group 5: "double-quoted", `backtick`, or [bracket] identifier
+    // Group 6: numeric literal
+    // Group 7: Unicode identifier / keyword / function
+    private val TOKEN_REGEX = Pattern.compile(
+        """(--[^\n]*)|(/\*[\s\S]*?\*/)|(\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$)[\s\S]*?\3|('(?:''|[^'])*')|("(?:""|[^"])*"|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\])|(\b\d+(?:\.\d+)?\b)|([\p{L}_][\p{L}\p{N}_]*)""",
+        Pattern.UNICODE_CHARACTER_CLASS
+    ).toRegex()
+
+    private val TRAILING_TOKEN_REGEX = Pattern.compile(
+        """([\p{L}\p{N}_]+)$""",
+        Pattern.UNICODE_CHARACTER_CLASS
+    ).toRegex()
+
+    private val DESTRUCTIVE_SQL_REGEX = Regex(
+        """\b(DELETE\s+FROM|DROP\s+TABLE|DROP\s+DATABASE|DROP\s+VIEW|TRUNCATE)\b""",
+        RegexOption.IGNORE_CASE
     )
 
-    fun highlight(sql: String): AnnotatedString = buildAnnotatedString {
+    fun highlight(sql: String, palette: IdePalette = DarkIdePalette): AnnotatedString = buildAnnotatedString {
         append(sql)
         TOKEN_REGEX.findAll(sql).forEach { match ->
             val range = match.range
             val style = when {
                 match.groups[1] != null || match.groups[2] != null -> SpanStyle(
-                    color = IdeColors.SqlComment,
+                    color = palette.sqlComment,
                     fontStyle = FontStyle.Italic
                 )
-                match.groups[3] != null -> SpanStyle(color = IdeColors.SqlString)
-                match.groups[4] != null -> SpanStyle(color = IdeColors.OnSurfaceStatic)
-                match.groups[5] != null -> SpanStyle(color = IdeColors.SqlNumber)
-                match.groups[6] != null -> {
-                    val word = match.value.uppercase()
+                match.groups[3] != null || match.groups[4] != null -> SpanStyle(color = palette.sqlString)
+                match.groups[5] != null -> SpanStyle(color = palette.onSurface)
+                match.groups[6] != null -> SpanStyle(color = palette.sqlNumber)
+                match.groups[7] != null -> {
+                    val word = match.value.uppercase(Locale.ROOT)
                     when {
                         word in KEYWORDS -> SpanStyle(
-                            color = IdeColors.SqlKeyword,
+                            color = palette.sqlKeyword,
                             fontWeight = FontWeight.SemiBold
                         )
-                        word in FUNCTIONS -> SpanStyle(color = IdeColors.SqlFunction)
+                        word in FUNCTIONS -> SpanStyle(color = palette.sqlFunction)
                         else -> null
                     }
                 }
@@ -68,32 +90,34 @@ object SqlHighlighter {
         }
     }
 
-    val visualTransformation = VisualTransformation { text ->
-        TransformedText(highlight(text.text), OffsetMapping.Identity)
+    fun visualTransformation(palette: IdePalette): VisualTransformation = VisualTransformation { text ->
+        TransformedText(highlight(text.text, palette), OffsetMapping.Identity)
     }
 
+    val visualTransformation: VisualTransformation = visualTransformation(DarkIdePalette)
+
     fun isDestructiveSql(sql: String): Boolean {
-        val cleaned = sql
-            .replace(Regex("--[^\\n]*"), " ")
-            .replace(Regex("/\\*[\\s\\S]*?\\*/"), " ")
-            .uppercase()
-        return Regex("\\b(DELETE\\s+FROM|DROP\\s+TABLE|DROP\\s+DATABASE|DROP\\s+VIEW|TRUNCATE\\s+)\\b")
-            .containsMatchIn(cleaned)
+        val codeOnly = DataImporter.stripCommentsAndLiterals(sql)
+        return DESTRUCTIVE_SQL_REGEX.containsMatchIn(codeOnly)
+    }
+
+    fun extractTrailingToken(textBeforeCursor: String): String {
+        return TRAILING_TOKEN_REGEX.find(textBeforeCursor)?.value.orEmpty()
     }
 
     fun suggestCompletions(
-        sql: String,
+        textBeforeCursor: String,
         tableNames: List<String>,
         columnNames: List<String>
     ): List<String> {
-        val token = Regex("([A-Za-z0-9_]+)$").find(sql)?.value.orEmpty()
+        val token = extractTrailingToken(textBeforeCursor)
         if (token.isEmpty()) return emptyList()
-        val upper = token.uppercase()
+        val upper = token.uppercase(Locale.ROOT)
         val matches = linkedSetOf<String>()
 
-        tableNames.filter { it.uppercase().startsWith(upper) && !it.equals(token, ignoreCase = true) }
+        tableNames.filter { it.uppercase(Locale.ROOT).startsWith(upper) && !it.equals(token, ignoreCase = true) }
             .take(5).forEach { matches.add(it) }
-        columnNames.filter { it.uppercase().startsWith(upper) && !it.equals(token, ignoreCase = true) }
+        columnNames.filter { it.uppercase(Locale.ROOT).startsWith(upper) && !it.equals(token, ignoreCase = true) }
             .take(5).forEach { matches.add(it) }
         KEYWORDS.filter { it.startsWith(upper) && it != upper }
             .take(5).forEach { matches.add(it) }

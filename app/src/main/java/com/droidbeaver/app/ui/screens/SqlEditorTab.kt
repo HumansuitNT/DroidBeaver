@@ -23,10 +23,13 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
@@ -57,11 +60,13 @@ import com.droidbeaver.app.data.ExportFormat
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SavedScript
 import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.SqlHighlighter
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
 import com.droidbeaver.app.ui.theme.LocalIdePalette
+import java.util.Locale
 
 private val QUICK_SNIPPETS = listOf(
     "SELECT ", "FROM ", "WHERE ", "JOIN ", "ORDER BY ", "GROUP BY ", "LIMIT 50", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "*", ";"
@@ -72,6 +77,10 @@ fun SqlEditorTab(
     state: AppUiState,
     viewModel: MainViewModel
 ) {
+    val str = L10n
+    val palette = LocalIdePalette.current
+    val sqlVisualTransformation = remember(palette) { SqlHighlighter.visualTransformation(palette) }
+
     val sqlTab = state.activeSqlTab
     if (sqlTab == null) {
         Box(
@@ -81,13 +90,15 @@ fun SqlEditorTab(
             contentAlignment = Alignment.Center
         ) {
             Button(onClick = { viewModel.addNewSqlTab() }) {
-                Text("Открыть новую SQL-вкладку")
+                Text(str.openNewSqlTab)
             }
         }
         return
     }
 
     var tfv by remember(sqlTab.id) { mutableStateOf(TextFieldValue(sqlTab.sqlText)) }
+    var editorExpanded by remember(sqlTab.id) { mutableStateOf(false) }
+
     LaunchedEffect(sqlTab.sqlText) {
         if (tfv.text != sqlTab.sqlText) {
             tfv = TextFieldValue(sqlTab.sqlText, selection = TextRange(sqlTab.sqlText.length))
@@ -118,11 +129,16 @@ fun SqlEditorTab(
     }
 
     val tableNames = remember(state.tables) { state.tables.map { it.name } }
-    val suggestions = remember(tfv.text, tableNames, state.allKnownColumns) {
-        SqlHighlighter.suggestCompletions(tfv.text, tableNames, state.allKnownColumns)
+    val cursorStart = tfv.selection.start.coerceIn(0, tfv.text.length)
+    val textBeforeCursor = remember(tfv.text, cursorStart) {
+        tfv.text.substring(0, cursorStart)
+    }
+    val suggestions = remember(textBeforeCursor, tableNames, state.allKnownColumns) {
+        SqlHighlighter.suggestCompletions(textBeforeCursor, tableNames, state.allKnownColumns)
     }
 
     fun triggerRun(query: String) {
+        if (query.isBlank()) return
         if (SqlHighlighter.isDestructiveSql(query)) {
             pendingDestructiveSql = query
         } else {
@@ -153,7 +169,7 @@ fun SqlEditorTab(
                 ) {
                     Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Отменить", fontSize = 12.sp)
+                    Text(str.stop, fontSize = 12.sp)
                 }
             } else {
                 Button(
@@ -164,30 +180,54 @@ fun SqlEditorTab(
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (selectedText.isNotEmpty()) "Выделенное" else "Выполнить", fontSize = 12.sp)
+                    Text(if (selectedText.isNotEmpty()) str.runSelected else str.run, fontSize = 12.sp)
+                }
+                if (selectedText.isEmpty()) {
+                    FilledTonalButton(
+                        onClick = {
+                            val stmt = viewModel.findStatementAtCursor(tfv.text, tfv.selection.start)
+                            if (!stmt.isNullOrBlank()) triggerRun(stmt)
+                        },
+                        enabled = tfv.text.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.PlayCircleOutline, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(str.runAtCursor, fontSize = 11.sp)
+                    }
                 }
             }
 
+            IconButton(
+                onClick = { editorExpanded = !editorExpanded },
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = if (editorExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (editorExpanded) str.collapseEditor else str.expandEditor,
+                    tint = IdeColors.OnSurface
+                )
+            }
             IconButton(
                 onClick = { viewModel.explainSql(selectedText.ifEmpty { tfv.text }) },
                 enabled = !sqlTab.isRunning && tfv.text.isNotBlank(),
                 modifier = Modifier.size(34.dp)
             ) {
-                Icon(Icons.Default.Speed, contentDescription = "EXPLAIN план", tint = IdeColors.Primary)
+                Icon(Icons.Default.Speed, contentDescription = "EXPLAIN", tint = IdeColors.Primary)
             }
             IconButton(
                 onClick = { viewModel.beautifySql() },
                 enabled = tfv.text.isNotBlank(),
                 modifier = Modifier.size(34.dp)
             ) {
-                Icon(Icons.Default.AutoFixHigh, contentDescription = "Форматировать SQL", tint = IdeColors.SqlFunction)
+                Icon(Icons.Default.AutoFixHigh, contentDescription = "Format SQL", tint = IdeColors.SqlFunction)
             }
             if (!state.isReadOnly) {
                 IconButton(
                     onClick = { sqlDumpPicker.launch(arrayOf("*/*")) },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.FileUpload, contentDescription = "Импорт .sql дампа", tint = IdeColors.Warning)
+                    Icon(Icons.Default.FileUpload, contentDescription = "Import .sql", tint = IdeColors.Warning)
                 }
             }
 
@@ -197,19 +237,19 @@ fun SqlEditorTab(
                     onClick = { showChartDialog = true },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.BarChart, contentDescription = "График", tint = IdeColors.Success)
+                    Icon(Icons.Default.BarChart, contentDescription = str.chart, tint = IdeColors.Success)
                 }
             }
 
             if (activeRes != null && activeRes.isTabular) {
                 Box {
                     IconButton(onClick = { showExportMenu = true }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.FileDownload, contentDescription = "Экспорт", tint = IdeColors.Primary)
+                        Icon(Icons.Default.FileDownload, contentDescription = "Export", tint = IdeColors.Primary)
                     }
                     DropdownMenu(expanded = showExportMenu, onDismissRequest = { showExportMenu = false }) {
                         ExportFormat.entries.forEach { fmt ->
                             DropdownMenuItem(
-                                text = { Text("Экспорт в ${fmt.label}") },
+                                text = { Text("Export ${fmt.label}") },
                                 onClick = {
                                     showExportMenu = false
                                     viewModel.exportActiveSqlResult(fmt)
@@ -225,13 +265,13 @@ fun SqlEditorTab(
                 enabled = tfv.text.isNotBlank(),
                 modifier = Modifier.size(34.dp)
             ) {
-                Icon(Icons.Default.BookmarkAdd, contentDescription = "Сохранить скрипт", tint = IdeColors.Warning)
+                Icon(Icons.Default.BookmarkAdd, contentDescription = str.saveSqlScriptTitle, tint = IdeColors.Warning)
             }
             IconButton(onClick = { showSavedScripts = true }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Bookmark, contentDescription = "Скрипты", tint = IdeColors.OnSurface)
+                Icon(Icons.Default.Bookmark, contentDescription = str.savedScripts, tint = IdeColors.OnSurface)
             }
             IconButton(onClick = { showHistory = true }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.History, contentDescription = "История", tint = IdeColors.OnSurface)
+                Icon(Icons.Default.History, contentDescription = str.history, tint = IdeColors.OnSurface)
             }
             IconButton(
                 onClick = {
@@ -240,11 +280,11 @@ fun SqlEditorTab(
                 },
                 modifier = Modifier.size(34.dp)
             ) {
-                Icon(Icons.Default.ClearAll, contentDescription = "Очистить", tint = IdeColors.OnSurfaceMuted)
+                Icon(Icons.Default.ClearAll, contentDescription = str.clear, tint = IdeColors.OnSurfaceMuted)
             }
         }
 
-        // Autocomplete bar
+        // Cursor-aware Unicode Autocomplete bar
         if (state.settings.sqlAutocomplete && suggestions.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -259,9 +299,16 @@ fun SqlEditorTab(
                         color = IdeColors.Primary,
                         shape = RoundedCornerShape(6.dp),
                         modifier = Modifier.clickable {
-                            val replaced = tfv.text.replace(Regex("([A-Za-z0-9_]+)$"), "$suggestion ")
-                            tfv = TextFieldValue(replaced, TextRange(replaced.length))
-                            viewModel.updateSqlText(replaced)
+                            val start = tfv.selection.start.coerceIn(0, tfv.text.length)
+                            val end = tfv.selection.end.coerceIn(start, tfv.text.length)
+                            val prefix = tfv.text.substring(0, start)
+                            val suffix = tfv.text.substring(end)
+                            val token = SqlHighlighter.extractTrailingToken(prefix)
+                            val insertText = if (suggestion.endsWith("(")) suggestion else "$suggestion "
+                            val newBefore = prefix.dropLast(token.length) + insertText
+                            val updated = newBefore + suffix
+                            tfv = TextFieldValue(updated, TextRange(newBefore.length))
+                            viewModel.updateSqlText(updated)
                         }
                     ) {
                         Text(
@@ -277,7 +324,7 @@ fun SqlEditorTab(
             }
         }
 
-        // Quick SQL keyword bar
+        // Cursor-aware Quick SQL keyword bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -293,10 +340,19 @@ fun SqlEditorTab(
                     modifier = Modifier
                         .border(1.dp, IdeColors.Border, RoundedCornerShape(6.dp))
                         .clickable {
-                            val current = tfv.text
-                            val sep = if (current.isNotEmpty() && !current.endsWith(" ") && !current.endsWith("\n")) " " else ""
-                            val updated = current + sep + snippet
-                            tfv = TextFieldValue(updated, TextRange(updated.length))
+                            val selMin = tfv.selection.min.coerceIn(0, tfv.text.length)
+                            val selMax = tfv.selection.max.coerceIn(selMin, tfv.text.length)
+                            val before = tfv.text.substring(0, selMin)
+                            val after = tfv.text.substring(selMax)
+                            val needsLeadingSpace = before.isNotEmpty() &&
+                                !before.endsWith(" ") &&
+                                !before.endsWith("\n") &&
+                                !before.endsWith("(") &&
+                                snippet != ";"
+                            val inserted = (if (needsLeadingSpace) " " else "") + snippet
+                            val newBefore = before + inserted
+                            val updated = newBefore + after
+                            tfv = TextFieldValue(updated, TextRange(newBefore.length))
                             viewModel.updateSqlText(updated)
                         }
                 ) {
@@ -316,7 +372,7 @@ fun SqlEditorTab(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(155.dp)
+                .height(if (editorExpanded) 300.dp else 160.dp)
                 .background(IdeColors.EditorBg)
                 .border(0.5.dp, IdeColors.Border)
                 .verticalScroll(rememberScrollState())
@@ -324,7 +380,7 @@ fun SqlEditorTab(
         ) {
             if (tfv.text.isEmpty()) {
                 Text(
-                    text = "-- Введите один или несколько SQL-запросов через ;\n-- Выделите часть текста, чтобы выполнить только её",
+                    text = str.sqlPlaceholder,
                     color = IdeColors.SqlComment,
                     fontFamily = FontFamily.Monospace,
                     fontSize = state.settings.sqlFontSizeSp.sp
@@ -343,7 +399,7 @@ fun SqlEditorTab(
                     lineHeight = (state.settings.sqlFontSizeSp + 6).sp
                 ),
                 cursorBrush = SolidColor(IdeColors.Primary),
-                visualTransformation = SqlHighlighter.visualTransformation,
+                visualTransformation = sqlVisualTransformation,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -363,10 +419,15 @@ fun SqlEditorTab(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 sqlTab.results.forEachIndexed { idx, res ->
+                    val countLabel = if (res.rows.isEmpty() && res.affectedRows > 0) {
+                        "${res.affectedRows} ${str.affectedRowsShort}"
+                    } else {
+                        res.rows.size.toString()
+                    }
                     FilterChip(
                         selected = idx == sqlTab.selectedResultIndex,
                         onClick = { viewModel.selectSqlResultTab(idx) },
-                        label = { Text("${res.title} (${res.rows.size})", fontSize = 11.sp) }
+                        label = { Text("${res.title} ($countLabel)", fontSize = 11.sp) }
                     )
                 }
             }
@@ -413,7 +474,7 @@ fun SqlEditorTab(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "${result.executionTimeMs} мс",
+                        text = "${result.executionTimeMs} ms",
                         color = IdeColors.OnSurfaceMuted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
@@ -444,7 +505,7 @@ fun SqlEditorTab(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = result.message ?: "Запрос выполнен успешно",
+                            text = result.message ?: "OK",
                             color = IdeColors.OnSurface,
                             fontSize = 14.sp
                         )
@@ -458,7 +519,7 @@ fun SqlEditorTab(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Нажмите «Выполнить», чтобы увидеть результат запроса",
+                        text = str.sqlRunPrompt,
                         color = IdeColors.OnSurfaceMuted,
                         fontSize = 13.sp
                     )
@@ -480,8 +541,8 @@ fun SqlEditorTab(
     // 3-step guard for DELETE / DROP / TRUNCATE SQL
     pendingDestructiveSql?.let { sql ->
         TripleConfirmDeleteDialog(
-            title = "Опасный SQL-запрос",
-            description = "Запрос содержит DELETE / DROP / TRUNCATE:\n\n${sql.take(180)}",
+            title = str.destructiveSqlTitle,
+            description = "${str.destructiveSqlDescPrefix}\n\n${sql.take(180)}",
             confirmMode = state.settings.deleteConfirmMode,
             onConfirmFinal = {
                 pendingDestructiveSql = null
@@ -523,10 +584,10 @@ fun SqlEditorTab(
                         clipboard.setText(AnnotatedString(smart.formattedText ?: cellVal ?: "NULL"))
                         inspectingCell = null
                     }
-                ) { Text("Копировать") }
+                ) { Text(str.copy) }
             },
             dismissButton = {
-                TextButton(onClick = { inspectingCell = null }) { Text("Закрыть") }
+                TextButton(onClick = { inspectingCell = null }) { Text(str.close) }
             }
         )
     }
@@ -536,12 +597,12 @@ fun SqlEditorTab(
         AlertDialog(
             onDismissRequest = { showSaveScriptDialog = false },
             containerColor = IdeColors.Surface,
-            title = { Text("Сохранить SQL-скрипт", fontWeight = FontWeight.Bold) },
+            title = { Text(str.saveSqlScriptTitle, fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Название скрипта") },
+                    label = { Text(str.scriptNameLabel) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -552,10 +613,10 @@ fun SqlEditorTab(
                         viewModel.saveScript(title, tfv.text)
                         showSaveScriptDialog = false
                     }
-                ) { Text("Сохранить") }
+                ) { Text(str.save) }
             },
             dismissButton = {
-                TextButton(onClick = { showSaveScriptDialog = false }) { Text("Отмена") }
+                TextButton(onClick = { showSaveScriptDialog = false }) { Text(str.cancel) }
             }
         )
     }
@@ -564,10 +625,10 @@ fun SqlEditorTab(
         AlertDialog(
             onDismissRequest = { showSavedScripts = false },
             containerColor = IdeColors.Surface,
-            title = { Text("Сохранённые скрипты (${state.savedScripts.size})", fontWeight = FontWeight.Bold) },
+            title = { Text("${str.savedScripts} (${state.savedScripts.size})", fontWeight = FontWeight.Bold) },
             text = {
                 if (state.savedScripts.isEmpty()) {
-                    Text("Нет сохранённых скриптов", color = IdeColors.OnSurfaceMuted)
+                    Text(str.noSavedScripts, color = IdeColors.OnSurfaceMuted)
                 } else {
                     LazyColumn(
                         modifier = Modifier
@@ -603,7 +664,7 @@ fun SqlEditorTab(
                                         )
                                     }
                                     IconButton(onClick = { deletingScript = script }) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = IdeColors.Error)
+                                        Icon(Icons.Default.Delete, contentDescription = str.delete, tint = IdeColors.Error)
                                     }
                                 }
                             }
@@ -612,15 +673,16 @@ fun SqlEditorTab(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showSavedScripts = false }) { Text("Закрыть") }
+                TextButton(onClick = { showSavedScripts = false }) { Text(str.close) }
             }
         )
     }
 
     deletingScript?.let { script ->
         TripleConfirmDeleteDialog(
-            title = "Удалить скрипт",
-            description = "Сохранённый SQL-скрипт «${script.title}» будет удалён.",
+            title = str.delete,
+            description = "SQL: «${script.title}»",
+            confirmMode = state.settings.deleteConfirmMode,
             onConfirmFinal = {
                 viewModel.deleteScript(script.id)
                 deletingScript = null
@@ -633,11 +695,11 @@ fun SqlEditorTab(
         AlertDialog(
             onDismissRequest = { showHistory = false },
             containerColor = IdeColors.Surface,
-            title = { Text("История запросов", fontWeight = FontWeight.Bold) },
+            title = { Text(str.history, fontWeight = FontWeight.Bold) },
             text = {
                 val items = state.queryHistory
                 if (items.isEmpty()) {
-                    Text("История пока пуста", color = IdeColors.OnSurfaceMuted)
+                    Text(str.historyEmpty, color = IdeColors.OnSurfaceMuted)
                 } else {
                     LazyColumn(
                         modifier = Modifier
@@ -668,7 +730,7 @@ fun SqlEditorTab(
                                     )
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        text = "${item.summary} • ${item.executionTimeMs} мс",
+                                        text = "${item.summary} • ${item.executionTimeMs} ms",
                                         color = if (item.success) IdeColors.Success else IdeColors.Error,
                                         fontSize = 11.sp
                                     )
@@ -679,7 +741,7 @@ fun SqlEditorTab(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showHistory = false }) { Text("Закрыть") }
+                TextButton(onClick = { showHistory = false }) { Text(str.close) }
             }
         )
     }
@@ -691,6 +753,7 @@ private fun SqlChartDialog(
     onDismiss: () -> Unit
 ) {
     val palette = LocalIdePalette.current
+    val str = L10n
     var isLineChart by remember { mutableStateOf(false) }
 
     val numericColIndices = remember(result) {
@@ -719,12 +782,12 @@ private fun SqlChartDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = IdeColors.Surface,
-        title = { Text("График: ${result.columns.getOrNull(yColIndex) ?: ""}", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        title = { Text("${str.chart}: ${result.columns.getOrNull(yColIndex) ?: ""}", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = !isLineChart, onClick = { isLineChart = false }, label = { Text("Столбцы", fontSize = 12.sp) })
-                    FilterChip(selected = isLineChart, onClick = { isLineChart = true }, label = { Text("Линия", fontSize = 12.sp) })
+                    FilterChip(selected = !isLineChart, onClick = { isLineChart = false }, label = { Text(str.barChart, fontSize = 12.sp) })
+                    FilterChip(selected = isLineChart, onClick = { isLineChart = true }, label = { Text(str.lineChart, fontSize = 12.sp) })
                 }
 
                 if (numericColIndices.size > 1) {
@@ -743,7 +806,7 @@ private fun SqlChartDialog(
                 }
 
                 if (points.isEmpty()) {
-                    Text("Нет числовых значений для построения графика.", color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
+                    Text(str.noNumericChartData, color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
                 } else {
                     val maxVal = points.maxOf { it.second }.coerceAtLeast(1.0)
                     val minVal = points.minOf { it.second }.coerceAtMost(0.0)
@@ -786,7 +849,7 @@ private fun SqlChartDialog(
 
                         drawIntoCanvas { canvas ->
                             val nc = canvas.nativeCanvas
-                            nc.drawText(String.format("%.1f", maxVal), 4f, 22f, labelPaint)
+                            nc.drawText(String.format(Locale.US, "%.1f", maxVal), 4f, 22f, labelPaint)
                             val labelStep = (points.size / 4).coerceAtLeast(1)
                             points.forEachIndexed { idx, (label, _) ->
                                 if (idx % labelStep == 0) {
@@ -799,7 +862,7 @@ private fun SqlChartDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Закрыть") }
+            TextButton(onClick = onDismiss) { Text(str.close) }
         }
     )
 }

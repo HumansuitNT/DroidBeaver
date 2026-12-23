@@ -6,6 +6,7 @@ import android.text.TextPaint
 import android.text.TextUtils
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -27,7 +28,9 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.theme.IdeColors
 import com.droidbeaver.app.ui.theme.LocalIdePalette
@@ -41,8 +44,12 @@ fun ErDiagramTab(
     viewModel: MainViewModel
 ) {
     val palette = LocalIdePalette.current
+    val str = L10n
     var scale by remember { mutableFloatStateOf(0.9f) }
     var pan by remember { mutableStateOf(Offset(40f, 40f)) }
+
+    val latestScale by rememberUpdatedState(scale)
+    val latestPan by rememberUpdatedState(pan)
 
     val titlePaint = remember(palette.onSurface) {
         TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -56,6 +63,13 @@ fun ErDiagramTab(
             color = palette.onSurface.toArgb()
             textSize = 25f
             typeface = Typeface.MONOSPACE
+        }
+    }
+    val morePaint = remember(palette.primary) {
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.primary.toArgb()
+            textSize = 23f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC)
         }
     }
     val pkPaint = remember(palette.warning) {
@@ -86,7 +100,7 @@ fun ErDiagramTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "ER-диаграмма: ${state.erNodes.size} табл. • ${state.erRelations.size} связей",
+                text = "${str.erDiagramPrefix}: ${state.erNodes.size} ${str.erTablesShort} • ${state.erRelations.size} ${str.erRelationsShort}",
                 color = IdeColors.OnSurface,
                 fontSize = 13.sp,
                 modifier = Modifier.weight(1f)
@@ -98,10 +112,10 @@ fun ErDiagramTab(
                 },
                 modifier = Modifier.size(34.dp)
             ) {
-                Icon(Icons.Default.CenterFocusStrong, contentDescription = "Сбросить зум", tint = IdeColors.OnSurface)
+                Icon(Icons.Default.CenterFocusStrong, contentDescription = str.erResetZoom, tint = IdeColors.OnSurface)
             }
             IconButton(onClick = { viewModel.loadErDiagram() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Refresh, contentDescription = "Обновить ER", tint = IdeColors.OnSurface)
+                Icon(Icons.Default.Refresh, contentDescription = str.erRefresh, tint = IdeColors.OnSurface)
             }
         }
 
@@ -112,7 +126,7 @@ fun ErDiagramTab(
         if (state.erNodes.isEmpty() && !state.isLoadingEr) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Button(onClick = { viewModel.loadErDiagram() }) {
-                    Text("Построить ER-диаграмму")
+                    Text(str.erBuildButton)
                 }
             }
         } else {
@@ -122,14 +136,16 @@ fun ErDiagramTab(
             val gapX = 110f
             val gapY = 90f
             val colsPerRow = 3
+            val maxVisibleCols = 12
 
             val positions = remember(state.erNodes) {
                 val map = linkedMapOf<String, Pair<Offset, Size>>()
                 val colHeights = FloatArray(colsPerRow) { 0f }
                 state.erNodes.forEachIndexed { idx, node ->
                     val gridCol = idx % colsPerRow
-                    val visibleCols = node.columns.take(12)
-                    val h = headerH + (visibleCols.size.coerceAtLeast(1) * rowH) + 20f
+                    val visibleCount = node.columns.size.coerceAtMost(maxVisibleCols).coerceAtLeast(1)
+                    val extraRows = if (node.columns.size > maxVisibleCols) 1 else 0
+                    val h = headerH + ((visibleCount + extraRows) * rowH) + 20f
                     val x = gridCol * (cardWidth + gapX)
                     val y = colHeights[gridCol]
                     map[node.tableName] = Offset(x, y) to Size(cardWidth, h)
@@ -142,9 +158,29 @@ fun ErDiagramTab(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(Unit) {
-                        detectTransformGestures { _, gesturePan, gestureZoom, _ ->
-                            scale = (scale * gestureZoom).coerceIn(0.35f, 2.2f)
-                            pan += gesturePan
+                        detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
+                            val oldScale = scale
+                            val newScale = (scale * gestureZoom).coerceIn(0.35f, 2.2f)
+                            val zoomRatio = newScale / oldScale
+                            pan = centroid - (centroid - pan) * zoomRatio + gesturePan
+                            scale = newScale
+                        }
+                    }
+                    .pointerInput(positions, state.tables, state.selectedSchema) {
+                        detectTapGestures { tapOffset ->
+                            val worldX = (tapOffset.x - latestPan.x) / latestScale
+                            val worldY = (tapOffset.y - latestPan.y) / latestScale
+                            val hitName = positions.entries.firstOrNull { (_, box) ->
+                                val pos = box.first
+                                val sz = box.second
+                                worldX in pos.x..(pos.x + sz.width) && worldY in pos.y..(pos.y + sz.height)
+                            }?.key
+                            if (hitName != null) {
+                                val tableInfo = state.tables.firstOrNull {
+                                    it.name.equals(hitName, ignoreCase = true)
+                                } ?: TableInfo(schema = state.selectedSchema, name = hitName)
+                                viewModel.openTable(tableInfo)
+                            }
                         }
                     }
             ) {
@@ -208,7 +244,8 @@ fun ErDiagramTab(
                                 val titleClipped = TextUtils.ellipsize(node.tableName, titlePaint, cardWidth - 32f, TextUtils.TruncateAt.END).toString()
                                 nc.drawText(titleClipped, pos.x + 16f, pos.y + 39f, titlePaint)
 
-                                node.columns.take(12).forEachIndexed { cIdx, col ->
+                                val shownCols = node.columns.take(maxVisibleCols)
+                                shownCols.forEachIndexed { cIdx, col ->
                                     val y = pos.y + headerH + 30f + cIdx * rowH
                                     val prefix = when {
                                         col.isPrimaryKey -> "🔑 "
@@ -223,6 +260,12 @@ fun ErDiagramTab(
                                     val line = "$prefix${col.name} : ${col.dataType}"
                                     val clipped = TextUtils.ellipsize(line, paint, cardWidth - 28f, TextUtils.TruncateAt.END).toString()
                                     nc.drawText(clipped, pos.x + 14f, y, paint)
+                                }
+
+                                val overflow = node.columns.size - maxVisibleCols
+                                if (overflow > 0) {
+                                    val moreY = pos.y + headerH + 30f + shownCols.size * rowH
+                                    nc.drawText("+$overflow ${str.erMoreColsPrefix}", pos.x + 16f, moreY, morePaint)
                                 }
                             }
                         }

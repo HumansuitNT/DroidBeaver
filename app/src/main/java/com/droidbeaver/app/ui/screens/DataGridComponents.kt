@@ -30,10 +30,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.RowDensity
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.theme.LocalIdePalette
 
 private val ROW_NUM_WIDTH = 48.dp
 private val ACTION_COL_WIDTH = 42.dp
+private val NUMERIC_LITERAL_REGEX = Regex("""^-?\d+(?:\.\d+)?$""")
 
 /**
  * Ultra-fast hardware-accelerated Skia Canvas DataGrid (locked 120 FPS).
@@ -64,6 +66,7 @@ fun DatabaseDataGrid(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalIdePalette.current
+    val str = L10n
     val density = LocalDensity.current
     val hScroll = rememberScrollState()
     val listState = rememberLazyListState()
@@ -78,7 +81,7 @@ fun DatabaseDataGrid(
     val rowHeight = remember(fontSizeSp, rowDensity) { (fontSizeSp * 2.1f + rowDensity.extraPaddingDp).dp }
     val headerHeight = remember(fontSizeSp) { (fontSizeSp * 2.7f + 12f).dp }
 
-    val colWidthsDp: List<Dp> = remember(result.columns, result.rows, visibleColIndices, fontSizeSp) {
+    val colWidthsDp: List<Dp> = remember(result.columns, result.rows, visibleColIndices, fontSizeSp, nullDisplayText) {
         val charFactor = fontSizeSp * 0.72f
         visibleColIndices.map { origIdx ->
             val colName = result.columns[origIdx]
@@ -119,6 +122,14 @@ fun DatabaseDataGrid(
             color = palette.onSurface.toArgb()
             textSize = with(density) { fontSizeSp.sp.toPx() }
             typeface = Typeface.MONOSPACE
+        }
+    }
+    val numericCellPaint = remember(palette.onSurface, fontSizeSp, density) {
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.onSurface.toArgb()
+            textSize = with(density) { fontSizeSp.sp.toPx() }
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.RIGHT
         }
     }
     val nullPaint = remember(palette.nullText, fontSizeSp, density) {
@@ -200,9 +211,12 @@ fun DatabaseDataGrid(
                                 if (onHeaderLongClick == null) return@detectTapGestures
                                 val sx = hScroll.value.toFloat()
                                 val tapX = offset.x
-                                if (canFreeze && tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
-                                    onHeaderLongClick(result.columns[visibleColIndices[0]])
-                                    return@detectTapGestures
+                                if (canFreeze) {
+                                    if (tapX >= sx && tapX < sx + rowNumPx) return@detectTapGestures
+                                    if (tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
+                                        onHeaderLongClick(result.columns[visibleColIndices[0]])
+                                        return@detectTapGestures
+                                    }
                                 }
                                 for (vIdx in visibleColIndices.indices) {
                                     if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
@@ -215,9 +229,12 @@ fun DatabaseDataGrid(
                                 if (onHeaderClick == null) return@detectTapGestures
                                 val sx = hScroll.value.toFloat()
                                 val tapX = offset.x
-                                if (canFreeze && tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
-                                    onHeaderClick(result.columns[visibleColIndices[0]])
-                                    return@detectTapGestures
+                                if (canFreeze) {
+                                    if (tapX >= sx && tapX < sx + rowNumPx) return@detectTapGestures
+                                    if (tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
+                                        onHeaderClick(result.columns[visibleColIndices[0]])
+                                        return@detectTapGestures
+                                    }
                                 }
                                 for (vIdx in visibleColIndices.indices) {
                                     if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
@@ -309,7 +326,7 @@ fun DatabaseDataGrid(
                         .padding(24.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
-                    Text("Нет строк для отображения", color = palette.onSurfaceMuted, fontSize = 13.sp)
+                    Text(str.noRowsToDisplay, color = palette.onSurfaceMuted, fontSize = 13.sp)
                 }
             } else {
                 LazyColumn(
@@ -409,12 +426,17 @@ fun DatabaseDataGrid(
                                         if (nullDisplayText.isNotEmpty()) nc.drawText(nullDisplayText, x + padPx, textY, nullPaint)
                                     } else {
                                         val singleLine = if (rawVal.contains('\n')) rawVal.replace('\n', ' ') else rawVal
+                                        val isNumeric = NUMERIC_LITERAL_REGEX.matches(singleLine)
                                         val display = if (singleLine.length <= 8) {
                                             singleLine
                                         } else {
                                             TextUtils.ellipsize(singleLine, cellPaint, maxW, TextUtils.TruncateAt.END).toString()
                                         }
-                                        nc.drawText(display, x + padPx, textY, cellPaint)
+                                        if (isNumeric) {
+                                            nc.drawText(display, x + colWidthsPx[vIdx] - padPx, textY, numericCellPaint)
+                                        } else {
+                                            nc.drawText(display, x + padPx, textY, cellPaint)
+                                        }
                                     }
                                 }
 
@@ -440,8 +462,13 @@ fun DatabaseDataGrid(
                                         if (nullDisplayText.isNotEmpty()) nc.drawText(nullDisplayText, colX + padPx, textY, nullPaint)
                                     } else {
                                         val s0 = if (rawVal0.contains('\n')) rawVal0.replace('\n', ' ') else rawVal0
+                                        val isNum0 = NUMERIC_LITERAL_REGEX.matches(s0)
                                         val d0 = TextUtils.ellipsize(s0, cellPaint, maxW0, TextUtils.TruncateAt.END).toString()
-                                        nc.drawText(d0, colX + padPx, textY, cellPaint)
+                                        if (isNum0) {
+                                            nc.drawText(d0, colX + colWidthsPx[0] - padPx, textY, numericCellPaint)
+                                        } else {
+                                            nc.drawText(d0, colX + padPx, textY, cellPaint)
+                                        }
                                     }
                                     drawLine(palette.primary.copy(alpha = 0.7f), Offset(sx + frozenWidthPx, 0f), Offset(sx + frozenWidthPx, h), strokeWidth = 2f)
                                 }

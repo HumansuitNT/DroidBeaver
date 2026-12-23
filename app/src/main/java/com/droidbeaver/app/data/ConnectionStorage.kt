@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.droidbeaver.app.engine.DemoDatabaseSeeder
+import com.droidbeaver.app.engine.KnownHostStore
 import com.droidbeaver.app.model.AccentPreset
 import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.AppSettings
@@ -11,6 +12,7 @@ import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.EnvironmentTag
+import com.droidbeaver.app.model.KnownHostEntry
 import com.droidbeaver.app.model.QueryHistoryItem
 import com.droidbeaver.app.model.RowDensity
 import com.droidbeaver.app.model.SavedFilterPreset
@@ -21,14 +23,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-class ConnectionStorage(private val context: Context) {
+class ConnectionStorage(private val context: Context) : KnownHostStore {
 
     private val prefs = context.getSharedPreferences("droidbeaver_prefs", Context.MODE_PRIVATE)
 
     fun loadConnections(): List<ConnectionConfig> {
         val initialized = prefs.getBoolean(KEY_INITIALIZED, false)
         val raw = prefs.getString(KEY_CONNECTIONS, null)
-        val list = if (raw.isNullOrBlank()) mutableListOf() else parseConnections(raw).toMutableList()
+        val (list, needsEncryptionMigration) = if (raw.isNullOrBlank()) {
+            mutableListOf<ConnectionConfig>() to false
+        } else {
+            parseConnectionsWithMigrationCheck(raw)
+        }
 
         if (!initialized && list.isEmpty()) {
             val demoFile = DemoDatabaseSeeder.ensureDemoDatabase(context)
@@ -42,8 +48,8 @@ class ConnectionStorage(private val context: Context) {
             )
             saveConnections(list)
             prefs.edit().putBoolean(KEY_INITIALIZED, true).apply()
-        } else if (raw != null && !raw.contains("ENC_V1:") && list.any { it.password.isNotEmpty() }) {
-            saveConnections(list)
+        } else if (needsEncryptionMigration) {
+            runCatching { saveConnections(list) }
         }
         return list
     }
@@ -78,13 +84,23 @@ class ConnectionStorage(private val context: Context) {
         prefs.edit().putString(KEY_CONNECTIONS, arr.toString()).apply()
     }
 
-    private fun parseConnections(raw: String): List<ConnectionConfig> {
+    private fun parseConnectionsWithMigrationCheck(raw: String): Pair<MutableList<ConnectionConfig>, Boolean> {
         val out = mutableListOf<ConnectionConfig>()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out
+        var hasUnencryptedSecret = false
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out to false
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val type = runCatching { DatabaseType.valueOf(obj.optString("type", "SQLITE")) }
                 .getOrDefault(DatabaseType.SQLITE)
+            val rawPassword = obj.optString("password", "")
+            val rawSshPassword = obj.optString("sshPassword", "")
+            val rawSshPrivateKey = obj.optString("sshPrivateKey", "")
+            if ((rawPassword.isNotEmpty() && !SecureVault.isEncrypted(rawPassword)) ||
+                (rawSshPassword.isNotEmpty() && !SecureVault.isEncrypted(rawSshPassword)) ||
+                (rawSshPrivateKey.isNotEmpty() && !SecureVault.isEncrypted(rawSshPrivateKey))
+            ) {
+                hasUnencryptedSecret = true
+            }
             out.add(
                 ConnectionConfig(
                     id = obj.optString("id"),
@@ -94,7 +110,7 @@ class ConnectionStorage(private val context: Context) {
                     port = obj.optInt("port", type.defaultPort),
                     database = obj.optString("database", ""),
                     username = obj.optString("username", ""),
-                    password = SecureVault.decrypt(obj.optString("password", "")),
+                    password = SecureVault.decrypt(rawPassword),
                     filePath = obj.optString("filePath", ""),
                     useSsl = obj.optBoolean("useSsl", false),
                     readOnly = obj.optBoolean("readOnly", false),
@@ -104,13 +120,13 @@ class ConnectionStorage(private val context: Context) {
                     sshHost = obj.optString("sshHost", ""),
                     sshPort = obj.optInt("sshPort", 22),
                     sshUsername = obj.optString("sshUsername", ""),
-                    sshPassword = SecureVault.decrypt(obj.optString("sshPassword", "")),
-                    sshPrivateKey = SecureVault.decrypt(obj.optString("sshPrivateKey", "")),
+                    sshPassword = SecureVault.decrypt(rawSshPassword),
+                    sshPrivateKey = SecureVault.decrypt(rawSshPrivateKey),
                     createdAt = obj.optLong("createdAt", System.currentTimeMillis())
                 )
             )
         }
-        return out
+        return out to hasUnencryptedSecret
     }
 
     fun loadHistory(): List<QueryHistoryItem> {
@@ -266,7 +282,8 @@ class ConnectionStorage(private val context: Context) {
             lockEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, false),
             pinCode = SecureVault.decrypt(prefs.getString(KEY_PIN_CODE, "") ?: ""),
             autoLockSeconds = prefs.getInt(KEY_AUTO_LOCK_SEC, 60),
-            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATES, true)
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATES, true),
+            screenProtection = prefs.getBoolean(KEY_SCREEN_PROTECTION, false)
         )
     }
 
@@ -291,7 +308,77 @@ class ConnectionStorage(private val context: Context) {
             .putString(KEY_PIN_CODE, SecureVault.encrypt(s.pinCode))
             .putInt(KEY_AUTO_LOCK_SEC, s.autoLockSeconds)
             .putBoolean(KEY_AUTO_UPDATES, s.autoCheckUpdates)
+            .putBoolean(KEY_SCREEN_PROTECTION, s.screenProtection)
             .apply()
+    }
+
+    override fun getKnownHostFingerprint(host: String, port: Int): String? {
+        val normHost = host.trim().lowercase()
+        return getAllKnownHosts()
+            .firstOrNull { it.host.equals(normHost, ignoreCase = true) && it.port == port }
+            ?.fingerprint
+    }
+
+    override fun saveKnownHostFingerprint(host: String, port: Int, keyType: String, sha256: String) {
+        val normHost = host.trim().lowercase()
+        val updated = getAllKnownHosts()
+            .filterNot { it.host.equals(normHost, ignoreCase = true) && it.port == port }
+            .toMutableList()
+        updated.add(
+            KnownHostEntry(
+                host = normHost,
+                port = port,
+                keyType = keyType,
+                fingerprint = sha256,
+                addedAt = System.currentTimeMillis()
+            )
+        )
+        saveKnownHosts(updated)
+    }
+
+    override fun removeKnownHostFingerprint(host: String, port: Int) {
+        val normHost = host.trim().lowercase()
+        val updated = getAllKnownHosts()
+            .filterNot { it.host.equals(normHost, ignoreCase = true) && it.port == port }
+        saveKnownHosts(updated)
+    }
+
+    override fun getAllKnownHosts(): List<KnownHostEntry> {
+        val raw = prefs.getString(KEY_KNOWN_HOSTS, null) ?: return emptyList()
+        val out = mutableListOf<KnownHostEntry>()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val host = o.optString("host", "").trim()
+            val fp = o.optString("fingerprint", "").trim()
+            if (host.isEmpty() || fp.isEmpty()) continue
+            out.add(
+                KnownHostEntry(
+                    host = host,
+                    port = o.optInt("port", 22),
+                    keyType = o.optString("keyType", "unknown"),
+                    fingerprint = fp,
+                    addedAt = o.optLong("addedAt", 0L)
+                )
+            )
+        }
+        return out
+    }
+
+    private fun saveKnownHosts(entries: List<KnownHostEntry>) {
+        val arr = JSONArray()
+        entries.forEach { e ->
+            arr.put(
+                JSONObject().apply {
+                    put("host", e.host)
+                    put("port", e.port)
+                    put("keyType", e.keyType)
+                    put("fingerprint", e.fingerprint)
+                    put("addedAt", e.addedAt)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_KNOWN_HOSTS, arr.toString()).apply()
     }
 
     fun getLastInstalledReleaseTag(): String = prefs.getString(KEY_LAST_RELEASE_TAG, "") ?: ""
@@ -312,7 +399,15 @@ class ConnectionStorage(private val context: Context) {
             }
         }
 
-        val target = File(dbDir, displayName)
+        val safeName = File(displayName).name
+            .replace(Regex("[/\\\\\\u0000]"), "_")
+            .takeIf { it.isNotBlank() && it != "." && it != ".." }
+            ?: "imported_${System.currentTimeMillis()}.db"
+
+        val target = File(dbDir, safeName)
+        require(target.canonicalFile.parentFile == dbDir.canonicalFile) {
+            "Некорректное имя файла базы данных"
+        }
         context.contentResolver.openInputStream(uri)?.use { input ->
             target.outputStream().use { output -> input.copyTo(output) }
         } ?: error("Не удалось открыть выбранный файл")
@@ -326,6 +421,7 @@ class ConnectionStorage(private val context: Context) {
         private const val KEY_HISTORY = "history_json"
         private const val KEY_SCRIPTS = "saved_scripts_json"
         private const val KEY_FILTER_PRESETS = "filter_presets_json"
+        private const val KEY_KNOWN_HOSTS = "ssh_known_hosts_json"
         private const val KEY_THEME_MODE = "settings_theme_mode"
         private const val KEY_ACCENT = "settings_accent"
         private const val KEY_LANGUAGE = "settings_lang"
@@ -345,6 +441,7 @@ class ConnectionStorage(private val context: Context) {
         private const val KEY_PIN_CODE = "settings_pin_code"
         private const val KEY_AUTO_LOCK_SEC = "settings_auto_lock_sec"
         private const val KEY_AUTO_UPDATES = "settings_auto_updates"
+        private const val KEY_SCREEN_PROTECTION = "settings_screen_protection"
         private const val KEY_LAST_RELEASE_TAG = "last_release_tag"
     }
 }

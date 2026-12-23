@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.data.DataExporter
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.data.ExportFormat
+import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.DatabaseType
@@ -62,6 +64,7 @@ import com.droidbeaver.app.ui.SqlHighlighter
 import com.droidbeaver.app.ui.TableSubTab
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
+import com.droidbeaver.app.ui.theme.LocalIdePalette
 import kotlinx.coroutines.delay
 
 @Composable
@@ -70,6 +73,8 @@ fun TableDataTab(
     viewModel: MainViewModel
 ) {
     val str = L10n
+    val palette = LocalIdePalette.current
+    val isRu = state.settings.language == AppLanguage.RU
     val tab = state.activeTableTab
     if (tab == null) {
         Box(
@@ -102,7 +107,7 @@ fun TableDataTab(
     var editingCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var inspectingRowIndex by remember { mutableStateOf<Int?>(null) }
     var showInsertDialog by remember { mutableStateOf(false) }
-    var insertPrefill by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var insertPrefill by remember { mutableStateOf<Map<String, String?>>(emptyMap()) }
     var deletingRowIndex by remember { mutableStateOf<Int?>(null) }
     var showBulkDeleteConfirm by remember { mutableStateOf(false) }
 
@@ -168,7 +173,7 @@ fun TableDataTab(
                 ) {
                     Icon(
                         Icons.Default.PushPin,
-                        contentDescription = "Закрепить 1-ю колонку",
+                        contentDescription = "Freeze first column",
                         tint = if (tab.freezeFirstColumn) IdeColors.Primary else IdeColors.OnSurfaceMuted,
                         modifier = Modifier.size(18.dp)
                     )
@@ -179,7 +184,7 @@ fun TableDataTab(
                 ) {
                     Icon(
                         Icons.Default.VisibilityOff,
-                        contentDescription = "Скрыть колонки",
+                        contentDescription = "Hide columns",
                         tint = if (tab.hiddenColumns.isNotEmpty()) IdeColors.Warning else IdeColors.OnSurfaceMuted,
                         modifier = Modifier.size(18.dp)
                     )
@@ -190,7 +195,7 @@ fun TableDataTab(
                 ) {
                     Icon(
                         Icons.Default.CheckBox,
-                        contentDescription = "Массовый выбор",
+                        contentDescription = "Multi-select",
                         tint = if (tab.multiSelectMode) IdeColors.Primary else IdeColors.OnSurfaceMuted,
                         modifier = Modifier.size(18.dp)
                     )
@@ -204,16 +209,16 @@ fun TableDataTab(
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = "Добавить строку", tint = IdeColors.Success)
+                    Icon(Icons.Default.Add, contentDescription = str.add, tint = IdeColors.Success)
                 }
                 IconButton(onClick = { importPicker.launch(arrayOf("*/*")) }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.FileUpload, contentDescription = "Импорт CSV/JSON", tint = IdeColors.Warning)
+                    Icon(Icons.Default.FileUpload, contentDescription = "Import CSV/JSON", tint = IdeColors.Warning)
                 }
             }
             if (tab.subTab == TableSubTab.DATA && tab.data != null) {
                 Box {
                     IconButton(onClick = { showExportMenu = true }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.FileDownload, contentDescription = "Экспорт", tint = IdeColors.Primary)
+                        Icon(Icons.Default.FileDownload, contentDescription = "Export", tint = IdeColors.Primary)
                     }
                     DropdownMenu(
                         expanded = showExportMenu,
@@ -221,7 +226,7 @@ fun TableDataTab(
                     ) {
                         ExportFormat.entries.forEach { fmt ->
                             DropdownMenuItem(
-                                text = { Text("Экспорт в ${fmt.label}") },
+                                text = { Text("Export ${fmt.label}") },
                                 onClick = {
                                     showExportMenu = false
                                     viewModel.exportActiveTable(fmt)
@@ -232,7 +237,7 @@ fun TableDataTab(
                 }
             }
             IconButton(onClick = { viewModel.reloadActiveTable() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Refresh, contentDescription = "Обновить", tint = IdeColors.OnSurface)
+                Icon(Icons.Default.Refresh, contentDescription = str.refresh, tint = IdeColors.OnSurface)
             }
         }
 
@@ -246,19 +251,19 @@ fun TableDataTab(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Выбрано: ${tab.selectedRowIndices.size}",
+                    text = if (isRu) "Выбрано: ${tab.selectedRowIndices.size}" else "Selected: ${tab.selectedRowIndices.size}",
                     color = IdeColors.OnSurface,
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f)
                 )
                 IconButton(onClick = { viewModel.selectAllVisibleRows() }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.SelectAll, contentDescription = "Выбрать все", tint = IdeColors.OnSurface)
+                    Icon(Icons.Default.SelectAll, contentDescription = "Select all", tint = IdeColors.OnSurface)
                 }
                 if (tab.selectedRowIndices.isNotEmpty()) {
                     Box {
                         IconButton(onClick = { showSelectedExportMenu = true }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.FileDownload, contentDescription = "Экспорт выбранных", tint = IdeColors.Primary)
+                            Icon(Icons.Default.FileDownload, contentDescription = "Export selected", tint = IdeColors.Primary)
                         }
                         DropdownMenu(
                             expanded = showSelectedExportMenu,
@@ -266,7 +271,7 @@ fun TableDataTab(
                         ) {
                             ExportFormat.entries.forEach { fmt ->
                                 DropdownMenuItem(
-                                    text = { Text("Выбранные -> ${fmt.label}") },
+                                    text = { Text("Selected -> ${fmt.label}") },
                                     onClick = {
                                         showSelectedExportMenu = false
                                         viewModel.exportSelectedRows(fmt)
@@ -277,12 +282,12 @@ fun TableDataTab(
                     }
                     if (isEditable) {
                         IconButton(onClick = { showBulkDeleteConfirm = true }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные", tint = IdeColors.Error)
+                            Icon(Icons.Default.Delete, contentDescription = str.delete, tint = IdeColors.Error)
                         }
                     }
                 }
                 IconButton(onClick = { viewModel.toggleMultiSelectMode() }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Выйти", tint = IdeColors.OnSurface)
+                    Icon(Icons.Default.Close, contentDescription = str.close, tint = IdeColors.OnSurface)
                 }
             }
         }
@@ -311,6 +316,53 @@ fun TableDataTab(
 
         if (tab.isLoading || columnStatsLoading != null) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = IdeColors.Primary)
+        }
+
+        // Undo safety warning banner (no PK, CASCADE/triggers, BLOBs, etc.)
+        val undoSafety = tab.undoSafety
+        if (isEditable && tab.subTab == TableSubTab.DATA && undoSafety != null &&
+            (!undoSafety.isSafeForDeleteUndo || !undoSafety.isSafeForUpdateUndo)
+        ) {
+            Surface(
+                color = IdeColors.Warning.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(0.5.dp, IdeColors.Warning.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = IdeColors.Warning,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = str.undoUnsafeTitle,
+                            color = IdeColors.Warning,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        val detail = buildString {
+                            if (undoSafety.warnings.isNotEmpty()) {
+                                append(undoSafety.warnings.joinToString(" • "))
+                                append(". ")
+                            }
+                            append(str.undoUnsafeAdvice)
+                        }
+                        Text(
+                            text = detail,
+                            color = IdeColors.OnSurface,
+                            fontSize = 10.sp,
+                            lineHeight = 13.sp
+                        )
+                    }
+                }
+            }
         }
 
         tab.error?.let { err ->
@@ -343,8 +395,8 @@ fun TableDataTab(
                         value = searchDraft,
                         onValueChange = { searchDraft = it },
                         placeholder = {
-                            val scope = if (tab.searchColumns.isEmpty()) "всем колонкам" else "${tab.searchColumns.size} кол."
-                            Text("Поиск по $scope...", fontSize = 12.sp)
+                            val scope = if (tab.searchColumns.isEmpty()) str.searchScopeAll else "${tab.searchColumns.size} ${str.searchScopeCols}"
+                            Text("${str.searchAllRows} $scope...", fontSize = 12.sp)
                         },
                         leadingIcon = {
                             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -357,7 +409,7 @@ fun TableDataTab(
                                         viewModel.applyTableSearch("")
                                     }
                                 ) {
-                                    Icon(Icons.Default.Close, contentDescription = "Очистить", modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Close, contentDescription = str.clear, modifier = Modifier.size(18.dp))
                                 }
                             }
                         },
@@ -374,23 +426,23 @@ fun TableDataTab(
                     IconButton(onClick = { showSearchColsDialog = true }) {
                         Icon(
                             Icons.Default.ViewColumn,
-                            contentDescription = "Выбрать колонки для поиска",
+                            contentDescription = "Search columns",
                             tint = if (tab.searchColumns.isNotEmpty()) IdeColors.Primary else IdeColors.OnSurfaceMuted
                         )
                     }
                     FilledTonalIconButton(onClick = { viewModel.applyTableSearch(searchDraft) }) {
-                        Icon(Icons.Default.Search, contentDescription = "Найти")
+                        Icon(Icons.Default.Search, contentDescription = "Search")
                     }
                     IconButton(onClick = { showWhereBar = !showWhereBar }) {
                         Icon(
                             Icons.Default.FilterAlt,
-                            contentDescription = "SQL WHERE фильтр",
+                            contentDescription = "SQL WHERE",
                             tint = if (showWhereBar || tab.filterWhere.isNotBlank()) IdeColors.Primary else IdeColors.OnSurfaceMuted
                         )
                     }
                 }
 
-                // Quick 1-tap Column + Operator Search strip (e.g. search purely by id or nickname!)
+                // Quick 1-tap Column + Operator Search strip
                 val quickCols = remember(tab.columns, tab.data) {
                     tab.columns.map { it.name }.ifEmpty { tab.data?.columns.orEmpty() }
                 }
@@ -437,7 +489,13 @@ fun TableDataTab(
                             val next = ops[(tab.searchOperator.ordinal + 1) % ops.size]
                             viewModel.setSearchOperator(next)
                         },
-                        label = { Text(tab.searchOperator.labelRu, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+                        label = {
+                            Text(
+                                if (isRu) tab.searchOperator.labelRu else tab.searchOperator.labelEn,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     )
 
                     FilterChip(
@@ -470,7 +528,7 @@ fun TableDataTab(
                         OutlinedTextField(
                             value = filterDraft,
                             onValueChange = { filterDraft = it },
-                            placeholder = { Text("SQL WHERE (напр. id > 2 AND active = 1)", fontSize = 12.sp) },
+                            placeholder = { Text("SQL WHERE (e.g. id > 2 AND active = 1)", fontSize = 12.sp) },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(
@@ -487,7 +545,7 @@ fun TableDataTab(
                             onClick = { viewModel.applyFilter(filterDraft) },
                             contentPadding = PaddingValues(horizontal = 10.dp)
                         ) {
-                            Text("OK", fontSize = 12.sp)
+                            Text(str.ok, fontSize = 12.sp)
                         }
                     }
                 }
@@ -515,7 +573,7 @@ fun TableDataTab(
                             viewModel.loadColumnStats(col) { res ->
                                 columnStatsLoading = null
                                 res.onSuccess { columnStatsDialog = it }
-                                    .onFailure { viewModel.showBanner("Ошибка статистики: ${it.localizedMessage}") }
+                                    .onFailure { viewModel.showBanner("Stats error: ${it.localizedMessage}") }
                             }
                         },
                         onCellClick = if (isEditable) {
@@ -534,6 +592,10 @@ fun TableDataTab(
                     )
 
                     // Pagination + PageSize footer
+                    val hasNextPage = data.totalCount?.let { total ->
+                        (tab.pageOffset + data.rows.size) < total
+                    } ?: (data.rows.size >= tab.pageSize)
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -541,9 +603,9 @@ fun TableDataTab(
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val totalPart = data.totalCount?.let { "из $it " } ?: ""
+                        val totalPart = data.totalCount?.let { if (isRu) "из $it " else "/ $it " } ?: ""
                         Text(
-                            text = "Стр: ${data.rows.size} $totalPart• ${data.executionTimeMs}мс",
+                            text = "${data.rows.size} $totalPart${str.rowsWord} • ${data.executionTimeMs}ms",
                             color = IdeColors.OnSurfaceMuted,
                             fontSize = 11.sp,
                             modifier = Modifier.weight(1f)
@@ -554,7 +616,7 @@ fun TableDataTab(
                                 onClick = { showPageSizeMenu = true },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                             ) {
-                                Text("Лимит: ${tab.pageSize}", fontSize = 11.sp)
+                                Text("${str.pageLimit}: ${tab.pageSize}", fontSize = 11.sp)
                             }
                             DropdownMenu(
                                 expanded = showPageSizeMenu,
@@ -562,7 +624,7 @@ fun TableDataTab(
                             ) {
                                 listOf(50, 100, 500, 1000).forEach { sz ->
                                     DropdownMenuItem(
-                                        text = { Text("$sz строк") },
+                                        text = { Text("$sz ${str.rowsWord}") },
                                         onClick = {
                                             showPageSizeMenu = false
                                             viewModel.setPageSize(sz)
@@ -577,14 +639,14 @@ fun TableDataTab(
                             enabled = tab.pageOffset > 0,
                             modifier = Modifier.size(30.dp)
                         ) {
-                            Icon(Icons.Default.ChevronLeft, contentDescription = "Назад")
+                            Icon(Icons.Default.ChevronLeft, contentDescription = str.prevPage)
                         }
                         IconButton(
                             onClick = { viewModel.nextPage() },
-                            enabled = data.rows.size >= tab.pageSize,
+                            enabled = hasNextPage,
                             modifier = Modifier.size(30.dp)
                         ) {
-                            Icon(Icons.Default.ChevronRight, contentDescription = "Вперед")
+                            Icon(Icons.Default.ChevronRight, contentDescription = str.nextPage)
                         }
                     }
                 }
@@ -602,7 +664,7 @@ fun TableDataTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "КОЛОНКИ (${tab.columns.size})",
+                                if (isRu) "КОЛОНКИ (${tab.columns.size})" else "COLUMNS (${tab.columns.size})",
                                 color = IdeColors.OnSurfaceMuted,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -631,7 +693,7 @@ fun TableDataTab(
                         item {
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                "ИНДЕКСЫ (${tab.indexes.size})",
+                                if (isRu) "ИНДЕКСЫ (${tab.indexes.size})" else "INDEXES (${tab.indexes.size})",
                                 color = IdeColors.OnSurfaceMuted,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -684,12 +746,12 @@ fun TableDataTab(
                         TextButton(
                             onClick = {
                                 clipboard.setText(AnnotatedString(tab.ddl))
-                                viewModel.showBanner("DDL скопирован в буфер")
+                                viewModel.showBanner(if (isRu) "DDL скопирован в буфер" else "DDL copied to clipboard")
                             }
                         ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Копировать DDL", fontSize = 12.sp)
+                            Text(str.copyDdl, fontSize = 12.sp)
                         }
                     }
                     Box(
@@ -699,7 +761,7 @@ fun TableDataTab(
                             .padding(14.dp)
                     ) {
                         Text(
-                            text = SqlHighlighter.highlight(tab.ddl),
+                            text = SqlHighlighter.highlight(tab.ddl, palette),
                             fontFamily = FontFamily.Monospace,
                             fontSize = state.settings.sqlFontSizeSp.sp,
                             lineHeight = (state.settings.sqlFontSizeSp + 7).sp
@@ -908,6 +970,7 @@ fun TableDataTab(
     inspectingRowIndex?.let { rowIdx ->
         val data = tab.data
         val row = data?.rows?.getOrNull(rowIdx)
+        val dbType = state.activeConnection?.type ?: DatabaseType.MYSQL
         if (data != null && row != null) {
             val fieldValues = remember(rowIdx, data) {
                 mutableStateMapOf<String, String?>().apply {
@@ -919,7 +982,7 @@ fun TableDataTab(
                 containerColor = IdeColors.Surface,
                 title = {
                     Text(
-                        "Карточка строки #${tab.pageOffset + rowIdx + 1}",
+                        "${str.rowInspectorTitle} #${tab.pageOffset + rowIdx + 1}",
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp
                     )
@@ -936,15 +999,17 @@ fun TableDataTab(
                             OutlinedButton(
                                 onClick = {
                                     clipboard.setText(AnnotatedString(DataExporter.formatSingleRowAsJson(data.columns, row)))
-                                    viewModel.showBanner("Строка скопирована как JSON")
+                                    viewModel.showBanner(if (isRu) "Строка скопирована как JSON" else "Row copied as JSON")
                                 },
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 6.dp)
                             ) { Text("JSON", fontSize = 11.sp) }
                             OutlinedButton(
                                 onClick = {
-                                    clipboard.setText(AnnotatedString(DataExporter.formatSingleRowAsInsert(table.name, data.columns, row)))
-                                    viewModel.showBanner("INSERT скопирован в буфер")
+                                    clipboard.setText(
+                                        AnnotatedString(DataExporter.formatSingleRowAsInsert(table.name, data.columns, row, dbType))
+                                    )
+                                    viewModel.showBanner(if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied")
                                 },
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 6.dp)
@@ -953,10 +1018,10 @@ fun TableDataTab(
                                 FilledTonalButton(
                                     onClick = {
                                         val pkNames = tab.columns.filter { it.isPrimaryKey }.map { it.name }.toSet()
-                                        val prefill = linkedMapOf<String, String>()
+                                        val prefill = linkedMapOf<String, String?>()
                                         data.columns.forEachIndexed { idx, col ->
                                             if (col !in pkNames) {
-                                                row.getOrNull(idx)?.let { prefill[col] = it }
+                                                prefill[col] = row.getOrNull(idx)
                                             }
                                         }
                                         insertPrefill = prefill
@@ -970,27 +1035,44 @@ fun TableDataTab(
                         }
                         data.columns.forEach { col ->
                             val currentVal = fieldValues[col]
+                            val isFieldNull = currentVal == null
                             val colMeta = tab.columns.firstOrNull { it.name.equals(col, ignoreCase = true) }
                             val smart = remember(currentVal) { DataImporter.smartPreview(currentVal) }
                             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                OutlinedTextField(
-                                    value = currentVal ?: "",
-                                    onValueChange = { fieldValues[col] = it },
-                                    readOnly = !isEditable,
-                                    label = {
-                                        val suffix = buildString {
-                                            if (currentVal == null) append(" (NULL)")
-                                            if (smart.badge != null) append(" [${smart.badge}]")
-                                        }
-                                        Text("$col$suffix")
-                                    },
-                                    textStyle = LocalTextStyle.current.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp
-                                    ),
-                                    maxLines = 5,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = currentVal ?: "",
+                                        onValueChange = { fieldValues[col] = it },
+                                        enabled = !isFieldNull,
+                                        readOnly = !isEditable,
+                                        label = {
+                                            val suffix = buildString {
+                                                if (isFieldNull) append(" (NULL)")
+                                                if (smart.badge != null) append(" [${smart.badge}]")
+                                            }
+                                            Text("$col$suffix")
+                                        },
+                                        textStyle = LocalTextStyle.current.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp
+                                        ),
+                                        maxLines = 5,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isEditable) {
+                                        FilterChip(
+                                            selected = isFieldNull,
+                                            onClick = {
+                                                fieldValues[col] = if (isFieldNull) "" else null
+                                            },
+                                            label = { Text(str.setNull, fontSize = 10.sp) }
+                                        )
+                                    }
+                                }
                                 colMeta?.foreignKeyRef?.let { fkRef ->
                                     if (!currentVal.isNullOrBlank()) {
                                         TextButton(
@@ -1031,9 +1113,9 @@ fun TableDataTab(
                                 viewModel.updateRowMultipleColumns(rowIdx, fieldValues.toMap())
                                 inspectingRowIndex = null
                             }
-                        ) { Text("Сохранить") }
+                        ) { Text(str.save) }
                     } else {
-                        TextButton(onClick = { inspectingRowIndex = null }) { Text("Закрыть") }
+                        TextButton(onClick = { inspectingRowIndex = null }) { Text(str.close) }
                     }
                 },
                 dismissButton = {
@@ -1044,9 +1126,9 @@ fun TableDataTab(
                                     inspectingRowIndex = null
                                     deletingRowIndex = rowIdx
                                 }
-                            ) { Text("Удалить", color = IdeColors.Error) }
+                            ) { Text(str.delete, color = IdeColors.Error) }
                         }
-                        TextButton(onClick = { inspectingRowIndex = null }) { Text("Отмена") }
+                        TextButton(onClick = { inspectingRowIndex = null }) { Text(str.cancel) }
                     }
                 }
             )
@@ -1056,14 +1138,17 @@ fun TableDataTab(
     // Insert / Duplicate Row Dialog
     if (showInsertDialog) {
         val valuesMap = remember(tab.columns, insertPrefill) {
-            mutableStateMapOf<String, String>().apply {
-                tab.columns.forEach { put(it.name, insertPrefill[it.name] ?: "") }
+            mutableStateMapOf<String, String?>().apply {
+                tab.columns.forEach { col ->
+                    val pre = insertPrefill[col.name]
+                    put(col.name, pre)
+                }
             }
         }
         AlertDialog(
             onDismissRequest = { showInsertDialog = false },
             containerColor = IdeColors.Surface,
-            title = { Text("Новая строка в ${table.name}", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("${str.newRowTitle} ${table.name}", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier
@@ -1073,33 +1158,50 @@ fun TableDataTab(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        "Оставьте поле пустым для DEFAULT / NULL / AUTOINCREMENT.",
+                        str.insertEmptyHint,
                         color = IdeColors.OnSurfaceMuted,
                         fontSize = 11.sp
                     )
                     tab.columns.forEach { col ->
-                        OutlinedTextField(
-                            value = valuesMap[col.name] ?: "",
-                            onValueChange = { valuesMap[col.name] = it },
-                            label = {
-                                Text("${col.name} (${col.dataType})${if (col.isPrimaryKey) " PK" else ""}")
-                            },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        val cur = valuesMap[col.name]
+                        val isFieldNull = cur == null
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = cur ?: "",
+                                onValueChange = { valuesMap[col.name] = it },
+                                enabled = !isFieldNull,
+                                label = {
+                                    val nullSuffix = if (isFieldNull) " (NULL/DEF)" else ""
+                                    Text("${col.name} (${col.dataType})${if (col.isPrimaryKey) " PK" else ""}$nullSuffix")
+                                },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = isFieldNull,
+                                onClick = {
+                                    valuesMap[col.name] = if (isFieldNull) "" else null
+                                },
+                                label = { Text(str.setNull, fontSize = 10.sp) }
+                            )
+                        }
                     }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.insertRow(valuesMap.mapValues { (_, v) -> v.ifEmpty { null } })
+                        viewModel.insertRow(valuesMap.toMap())
                         showInsertDialog = false
                     }
-                ) { Text("Добавить") }
+                ) { Text(str.add) }
             },
             dismissButton = {
-                TextButton(onClick = { showInsertDialog = false }) { Text("Отмена") }
+                TextButton(onClick = { showInsertDialog = false }) { Text(str.cancel) }
             }
         )
     }

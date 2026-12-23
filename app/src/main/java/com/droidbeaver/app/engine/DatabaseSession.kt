@@ -8,6 +8,7 @@ import com.droidbeaver.app.model.QueryResult
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.TableInfo
+import com.droidbeaver.app.model.TableUndoSafety
 
 interface DatabaseSession {
     val config: ConnectionConfig
@@ -24,6 +25,8 @@ interface DatabaseSession {
     suspend fun getTableColumns(schema: String?, table: String): Result<List<ColumnInfo>>
     suspend fun getTableIndexes(schema: String?, table: String): Result<List<IndexInfo>>
     suspend fun getTableDdl(schema: String?, table: String): Result<String>
+    suspend fun getTableUndoSafety(schema: String?, table: String): Result<TableUndoSafety> =
+        Result.success(TableUndoSafety())
 
     suspend fun getTableData(
         schema: String?,

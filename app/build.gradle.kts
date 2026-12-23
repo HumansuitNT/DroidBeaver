@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val localProps = Properties().apply {
@@ -12,18 +13,30 @@ val localProps = Properties().apply {
 
 android {
     namespace = "com.droidbeaver.app"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.droidbeaver.app"
         minSdk = 26
-        targetSdk = 34
-        versionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 20
-        versionName = project.findProperty("appVersionName")?.toString() ?: "5.0.0"
+        targetSdk = 35
+        versionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 21
+        versionName = project.findProperty("appVersionName")?.toString() ?: "5.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("github") {
+            dimension = "distribution"
+            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "true")
+        }
+        create("play") {
+            dimension = "distribution"
+            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "false")
         }
     }
 
@@ -69,10 +82,7 @@ android {
 
     buildFeatures {
         compose = true
-    }
-
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.14"
+        buildConfig = true
     }
 
     packaging {
@@ -92,30 +102,31 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.4")
-    implementation("androidx.activity:activity-compose:1.9.1")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.activity:activity-compose:1.9.3")
 
-    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Android-compatible JDBC 4.0 (Java 7) drivers for PostgreSQL, MySQL/MariaDB, and MS SQL Server
-    implementation("org.postgresql:postgresql:42.2.27.jre7")
-    implementation("mysql:mysql-connector-java:5.1.49")
+    // JDBC drivers for PostgreSQL, MySQL/MariaDB (utf8mb4 + caching_sha2_password), and MS SQL Server
+    implementation("org.postgresql:postgresql:42.7.5")
+    implementation("org.mariadb.jdbc:mariadb-java-client:3.5.1")
     implementation("net.sourceforge.jtds:jtds:1.3.1")
 
     // SSH Tunneling (pure Java, Android-compatible)
-    implementation("com.github.mwiede:jsch:0.2.18")
+    implementation("com.github.mwiede:jsch:0.2.26")
 
     // Biometric authentication (Fingerprint / FaceID)
     implementation("androidx.biometric:biometric:1.1.0")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

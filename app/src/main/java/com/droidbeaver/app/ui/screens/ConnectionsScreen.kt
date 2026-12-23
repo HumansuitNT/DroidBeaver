@@ -47,6 +47,8 @@ import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.components.SecureDialogWindow
+import com.droidbeaver.app.ui.components.SshHostKeyPromptDialog
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
 
@@ -102,14 +104,14 @@ fun ConnectionsScreen(
                     IconButton(onClick = { showSecurityDialog = true }) {
                         Icon(
                             imageVector = Icons.Default.Lock,
-                            contentDescription = "Биометрия и PIN",
+                            contentDescription = str.securityLockTitle,
                             tint = if (state.settings.lockEnabled) IdeColors.Success else IdeColors.OnSurfaceMuted
                         )
                     }
                     IconButton(onClick = { viewModel.openSettings() }) {
                         Icon(
                             imageVector = Icons.Default.Settings,
-                            contentDescription = "Настройки",
+                            contentDescription = str.settings,
                             tint = IdeColors.OnSurface
                         )
                     }
@@ -160,7 +162,7 @@ fun ConnectionsScreen(
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = { viewModel.clearBanner() }) {
-                            Text("OK")
+                            Text(str.ok)
                         }
                     }
                 }
@@ -179,10 +181,10 @@ fun ConnectionsScreen(
                             modifier = Modifier.size(56.dp)
                         )
                         Spacer(Modifier.height(12.dp))
-                        Text("Нет сохранённых подключений", color = IdeColors.OnSurface)
+                        Text(str.noConnections, color = IdeColors.OnSurface)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Нажмите «Новое подключение», чтобы добавить SQLite, PostgreSQL или MySQL",
+                            str.noConnectionsHint,
                             color = IdeColors.OnSurfaceMuted,
                             fontSize = 13.sp
                         )
@@ -212,6 +214,7 @@ fun ConnectionsScreen(
     if (showEditor) {
         ConnectionEditorDialog(
             initial = editingConfig,
+            screenProtection = state.settings.screenProtection,
             viewModel = viewModel,
             onDismiss = { showEditor = false },
             onSave = { saved ->
@@ -223,8 +226,9 @@ fun ConnectionsScreen(
 
     deleteCandidate?.let { candidate ->
         TripleConfirmDeleteDialog(
-            title = "Удалить подключение",
-            description = "Подключение «${candidate.name}» (${candidate.subtitle()}) будет удалено навсегда.",
+            title = str.deleteConnectionTitle,
+            description = "${str.deleteConnectionDescPrefix} «${candidate.name}» (${candidate.subtitle()}) ${str.deleteConnectionDescSuffix}",
+            confirmMode = state.settings.deleteConfirmMode,
             onConfirmFinal = {
                 viewModel.deleteConnection(candidate.id)
                 deleteCandidate = null
@@ -239,24 +243,27 @@ fun ConnectionsScreen(
         AlertDialog(
             onDismissRequest = { showSecurityDialog = false },
             containerColor = IdeColors.Surface,
-            title = { Text("Защита при входе (Биометрия / PIN)", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+            title = {
+                SecureDialogWindow(state.settings.screenProtection)
+                Text(str.securityLockTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Требовать вход при запуске", modifier = Modifier.weight(1f), fontSize = 13.sp)
+                        Text(str.requireUnlockOnStart, modifier = Modifier.weight(1f), fontSize = 13.sp)
                         Switch(checked = lockEnabled, onCheckedChange = { lockEnabled = it })
                     }
                     OutlinedTextField(
                         value = pinCode,
                         onValueChange = { pinCode = it.filter { ch -> ch.isDigit() }.take(8) },
-                        label = { Text("Резервный PIN-код (4–8 цифр)") },
+                        label = { Text(str.backupPinLabel) },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
-                        "Если на телефоне настроен отпечаток / FaceID, приложение предложит биометрию автоматически.",
+                        str.biometricsHint,
                         color = IdeColors.OnSurfaceMuted,
                         fontSize = 11.sp
                     )
@@ -268,11 +275,20 @@ fun ConnectionsScreen(
                         viewModel.updateAppLock(lockEnabled, pinCode)
                         showSecurityDialog = false
                     }
-                ) { Text("Сохранить") }
+                ) { Text(str.save) }
             },
             dismissButton = {
-                TextButton(onClick = { showSecurityDialog = false }) { Text("Отмена") }
+                TextButton(onClick = { showSecurityDialog = false }) { Text(str.cancel) }
             }
+        )
+    }
+
+    state.pendingSshHostKeyPrompt?.let { prompt ->
+        SshHostKeyPromptDialog(
+            prompt = prompt,
+            screenProtection = state.settings.screenProtection,
+            onAccept = { viewModel.acceptSshHostKey() },
+            onDismiss = { viewModel.dismissSshHostKeyPrompt() }
         )
     }
 }
@@ -388,10 +404,12 @@ private fun ConnectionCard(
 @Composable
 private fun ConnectionEditorDialog(
     initial: ConnectionConfig?,
+    screenProtection: Boolean,
     viewModel: MainViewModel,
     onDismiss: () -> Unit,
     onSave: (ConnectionConfig) -> Unit
 ) {
+    val str = L10n
     var type by remember { mutableStateOf(initial?.type ?: DatabaseType.MYSQL) }
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var host by remember { mutableStateOf(initial?.host ?: "127.0.0.1") }
@@ -465,13 +483,13 @@ private fun ConnectionEditorDialog(
         onDismissRequest = onDismiss,
         containerColor = IdeColors.Surface,
         title = {
+            SecureDialogWindow(screenProtection)
             Text(
-                text = if (initial == null) "Новое подключение" else "Редактировать подключение",
+                text = if (initial == null) str.newConnection else str.editConnection,
                 fontWeight = FontWeight.Bold
             )
         },
         text = {
-            val str = L10n
             val dialogScroll = rememberScrollState()
             var uriInput by remember { mutableStateOf("") }
             LaunchedEffect(testMessage, testing) {
@@ -558,8 +576,10 @@ private fun ConnectionEditorDialog(
 
                 Text("Метка окружения и защита", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     EnvironmentTag.entries.forEach { tag ->
                         FilterChip(

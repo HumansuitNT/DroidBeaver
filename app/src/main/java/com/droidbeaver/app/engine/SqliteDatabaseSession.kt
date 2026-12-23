@@ -2,6 +2,7 @@ package com.droidbeaver.app.engine
 
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.ConnectionConfig
@@ -12,9 +13,11 @@ import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableSizeInfo
 import com.droidbeaver.app.model.TableType
+import com.droidbeaver.app.model.TableUndoSafety
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 class SqliteDatabaseSession(
     override val config: ConnectionConfig
@@ -31,12 +34,19 @@ class SqliteDatabaseSession(
         if (!file.exists()) {
             throw IllegalStateException("Файл базы данных не найден: ${config.filePath}")
         }
+        val flags = if (config.readOnly) {
+            SQLiteDatabase.OPEN_READONLY
+        } else {
+            SQLiteDatabase.OPEN_READWRITE
+        }
         val opened = SQLiteDatabase.openDatabase(
             file.absolutePath,
             null,
-            SQLiteDatabase.OPEN_READWRITE
+            flags
         )
-        opened.execSQL("PRAGMA foreign_keys = ON;")
+        if (!config.readOnly) {
+            opened.execSQL("PRAGMA foreign_keys = ON;")
+        }
         db = opened
         return opened
     }
@@ -197,6 +207,107 @@ class SqliteDatabaseSession(
             }
         }
 
+    override suspend fun getTableUndoSafety(schema: String?, table: String): Result<TableUndoSafety> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val database = requireDb()
+                val warnings = mutableListOf<String>()
+
+                // 1. Primary key & BLOB columns & generated columns
+                var hasPk = false
+                var hasBlob = false
+                var hasGeneratedOrAutoInc = false
+                database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { c ->
+                    while (c.moveToNext()) {
+                        val type = c.getString(2).orEmpty().uppercase(Locale.ROOT)
+                        if (c.getInt(5) > 0) hasPk = true
+                        if (type.contains("BLOB") || type.contains("BINARY") || type.contains("BYTEA")) {
+                            hasBlob = true
+                        }
+                    }
+                }
+                runCatching {
+                    database.rawQuery("PRAGMA table_xinfo(${quote(table)})", null).use { c ->
+                        val hiddenIdx = c.getColumnIndex("hidden")
+                        if (hiddenIdx >= 0) {
+                            while (c.moveToNext()) {
+                                val hidden = c.getInt(hiddenIdx)
+                                if (hidden == 2 || hidden == 3) {
+                                    hasGeneratedOrAutoInc = true
+                                }
+                            }
+                        }
+                    }
+                }
+                runCatching {
+                    database.rawQuery(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        arrayOf(table)
+                    ).use { c ->
+                        if (c.moveToFirst()) {
+                            val ddl = c.getString(0).orEmpty().uppercase(Locale.ROOT)
+                            if (ddl.contains("AUTOINCREMENT") || ddl.contains("GENERATED ALWAYS")) {
+                                hasGeneratedOrAutoInc = true
+                            }
+                        }
+                    }
+                }
+
+                // 2. Triggers on this table
+                var hasTriggersOrCascade = false
+                runCatching {
+                    database.rawQuery(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?",
+                        arrayOf(table)
+                    ).use { c ->
+                        if (c.moveToFirst() && c.getInt(0) > 0) {
+                            hasTriggersOrCascade = true
+                            warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным.")
+                        }
+                    }
+                }
+
+                // 3. Incoming ON DELETE CASCADE foreign keys referencing this table
+                runCatching {
+                    val allTables = mutableListOf<String>()
+                    database.rawQuery(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                        null
+                    ).use { c ->
+                        while (c.moveToNext()) allTables.add(c.getString(0))
+                    }
+                    for (other in allTables) {
+                        database.rawQuery("PRAGMA foreign_key_list(${quote(other)})", null).use { fk ->
+                            val tableIdx = fk.getColumnIndex("table")
+                            val onDelIdx = fk.getColumnIndex("on_delete")
+                            if (tableIdx >= 0 && onDelIdx >= 0) {
+                                while (fk.moveToNext()) {
+                                    if (fk.getString(tableIdx).equals(table, ignoreCase = true) &&
+                                        fk.getString(onDelIdx).equals("CASCADE", ignoreCase = true)
+                                    ) {
+                                        hasTriggersOrCascade = true
+                                        warnings.add("Таблица «$other» ссылается через ON DELETE CASCADE.")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!hasPk) warnings.add("Отсутствует первичный ключ (PRIMARY KEY).")
+                if (hasBlob) warnings.add("Таблица содержит BLOB/бинарные колонки (не восстанавливаются при Undo).")
+                if (hasGeneratedOrAutoInc) warnings.add("Таблица содержит AUTOINCREMENT или GENERATED колонки.")
+
+                TableUndoSafety(
+                    hasPrimaryKey = hasPk,
+                    hasCascadeDeleteOrTriggers = hasTriggersOrCascade,
+                    hasGeneratedOrAutoIncrement = hasGeneratedOrAutoInc,
+                    hasBlobColumns = hasBlob,
+                    warnings = warnings.distinct()
+                )
+            }
+        }
+
     override suspend fun getTableData(
         schema: String?,
         table: String,
@@ -219,7 +330,11 @@ class SqliteDatabaseSession(
             }
 
             val trimmedSearch = searchQuery?.trim().orEmpty()
-            if (trimmedSearch.isNotEmpty() && searchColumns.isNotEmpty()) {
+            val useKotlinUnicodeFilter = trimmedSearch.isNotEmpty() &&
+                searchColumns.isNotEmpty() &&
+                trimmedSearch.any { it.code > 127 }
+
+            if (trimmedSearch.isNotEmpty() && searchColumns.isNotEmpty() && !useKotlinUnicodeFilter) {
                 val orExpr = searchColumns.joinToString(" OR ") { col ->
                     when (searchOperator) {
                         SearchOperator.CONTAINS -> {
@@ -240,6 +355,66 @@ class SqliteDatabaseSession(
             }
 
             val whereSql = if (whereParts.isNotEmpty()) " WHERE ${whereParts.joinToString(" AND ")}" else ""
+            val start = System.currentTimeMillis()
+
+            if (useKotlinUnicodeFilter) {
+                val sb = StringBuilder("SELECT * FROM ${quote(table)}").append(whereSql)
+                if (!orderBy.isNullOrBlank()) {
+                    sb.append(" ORDER BY ").append(quote(orderBy)).append(if (ascending) " ASC" else " DESC")
+                }
+                val needle = trimmedSearch.lowercase(Locale.getDefault())
+                database.rawQuery(
+                    sb.toString(),
+                    if (bindArgs.isEmpty()) null else bindArgs.toTypedArray()
+                ).use { cursor ->
+                    val cols = cursor.columnNames.toList()
+                    val searchIndices = searchColumns.mapNotNull { sc ->
+                        cols.indexOfFirst { it.equals(sc, ignoreCase = true) }.takeIf { it >= 0 }
+                    }.ifEmpty { cols.indices.toList() }
+
+                    val colTypes = MutableList(cols.size) { "" }
+                    val matchedRows = mutableListOf<List<String?>>()
+                    while (cursor.moveToNext()) {
+                        val row = ArrayList<String?>(cols.size)
+                        for (i in cols.indices) {
+                            val type = cursor.getType(i)
+                            if (colTypes[i].isEmpty() && type != Cursor.FIELD_TYPE_NULL) {
+                                colTypes[i] = when (type) {
+                                    Cursor.FIELD_TYPE_INTEGER -> "INTEGER"
+                                    Cursor.FIELD_TYPE_FLOAT -> "REAL"
+                                    Cursor.FIELD_TYPE_STRING -> "TEXT"
+                                    Cursor.FIELD_TYPE_BLOB -> "BLOB"
+                                    else -> ""
+                                }
+                            }
+                            row.add(readCursorValue(cursor, i, type))
+                        }
+                        val matches = searchIndices.any { idx ->
+                            val hay = row.getOrNull(idx)?.lowercase(Locale.getDefault()) ?: return@any false
+                            when (searchOperator) {
+                                SearchOperator.CONTAINS -> hay.contains(needle)
+                                SearchOperator.EQUALS -> hay == needle
+                                SearchOperator.STARTS_WITH -> hay.startsWith(needle)
+                            }
+                        }
+                        if (matches) matchedRows.add(row)
+                    }
+                    val total = matchedRows.size.toLong()
+                    val pageRows = matchedRows.drop(offset).take(limit)
+                    val elapsed = System.currentTimeMillis() - start
+                    return@runCatching QueryResult(
+                        columns = cols,
+                        columnTypes = colTypes,
+                        rows = pageRows,
+                        affectedRows = pageRows.size,
+                        totalCount = total,
+                        executionTimeMs = elapsed,
+                        isTabular = true,
+                        message = "Найдено строк: $total"
+                    )
+                }
+            }
+
             val totalCount = runCatching {
                 database.rawQuery(
                     "SELECT COUNT(*) FROM ${quote(table)}$whereSql",
@@ -253,7 +428,6 @@ class SqliteDatabaseSession(
             }
             sb.append(" LIMIT ").append(limit).append(" OFFSET ").append(offset)
 
-            val start = System.currentTimeMillis()
             database.rawQuery(
                 sb.toString(),
                 if (bindArgs.isEmpty()) null else bindArgs.toTypedArray()
@@ -305,9 +479,12 @@ class SqliteDatabaseSession(
                     message = "Пустой запрос"
                 )
             }
+            if (config.readOnly && DataImporter.isWriteSql(trimmed)) {
+                throw SecurityException("Режим только для чтения (Read-Only): изменение данных запрещено.")
+            }
 
             val start = System.currentTimeMillis()
-            val upper = trimmed.uppercase()
+            val upper = trimmed.uppercase(Locale.ROOT)
             val returnsRows = upper.startsWith("SELECT") ||
                 upper.startsWith("PRAGMA") ||
                 upper.startsWith("WITH") ||
@@ -419,7 +596,7 @@ class SqliteDatabaseSession(
                         val distinct = c.getLong(2)
                         val minV = if (c.isNull(3)) null else c.getString(3)
                         val maxV = if (c.isNull(4)) null else c.getString(4)
-                        val avgV = if (c.isNull(5)) null else String.format("%.4f", c.getDouble(5)).trimEnd('0').trimEnd('.')
+                        val avgV = if (c.isNull(5)) null else String.format(Locale.US, "%.4f", c.getDouble(5)).trimEnd('0').trimEnd('.')
                         ColumnStats(
                             columnName = column,
                             totalRows = total,

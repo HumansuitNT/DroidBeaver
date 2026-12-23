@@ -34,6 +34,7 @@ import com.droidbeaver.app.model.SchemaDiffResult
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableType
 import com.droidbeaver.app.ui.AppUiState
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.TableSubTab
 import com.droidbeaver.app.ui.theme.IdeColors
@@ -43,6 +44,7 @@ fun NavigatorTab(
     state: AppUiState,
     viewModel: MainViewModel
 ) {
+    val str = L10n
     var showCreateTableDialog by remember { mutableStateOf(false) }
     var showDiffDialog by remember { mutableStateOf(false) }
 
@@ -75,7 +77,7 @@ fun NavigatorTab(
             }
             if (state.tables.size >= 2) {
                 IconButton(onClick = { showDiffDialog = true }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.AutoMirrored.Filled.CompareArrows, contentDescription = "Сравнить таблицы (Schema Diff)", tint = IdeColors.Primary)
+                    Icon(Icons.AutoMirrored.Filled.CompareArrows, contentDescription = "Schema Diff", tint = IdeColors.Primary)
                 }
             }
             if (!state.isReadOnly) {
@@ -83,11 +85,11 @@ fun NavigatorTab(
                     onClick = { showCreateTableDialog = true },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = "Создать таблицу", modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Add, contentDescription = str.add, modifier = Modifier.size(18.dp))
                 }
             }
             IconButton(onClick = { viewModel.loadSchemasAndTables() }) {
-                Icon(Icons.Default.Refresh, contentDescription = "Обновить", tint = IdeColors.OnSurface)
+                Icon(Icons.Default.Refresh, contentDescription = str.refresh, tint = IdeColors.OnSurface)
             }
         }
 
@@ -95,7 +97,7 @@ fun NavigatorTab(
         OutlinedTextField(
             value = state.tableSearchQuery,
             onValueChange = { viewModel.updateTableSearch(it) },
-            placeholder = { Text("Поиск таблиц и представлений...", fontSize = 13.sp) },
+            placeholder = { Text(str.searchTables, fontSize = 13.sp) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
             singleLine = true,
             modifier = Modifier
@@ -136,7 +138,7 @@ fun NavigatorTab(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Таблицы не найдены.\nНажмите «+» сверху, чтобы создать таблицу.",
+                    text = str.noTablesFound,
                     color = IdeColors.OnSurfaceMuted,
                     fontSize = 14.sp
                 )
@@ -147,7 +149,7 @@ fun NavigatorTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (onlyTables.isNotEmpty()) {
-                    item { SectionHeader("ТАБЛИЦЫ (${onlyTables.size})") }
+                    item { SectionHeader("${str.tablesSection} (${onlyTables.size})") }
                     items(onlyTables, key = { "T_${it.schema}_${it.name}" }) { table ->
                         TableListCard(
                             table = table,
@@ -162,7 +164,7 @@ fun NavigatorTab(
                 if (onlyViews.isNotEmpty()) {
                     item {
                         Spacer(Modifier.height(6.dp))
-                        SectionHeader("ПРЕДСТАВЛЕНИЯ / VIEWS (${onlyViews.size})")
+                        SectionHeader("${str.viewsSection} (${onlyViews.size})")
                     }
                     items(onlyViews, key = { "V_${it.schema}_${it.name}" }) { view ->
                         TableListCard(

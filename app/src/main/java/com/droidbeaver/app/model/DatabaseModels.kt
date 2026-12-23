@@ -187,8 +187,31 @@ data class AppSettings(
     val lockEnabled: Boolean = false,
     val pinCode: String = "",
     val autoLockSeconds: Int = 60,
-    val autoCheckUpdates: Boolean = true
+    val autoCheckUpdates: Boolean = true,
+    val screenProtection: Boolean = false
 )
+
+data class KnownHostEntry(
+    val host: String,
+    val port: Int,
+    val keyType: String,
+    val fingerprint: String,
+    val addedAt: Long = System.currentTimeMillis()
+)
+
+data class TableUndoSafety(
+    val hasPrimaryKey: Boolean = true,
+    val hasCascadeDeleteOrTriggers: Boolean = false,
+    val hasGeneratedOrAutoIncrement: Boolean = false,
+    val hasBlobColumns: Boolean = false,
+    val warnings: List<String> = emptyList()
+) {
+    val isSafeForDeleteUndo: Boolean
+        get() = hasPrimaryKey && !hasCascadeDeleteOrTriggers && !hasGeneratedOrAutoIncrement && !hasBlobColumns
+
+    val isSafeForUpdateUndo: Boolean
+        get() = hasPrimaryKey && !hasBlobColumns
+}
 
 data class ErTableNode(
     val tableName: String,
@@ -247,7 +270,8 @@ data class AppUpdateInfo(
     val releaseName: String,
     val body: String,
     val apkDownloadUrl: String,
-    val publishedAt: String
+    val publishedAt: String,
+    val sha256DownloadUrl: String? = null
 )
 
 data class SchemaDiffResult(

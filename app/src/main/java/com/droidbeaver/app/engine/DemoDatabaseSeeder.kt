@@ -168,7 +168,7 @@ object DemoDatabaseSeeder {
     fun createEmptyDatabase(context: Context, rawName: String): File {
         val dbDir = File(context.filesDir, "databases")
         if (!dbDir.exists()) dbDir.mkdirs()
-        val safeName = rawName.trim().replace(Regex("[^a-zA-Z0-9_\\-.]"), "_")
+        val safeName = rawName.trim().replace(Regex("[^\\p{L}\\p{N}_\\-.]"), "_").ifBlank { "database" }
         val fileName = if (safeName.endsWith(".db") || safeName.endsWith(".sqlite")) safeName else "$safeName.db"
         val file = File(dbDir, fileName)
         val db = SQLiteDatabase.openOrCreateDatabase(file, null)

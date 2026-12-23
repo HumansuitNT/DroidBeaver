@@ -4,7 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -27,6 +27,7 @@ import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
 import kotlinx.coroutines.delay
+import java.util.Locale
 
 @Composable
 fun ServerMonitorTab(
@@ -99,7 +100,7 @@ fun ServerMonitorTab(
         if (monitor == null && !state.isLoadingMonitor) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Button(onClick = { viewModel.loadServerMonitor() }) {
-                    Text("Загрузить состояние сервера")
+                    Text(str.loadServerStatus)
                 }
             }
         } else if (monitor != null) {
@@ -119,11 +120,15 @@ fun ServerMonitorTab(
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(monitor.serverInfo, color = IdeColors.OnSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             monitor.totalSizeMb?.let { mb ->
-                                val sizeText = if (mb >= 1024.0) String.format("%.2f ГБ", mb / 1024.0) else String.format("%.2f МБ", mb)
-                                Text("Общий размер БД / памяти: $sizeText", color = IdeColors.Success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                val sizeText = if (mb >= 1024.0) {
+                                    String.format(Locale.US, "%.2f GB", mb / 1024.0)
+                                } else {
+                                    String.format(Locale.US, "%.2f MB", mb)
+                                }
+                                Text("${str.totalDbSize}: $sizeText", color = IdeColors.Success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Text(
-                                "Активных процессов: ${monitor.processes.size} • Таблиц в топе: ${monitor.largestTables.size}",
+                                "${str.monitorProcessesLabel}: ${monitor.processes.size} • ${str.monitorTopTablesLabel}: ${monitor.largestTables.size}",
                                 color = IdeColors.OnSurfaceMuted,
                                 fontSize = 11.sp
                             )
@@ -135,13 +140,13 @@ fun ServerMonitorTab(
                 if (monitor.processes.isNotEmpty()) {
                     item {
                         Text(
-                            "АКТИВНЫЕ ПРОЦЕССЫ (${monitor.processes.size})",
+                            "${str.activeProcesses} (${monitor.processes.size})",
                             color = IdeColors.OnSurfaceMuted,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    items(monitor.processes, key = { "P_${it.id}_${it.host}" }) { proc ->
+                    itemsIndexed(monitor.processes, key = { idx, proc -> "P_${idx}_${proc.id}" }) { _, proc ->
                         Surface(
                             color = IdeColors.Surface,
                             shape = RoundedCornerShape(8.dp),
@@ -193,13 +198,13 @@ fun ServerMonitorTab(
                     item {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "САМЫЕ ТЯЖЁЛЫЕ ТАБЛИЦЫ (${monitor.largestTables.size})",
+                            "${str.largestTables} (${monitor.largestTables.size})",
                             color = IdeColors.OnSurfaceMuted,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    items(monitor.largestTables) { tbl ->
+                    itemsIndexed(monitor.largestTables, key = { idx, tbl -> "T_${idx}_${tbl.tableName}" }) { _, tbl ->
                         Surface(
                             color = IdeColors.Surface,
                             shape = RoundedCornerShape(8.dp),
@@ -216,11 +221,15 @@ fun ServerMonitorTab(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(tbl.tableName, color = IdeColors.OnSurface, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     tbl.rowCount?.let { r ->
-                                        Text("~$r строк", color = IdeColors.OnSurfaceMuted, fontSize = 10.sp)
+                                        Text("~$r ${str.rowsWord}", color = IdeColors.OnSurfaceMuted, fontSize = 10.sp)
                                     }
                                 }
                                 if (tbl.sizeMb > 0.0) {
-                                    val lbl = if (tbl.sizeMb >= 1024.0) String.format("%.2f ГБ", tbl.sizeMb / 1024.0) else String.format("%.2f МБ", tbl.sizeMb)
+                                    val lbl = if (tbl.sizeMb >= 1024.0) {
+                                        String.format(Locale.US, "%.2f GB", tbl.sizeMb / 1024.0)
+                                    } else {
+                                        String.format(Locale.US, "%.2f MB", tbl.sizeMb)
+                                    }
                                     Text(lbl, color = IdeColors.Primary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                                 }
                             }
@@ -233,8 +242,8 @@ fun ServerMonitorTab(
 
     killCandidate?.let { proc ->
         TripleConfirmDeleteDialog(
-            title = "Завершить процесс #${proc.id} (KILL)",
-            description = "Вы уверены, что хотите принудительно убить процесс #${proc.id} (${proc.user})?\n\n${proc.query.take(120)}",
+            title = "${str.killProcessTitle} #${proc.id} (KILL)",
+            description = "${str.killProcessDescPrefix} #${proc.id} (${proc.user})?\n\n${proc.query.take(120)}",
             confirmMode = state.settings.deleteConfirmMode,
             onConfirmFinal = {
                 viewModel.killServerProcess(proc.id)

@@ -3,7 +3,9 @@ package com.droidbeaver.app.ui.screens
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
@@ -16,10 +18,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.theme.IdeColors
 
 @Composable
@@ -28,6 +32,7 @@ fun LockScreen(
     onUnlocked: () -> Unit
 ) {
     val context = LocalContext.current
+    val str = L10n
     var pinInput by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
@@ -54,8 +59,8 @@ fun LockScreen(
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Вход в DroidBeaver Pro")
-            .setSubtitle("Подтвердите личность для доступа к базам данных")
+            .setTitle(str.lockBiometricTitle)
+            .setSubtitle(str.lockBiometricSubtitle)
             .setAllowedAuthenticators(
                 BiometricManager.Authenticators.BIOMETRIC_WEAK or
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL
@@ -87,7 +92,7 @@ fun LockScreen(
                 modifier = Modifier.size(52.dp)
             )
             Text(
-                text = "DroidBeaver Pro заблокирован",
+                text = str.lockTitle,
                 color = IdeColors.OnSurface,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -101,7 +106,7 @@ fun LockScreen(
                         errorMsg = null
                         if (pinInput == expectedPin) onUnlocked()
                     },
-                    label = { Text("Введите PIN-код") },
+                    label = { Text(str.lockEnterPin) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -110,11 +115,11 @@ fun LockScreen(
                 Button(
                     onClick = {
                         if (pinInput == expectedPin) onUnlocked()
-                        else errorMsg = "Неверный PIN-код"
+                        else errorMsg = str.lockInvalidPin
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Разблокировать")
+                    Text(str.lockUnlock)
                 }
             }
 
@@ -125,13 +130,25 @@ fun LockScreen(
                 ) {
                     Icon(Icons.Default.Fingerprint, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Войти по биометрии / экрану")
+                    Text(str.lockBiometrics)
                 }
             }
 
             if (expectedPin.isBlank() && !canUseBiometrics) {
-                Button(onClick = onUnlocked) {
-                    Text("Продолжить")
+                Surface(
+                    color = IdeColors.Warning.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, IdeColors.Warning.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                ) {
+                    Text(
+                        text = str.lockNoMethodFallback,
+                        color = IdeColors.OnSurface,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(12.dp)
+                    )
                 }
             }
 
