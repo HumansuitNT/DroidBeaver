@@ -737,7 +737,8 @@ fun TableDataTab(
                                         rowList = data.rows.getOrNull(r).orEmpty(),
                                         primaryKeys = snap.first,
                                         originalRowValues = snap.second,
-                                        binaryColumnIndices = data.binaryColumnIndices
+                                        binaryColumnIndices = data.binaryColumnIndices,
+                                        originalBinaryValues = extractRowBinaryMap(data, r)
                                     )
                                 }
                             }
@@ -754,7 +755,8 @@ fun TableDataTab(
                                         rowList = rowList,
                                         primaryKeys = snap.first,
                                         originalRowValues = snap.second,
-                                        binaryColumnIndices = data.binaryColumnIndices
+                                        binaryColumnIndices = data.binaryColumnIndices,
+                                        originalBinaryValues = extractRowBinaryMap(data, r)
                                     )
                                 }
                             }
@@ -771,7 +773,8 @@ fun TableDataTab(
                                     rowList = rowList,
                                     primaryKeys = snap.first,
                                     originalRowValues = snap.second,
-                                    binaryColumnIndices = data.binaryColumnIndices
+                                    binaryColumnIndices = data.binaryColumnIndices,
+                                    originalBinaryValues = extractRowBinaryMap(data, r)
                                 )
                             }
                         },
@@ -789,7 +792,8 @@ fun TableDataTab(
                                         rowList = rowList,
                                         primaryKeys = snap.first,
                                         originalRowValues = snap.second,
-                                        binaryColumnIndices = data.binaryColumnIndices
+                                        binaryColumnIndices = data.binaryColumnIndices,
+                                        originalBinaryValues = extractRowBinaryMap(data, r)
                                     )
                                 }
                             }
@@ -1163,7 +1167,8 @@ fun TableDataTab(
                                 rowList = cellSnap.rowList,
                                 primaryKeys = cellSnap.primaryKeys,
                                 originalRowValues = cellSnap.originalRowValues,
-                                binaryColumnIndices = cellSnap.binaryColumnIndices
+                                binaryColumnIndices = cellSnap.binaryColumnIndices,
+                                originalBinaryValues = cellSnap.originalBinaryValues
                             )
                         },
                         style = HyperButtonStyle.TONAL,
@@ -1227,7 +1232,8 @@ fun TableDataTab(
                             columnName = colName,
                             oldValue = currentVal,
                             newValue = if (isNull) null else textValue,
-                            isBinaryCol = isBinaryCol
+                            isBinaryCol = isBinaryCol,
+                            oldBinaryValue = cellSnap.originalBinaryValues[colName]
                         )
                         editingCell = null
                     },
@@ -1415,7 +1421,8 @@ fun TableDataTab(
                                 tabId = rowSnap.tabId,
                                 primaryKeys = rowSnap.primaryKeys,
                                 originalRowValues = rowSnap.originalRowValues,
-                                updatedValues = fieldValues.toMap()
+                                updatedValues = fieldValues.toMap(),
+                                originalBinaryValues = rowSnap.originalBinaryValues
                             )
                             inspectingRow = null
                         },
@@ -1800,7 +1807,8 @@ fun TableDataTab(
                 viewModel.deleteRow(
                     tabId = rowSnap.tabId,
                     primaryKeys = rowSnap.primaryKeys,
-                    originalRowValues = rowSnap.originalRowValues
+                    originalRowValues = rowSnap.originalRowValues,
+                    originalBinaryValues = rowSnap.originalBinaryValues
                 )
                 deletingRow = null
             },
@@ -1899,6 +1907,20 @@ private fun ColumnInfoCard(
     }
 }
 
+private fun extractRowBinaryMap(
+    data: com.droidbeaver.app.model.QueryResult,
+    rowIndex: Int
+): Map<String, ByteArray?> {
+    val raw = data.rowBinaryValues.getOrNull(rowIndex) ?: return emptyMap()
+    if (raw.isEmpty()) return emptyMap()
+    val out = linkedMapOf<String, ByteArray?>()
+    raw.forEach { (colIdx, bytes) ->
+        val colName = data.columns.getOrNull(colIdx) ?: return@forEach
+        out[colName] = bytes
+    }
+    return out
+}
+
 private data class CellEditSnapshot(
     val tabId: String,
     val rowIndex: Int,
@@ -1910,7 +1932,8 @@ private data class CellEditSnapshot(
     val rowList: List<String?>,
     val primaryKeys: Map<String, String?>,
     val originalRowValues: Map<String, String?>,
-    val binaryColumnIndices: Set<Int>
+    val binaryColumnIndices: Set<Int>,
+    val originalBinaryValues: Map<String, ByteArray?> = emptyMap()
 )
 
 private data class RowSnapshot(
@@ -1921,6 +1944,7 @@ private data class RowSnapshot(
     val rowList: List<String?>,
     val primaryKeys: Map<String, String?>,
     val originalRowValues: Map<String, String?>,
-    val binaryColumnIndices: Set<Int>
+    val binaryColumnIndices: Set<Int>,
+    val originalBinaryValues: Map<String, ByteArray?> = emptyMap()
 )
 

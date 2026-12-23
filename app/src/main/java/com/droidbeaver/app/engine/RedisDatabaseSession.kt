@@ -19,13 +19,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import android.annotation.SuppressLint
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.X509TrustManager
 
 /**
  * Pure-Kotlin RESP2 Redis client (zero external dependencies, 100% Android compatible).
@@ -78,29 +85,115 @@ class RedisDatabaseSession(
         runCatching { dataChannel.socket?.soTimeout = queryTimeoutMs }
     }
 
+    private fun isIpLiteral(host: String): Boolean {
+        val trimmed = host.trim().removePrefix("[").removeSuffix("]")
+        if (trimmed.isEmpty()) return false
+        if (trimmed.contains(':')) return true // IPv6 literal
+        val parts = trimmed.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            val num = part.toIntOrNull()
+            num != null && num in 0..255
+        }
+    }
+
+    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
+    private fun createTrustAllSslSocketFactory(): SSLSocketFactory {
+        val trustAll = arrayOf<javax.net.ssl.TrustManager>(
+            object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+        )
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, trustAll, SecureRandom())
+        return ctx.socketFactory
+    }
+
+    private fun connectPlainTcp(connectHost: String, connectPort: Int): Socket {
+        val raw = Socket()
+        try {
+            raw.connect(InetSocketAddress(connectHost, connectPort), connectTimeoutMs)
+            raw.soTimeout = queryTimeoutMs
+            return raw
+        } catch (e: Exception) {
+            runCatching { raw.close() }
+            throw e
+        }
+    }
+
+    private fun connectTlsSocket(
+        connectHost: String,
+        connectPort: Int,
+        targetHost: String,
+        sslMode: SslMode
+    ): Socket {
+        val raw = connectPlainTcp(connectHost, connectPort)
+        val factory = when (sslMode) {
+            SslMode.VERIFY_FULL, SslMode.VERIFY_CA -> SSLSocketFactory.getDefault() as SSLSocketFactory
+            SslMode.REQUIRE, SslMode.PREFER -> createTrustAllSslSocketFactory()
+            SslMode.DISABLE -> return raw
+        }
+        val sslSocket = try {
+            factory.createSocket(raw, targetHost, config.port, true) as SSLSocket
+        } catch (e: Exception) {
+            runCatching { raw.close() }
+            throw e
+        }
+        try {
+            sslSocket.soTimeout = queryTimeoutMs
+            val params = sslSocket.sslParameters
+            if (targetHost.isNotBlank() && !isIpLiteral(targetHost)) {
+                params.serverNames = listOf(SNIHostName(targetHost))
+            }
+            params.endpointIdentificationAlgorithm = if (sslMode == SslMode.VERIFY_FULL) "HTTPS" else null
+            sslSocket.sslParameters = params
+            sslSocket.startHandshake()
+            return sslSocket
+        } catch (e: IOException) {
+            runCatching { sslSocket.close() }
+            if (sslMode == SslMode.PREFER) {
+                return connectPlainTcp(connectHost, connectPort)
+            }
+            throw e
+        } catch (e: Exception) {
+            runCatching { sslSocket.close() }
+            throw e
+        }
+    }
+
+    private fun openTransportSocket(
+        connectHost: String,
+        connectPort: Int,
+        targetHost: String,
+        sslMode: SslMode
+    ): Socket = when (sslMode) {
+        SslMode.DISABLE -> connectPlainTcp(connectHost, connectPort)
+        else -> connectTlsSocket(connectHost, connectPort, targetHost, sslMode)
+    }
+
     private fun openSocket(
         dbIndex: Int,
         tunnel: SshTunnelManager = sshTunnel
     ): Triple<Socket, BufferedInputStream, OutputStream> {
-        val host: String
-        val port: Int
-        if (config.useSsh) {
-            synchronized(tunnelLock) {
-                host = "127.0.0.1"
-                port = tunnel.openTunnel(config, connectTimeoutMs / 1000)
+        val targetHost = config.host.trim()
+        val sslMode = config.effectiveSslMode()
+        val sock: Socket = if (config.useSsh) {
+            val port = synchronized(tunnelLock) {
+                tunnel.ensureTunnelOpen(config, connectTimeoutMs / 1000)
+            }
+            try {
+                openTransportSocket("127.0.0.1", port, targetHost, sslMode)
+            } catch (firstErr: IOException) {
+                // Reopen SSH tunnel once in case the forwarded port died while idle
+                val freshPort = synchronized(tunnelLock) {
+                    tunnel.openTunnel(config, connectTimeoutMs / 1000)
+                }
+                openTransportSocket("127.0.0.1", freshPort, targetHost, sslMode)
             }
         } else {
-            host = config.host.trim()
-            port = config.port
-        }
-
-        val useTls = config.effectiveSslMode() != SslMode.DISABLE
-        val sock = if (useTls) {
-            SSLSocketFactory.getDefault().createSocket().apply {
-                connect(InetSocketAddress(host, port), connectTimeoutMs)
-            }
-        } else {
-            Socket().apply { connect(InetSocketAddress(host, port), connectTimeoutMs) }
+            openTransportSocket(targetHost, config.port, targetHost, sslMode)
         }
         try {
             sock.soTimeout = queryTimeoutMs
@@ -403,7 +496,7 @@ class RedisDatabaseSession(
                         listOf("key", "type", "ttl_sec", "value") to listOf(listOf(table, "string", ttl, v))
                     }
                     "hash" -> {
-                        val rows = mutableListOf<List<String?>>()
+                        val fields = linkedMapOf<String, String?>()
                         var cursor = "0"
                         do {
                             ctx.ensureActive()
@@ -412,11 +505,14 @@ class RedisDatabaseSession(
                             val arr = resp.getOrNull(1) as? List<*> ?: emptyList<Any>()
                             var i = 0
                             while (i + 1 < arr.size) {
-                                rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
+                                val f = arr[i]?.toString()
+                                if (f != null) {
+                                    fields[f] = arr[i + 1]?.toString()
+                                }
                                 i += 2
                             }
                         } while (cursor != "0")
-                        listOf("field", "value") to rows
+                        listOf("field", "value") to fields.entries.map { listOf(it.key, it.value) }
                     }
                     "list" -> {
                         if (q.isEmpty()) {
@@ -449,16 +545,16 @@ class RedisDatabaseSession(
                         }
                     }
                     "set" -> {
-                        val rows = mutableListOf<List<String?>>()
+                        val members = linkedSetOf<String>()
                         var cursor = "0"
                         do {
                             ctx.ensureActive()
                             val resp = sendDataLocked(listOf("SSCAN", table, cursor, "COUNT", "500")) as? List<*> ?: break
                             cursor = resp.getOrNull(0)?.toString() ?: "0"
                             val arr = resp.getOrNull(1) as? List<*> ?: emptyList<Any>()
-                            arr.forEach { rows.add(listOf(it?.toString())) }
+                            arr.forEach { m -> m?.toString()?.let { members.add(it) } }
                         } while (cursor != "0")
-                        listOf("member") to rows
+                        listOf("member") to members.map { listOf(it) }
                     }
                     "zset" -> {
                         if (q.isEmpty()) {
@@ -710,6 +806,57 @@ class RedisDatabaseSession(
         newValue: String?
     ): Result<Int> = updateRow(schema, table, pkValues, mapOf(column to newValue))
 
+    suspend fun inspectKeyMeta(
+        schema: String?,
+        key: String,
+        pkValues: Map<String, String?> = emptyMap(),
+        fullRow: Map<String, String?> = emptyMap()
+    ): RedisKeyMeta? = withContext(Dispatchers.IO) {
+        runCatching {
+            withDataDbLock(schema) { activeDb ->
+                val realType = sendDataLocked(listOf("TYPE", key))?.toString()?.lowercase() ?: "none"
+                if (realType == "none") return@withDataDbLock null
+                val pttlMs = (sendDataLocked(listOf("PTTL", key)) as? Number)?.toLong() ?: -1L
+                val member = when (realType) {
+                    "hash" -> pkValues["field"] ?: fullRow["field"] ?: fullRow["__redis_member"]
+                    "set", "zset" -> pkValues["member"] ?: fullRow["member"] ?: fullRow["__redis_member"]
+                    else -> null
+                }
+                val score = if (realType == "zset") {
+                    (fullRow["score"] ?: fullRow["__redis_score"])?.toDoubleOrNull()
+                        ?: member?.let { (sendDataLocked(listOf("ZSCORE", key, it)) as? String)?.toDoubleOrNull() }
+                } else {
+                    null
+                }
+                val listIndex = if (realType == "list") {
+                    (pkValues["index"] ?: fullRow["index"])?.toLongOrNull()
+                } else {
+                    null
+                }
+                RedisKeyMeta(
+                    dbIndex = activeDb,
+                    key = key,
+                    keyType = realType,
+                    member = member,
+                    score = score,
+                    listIndex = listIndex,
+                    pttlMs = pttlMs
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun scoreMatches(currentRaw: String?, expectedRaw: String?): Boolean {
+        if (currentRaw == null) return false
+        val curDouble = currentRaw.trim().toDoubleOrNull()
+        val expDouble = expectedRaw?.trim()?.toDoubleOrNull()
+        return if (curDouble != null && expDouble != null) {
+            curDouble == expDouble
+        } else {
+            currentRaw == expectedRaw
+        }
+    }
+
     override suspend fun updateRow(
         schema: String?,
         table: String,
@@ -731,6 +878,10 @@ class RedisDatabaseSession(
                 val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
                 when (type) {
                     "string" -> {
+                        if (expectedValues != null && "value" in expectedValues) {
+                            val currentVal = sendDataLocked(listOf("GET", table))?.toString()
+                            if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                        }
                         for ((column, newValue) in updates) {
                             when (column) {
                                 "ttl_sec" -> {
@@ -746,6 +897,14 @@ class RedisDatabaseSession(
                     }
                     "hash" -> {
                         val field = primaryKeys["field"] ?: error("Не найдено поле hash")
+                        if (expectedValues != null) {
+                            val exists = (sendDataLocked(listOf("HEXISTS", table, field)) as? Number)?.toLong() ?: 0L
+                            if (exists == 0L) return@withDataDbLock 0
+                            if ("value" in expectedValues) {
+                                val currentVal = sendDataLocked(listOf("HGET", table, field))?.toString()
+                                if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                            }
+                        }
                         val newField = updates["field"] ?: field
                         val newValue = if ("value" in updates) {
                             updates["value"] ?: ""
@@ -770,6 +929,10 @@ class RedisDatabaseSession(
                         if (updates.keys.any { it != "value" }) {
                             error("Для списка Redis можно редактировать только поле 'value'")
                         }
+                        if (expectedValues != null && "value" in expectedValues) {
+                            val currentVal = sendDataLocked(listOf("LINDEX", table, idx.toString()))?.toString()
+                            if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                        }
                         val newValue = updates["value"] ?: ""
                         sendDataLocked(listOf("LSET", table, idx.toString(), newValue))
                         1
@@ -778,6 +941,10 @@ class RedisDatabaseSession(
                         val member = primaryKeys["member"] ?: error("Не найден участник zset")
                         if (updates.keys.any { it != "score" }) {
                             error("Для zset можно редактировать только поле 'score'")
+                        }
+                        if (expectedValues != null && "score" in expectedValues) {
+                            val currentScore = sendDataLocked(listOf("ZSCORE", table, member))?.toString()
+                            if (!scoreMatches(currentScore, expectedValues["score"])) return@withDataDbLock 0
                         }
                         val scoreStr = updates["score"]?.trim()
                         val score = scoreStr?.toDoubleOrNull()
@@ -903,12 +1070,14 @@ class RedisDatabaseSession(
         runCatching {
             withDataDbLock(schema) {
                 val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
-                // Capture PTTL before deleting (#4)
-                runCatching { (sendDataLocked(listOf("PTTL", table)) as? Number)?.toLong() ?: -1L }
                 when (type) {
                     "hash" -> {
                         val field = pkValues["field"]
                         if (field != null) {
+                            if (expectedValues != null && "value" in expectedValues) {
+                                val currentVal = sendDataLocked(listOf("HGET", table, field))?.toString()
+                                if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                            }
                             ((sendDataLocked(listOf("HDEL", table, field)) as? Number)?.toInt() ?: 0)
                         } else if (pkValues["key"] == table) {
                             ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
@@ -932,6 +1101,10 @@ class RedisDatabaseSession(
                     "set" -> {
                         val member = pkValues["member"]
                         if (member != null) {
+                            if (expectedValues != null) {
+                                val isMember = (sendDataLocked(listOf("SISMEMBER", table, member)) as? Number)?.toLong() ?: 0L
+                                if (isMember == 0L) return@withDataDbLock 0
+                            }
                             ((sendDataLocked(listOf("SREM", table, member)) as? Number)?.toInt() ?: 0)
                         } else if (pkValues["key"] == table) {
                             ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
@@ -942,6 +1115,10 @@ class RedisDatabaseSession(
                     "zset" -> {
                         val member = pkValues["member"]
                         if (member != null) {
+                            if (expectedValues != null && "score" in expectedValues) {
+                                val currentScore = sendDataLocked(listOf("ZSCORE", table, member))?.toString()
+                                if (!scoreMatches(currentScore, expectedValues["score"])) return@withDataDbLock 0
+                            }
                             ((sendDataLocked(listOf("ZREM", table, member)) as? Number)?.toInt() ?: 0)
                         } else if (pkValues["key"] == table) {
                             ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
@@ -950,6 +1127,10 @@ class RedisDatabaseSession(
                         }
                     }
                     "string" -> {
+                        if (expectedValues != null && "value" in expectedValues) {
+                            val currentVal = sendDataLocked(listOf("GET", table))?.toString()
+                            if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                        }
                         ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
                     }
                     "none" -> 0

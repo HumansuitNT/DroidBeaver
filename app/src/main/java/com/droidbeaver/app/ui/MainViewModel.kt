@@ -15,6 +15,7 @@ import com.droidbeaver.app.data.ExportFormat
 import com.droidbeaver.app.data.SecureVault
 import com.droidbeaver.app.engine.DatabaseSession
 import com.droidbeaver.app.engine.DemoDatabaseSeeder
+import com.droidbeaver.app.engine.RedisDatabaseSession
 import com.droidbeaver.app.engine.SessionFactory
 import com.droidbeaver.app.engine.SshHostKeyException
 import com.droidbeaver.app.model.AppLanguage
@@ -246,13 +247,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeKnownHost(host: String, port: Int) {
         storage.removeKnownHostFingerprint(host, port)
-        _uiState.update {
-            it.copy(
-                knownHosts = storage.getAllKnownHosts(),
-                statusBanner = if (isRu()) "SSH-хост $host:$port удалён" else "SSH host $host:$port removed",
-                bannerUndoEntryId = null
-            )
-        }
+        _uiState.update { it.copy(knownHosts = storage.getAllKnownHosts()) }
+        showBanner(if (isRu()) "SSH-хост $host:$port удалён" else "SSH host $host:$port removed")
     }
 
     fun onAppBackgrounded() {
@@ -287,13 +283,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearQueryHistory() {
         storage.clearHistory()
-        _uiState.update {
-            it.copy(
-                queryHistory = emptyList(),
-                statusBanner = if (isRu()) "История запросов очищена" else "Query history cleared",
-                bannerUndoEntryId = null
-            )
-        }
+        _uiState.update { it.copy(queryHistory = emptyList()) }
+        showBanner(if (isRu()) "История запросов очищена" else "Query history cleared")
     }
 
     fun exportEncryptedBackup(masterPassword: String) {
@@ -342,11 +333,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         connections = summary.mergedConnections,
-                        savedScripts = summary.mergedScripts,
-                        statusBanner = bannerMsg,
-                        bannerUndoEntryId = null
+                        savedScripts = summary.mergedScripts
                     )
                 }
+                showBanner(bannerMsg)
             }.onFailure { err ->
                 showBanner(
                     if (isRu()) "Неверный мастер-пароль или файл: ${err.localizedMessage}"
@@ -420,14 +410,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // AppUpdater compares directly against the real installed versionName/build.
                 _uiState.update { it.copy(updateDownloadProgress = null) }
             } else {
-                _uiState.update {
-                    it.copy(
-                        updateDownloadProgress = null,
-                        statusBanner = if (isRu()) "Ошибка загрузки обновления: ${res.exceptionOrNull()?.localizedMessage}"
-                        else "Update download failed: ${res.exceptionOrNull()?.localizedMessage}",
-                        bannerUndoEntryId = null
-                    )
-                }
+                _uiState.update { it.copy(updateDownloadProgress = null) }
+                showBanner(
+                    if (isRu()) "Ошибка загрузки обновления: ${res.exceptionOrNull()?.localizedMessage}"
+                    else "Update download failed: ${res.exceptionOrNull()?.localizedMessage}"
+                )
             }
         }
     }
@@ -460,7 +447,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearBanner() {
         bannerDismissJob?.cancel()
         bannerDismissJob = null
-        _uiState.update { it.copy(statusBanner = null, bannerUndoEntryId = null, connectionError = null) }
+        _uiState.update { it.copy(statusBanner = null, bannerUndoEntryId = null) }
+    }
+
+    fun clearConnectionError() {
+        _uiState.update { it.copy(connectionError = null) }
     }
 
     fun showBanner(msg: String, undoEntryId: String? = null) {
@@ -479,26 +470,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val idx = current.indexOfFirst { it.id == config.id }
         if (idx >= 0) current[idx] = config else current.add(0, config)
         storage.saveConnections(current)
-        _uiState.update {
-            it.copy(
-                connections = current,
-                statusBanner = if (isRu()) "Подключение «${config.name}» сохранено" else "Connection '${config.name}' saved",
-                bannerUndoEntryId = null
-            )
-        }
+        _uiState.update { it.copy(connections = current) }
+        showBanner(if (isRu()) "Подключение «${config.name}» сохранено" else "Connection '${config.name}' saved")
     }
 
     fun deleteConnection(id: String) {
         if (_uiState.value.activeConnection?.id == id) disconnect()
         val updated = _uiState.value.connections.filterNot { it.id == id }
         storage.saveConnections(updated)
-        _uiState.update {
-            it.copy(
-                connections = updated,
-                statusBanner = if (isRu()) "Подключение удалено" else "Connection deleted",
-                bannerUndoEntryId = null
-            )
-        }
+        _uiState.update { it.copy(connections = updated) }
+        showBanner(if (isRu()) "Подключение удалено" else "Connection deleted")
     }
 
     private fun findSshHostKeyException(ex: Throwable?): SshHostKeyException? {
@@ -617,7 +598,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isConnecting = true,
                     connectionError = null,
                     statusBanner = null,
-                    bannerUndoEntryId = null
+                    bannerUndoEntryId = null,
+                    importProgress = null
                 )
             }
             val newSession = SessionFactory.create(config, knownHostStore = storage).also {
@@ -711,7 +693,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 erNodes = emptyList(),
                 erRelations = emptyList(),
                 statusBanner = null,
-                bannerUndoEntryId = null
+                bannerUndoEntryId = null,
+                importProgress = null
             )
         }
     }
@@ -1126,7 +1109,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         val updated = listOf(preset) + _uiState.value.filterPresets
         storage.saveFilterPresets(updated)
-        _uiState.update { it.copy(filterPresets = updated, statusBanner = "Пресет «${preset.title}» сохранён") }
+        _uiState.update { it.copy(filterPresets = updated) }
+        showBanner("Пресет «${preset.title}» сохранён")
     }
 
     fun applyFilterPreset(preset: SavedFilterPreset) {
@@ -1174,12 +1158,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         val nn = if (notNull) " NOT NULL" else ""
         val def = if (defaultValue.isNotBlank()) " DEFAULT $defaultValue" else ""
         val sql = "ALTER TABLE ${qualifiedActiveTable(tab)} ADD COLUMN ${quoteIdent(name.trim())} ${dataType.trim()}$nn$def;"
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
                 showBanner("Колонка «${name.trim()}» добавлена")
@@ -1196,13 +1182,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
-        val sql = when (_uiState.value.activeConnection?.type) {
-            DatabaseType.MSSQL -> "EXEC sp_rename '${tab.table.name}.$oldName', '${newName.trim()}', 'COLUMN';"
-            else -> "ALTER TABLE ${qualifiedActiveTable(tab)} RENAME COLUMN ${quoteIdent(oldName)} TO ${quoteIdent(newName.trim())};"
-        }
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.SQLITE
+        val sql = buildRenameColumnSql(dbType, tab.table.schema, tab.table.name, oldName, newName)
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
                 showBanner("Колонка переименована: $oldName → ${newName.trim()}")
@@ -1219,10 +1205,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         val sql = "ALTER TABLE ${qualifiedActiveTable(tab)} DROP COLUMN ${quoteIdent(colName)};"
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
                 showBanner("Колонка «$colName» удалена")
@@ -1243,10 +1231,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     serverMonitor = res.getOrNull(),
-                    isLoadingMonitor = false,
-                    statusBanner = res.exceptionOrNull()?.localizedMessage ?: it.statusBanner
+                    isLoadingMonitor = false
                 )
             }
+            res.exceptionOrNull()?.localizedMessage?.let { showBanner(it) }
         }
     }
 
@@ -1256,8 +1244,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         viewModelScope.launch {
             val res = activeSession.killProcess(processId)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 showBanner("Процесс #$processId завершён (KILL)")
                 loadServerMonitor()
@@ -1426,6 +1416,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportAllTableRows(format: ExportFormat) {
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.MYSQL
         val tableName = tab.table.name
@@ -1436,16 +1427,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     importProgress = if (isRu()) "Экспорт всех строк $tableName..." else "Exporting all rows of $tableName..."
                 )
             }
+            val maxExportRows = 50_000
             val res = runCatching {
                 val allRows = mutableListOf<List<String?>>()
                 var columns: List<String> = tab.data?.columns.orEmpty()
                 var columnTypes: List<String> = tab.data?.columnTypes.orEmpty()
                 var binaryColumnIndices: Set<Int> = tab.data?.binaryColumnIndices.orEmpty()
                 val batchSize = 500
-                val maxExportRows = 50_000
                 var offset = 0
+                var truncatedAtCap = false
 
                 while (allRows.size < maxExportRows) {
+                    if (gen != sessionGeneration) return@launch
                     val page = withContext(Dispatchers.IO) {
                         activeSession.getTableData(
                             schema = tab.table.schema,
@@ -1460,12 +1453,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             searchOperator = tab.searchOperator
                         ).getOrThrow()
                     }
+                    if (gen != sessionGeneration) return@launch
                     if (columns.isEmpty() && page.columns.isNotEmpty()) {
                         columns = page.columns
                         columnTypes = page.columnTypes
                     }
                     binaryColumnIndices = binaryColumnIndices + page.binaryColumnIndices
                     if (page.rows.isEmpty()) break
+                    val remaining = maxExportRows - allRows.size
+                    if (page.rows.size > remaining) {
+                        allRows.addAll(page.rows.take(remaining))
+                        truncatedAtCap = true
+                        break
+                    }
                     allRows.addAll(page.rows)
                     offset += page.rows.size
                     _uiState.update {
@@ -1474,7 +1474,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     if (page.rows.size < batchSize) break
+                    if (allRows.size >= maxExportRows) {
+                        val knownTotal = page.totalCount
+                        if (knownTotal == null || knownTotal > allRows.size) {
+                            truncatedAtCap = true
+                        }
+                        break
+                    }
                 }
+                if (gen != sessionGeneration) return@launch
 
                 val combined = QueryResult(
                     columns = columns,
@@ -1486,6 +1494,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val content = withContext(Dispatchers.Default) {
                     DataExporter.formatResult(combined, tableName, format, dbType)
                 }
+                if (gen != sessionGeneration) return@launch
                 withContext(Dispatchers.IO) {
                     DataExporter.shareExport(
                         context = getApplication(),
@@ -1495,14 +1504,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         fileNamePrefix = "${tableName}_all"
                     ).getOrThrow()
                 }
-                allRows.size
+                allRows.size to truncatedAtCap
             }
+            if (gen != sessionGeneration) return@launch
             _uiState.update { it.copy(importProgress = null) }
-            res.onSuccess { count ->
-                showBanner(
+            res.onSuccess { (count, truncated) ->
+                val bannerMsg = if (truncated) {
+                    if (isRu()) "Экспортировано строк: $count (достигнут лимит $maxExportRows — экспорт усечён)"
+                    else "Exported rows: $count (reached $maxExportRows row limit — export truncated)"
+                } else {
                     if (isRu()) "Экспортировано строк: $count"
                     else "Exported rows: $count"
-                )
+                }
+                showBanner(bannerMsg)
             }.onFailure { err ->
                 showBanner(
                     if (isRu()) "Ошибка экспорта: ${err.localizedMessage}"
@@ -1518,6 +1532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         val data = tab.data ?: return
         val indices = tab.selectedRowIndices.sortedDescending()
@@ -1528,8 +1543,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var notFoundCount = 0
             val errorMessages = mutableListOf<String>()
             var lastEntryId: String? = null
-            indices.forEach { rowIdx ->
-                val row = data.rows.getOrNull(rowIdx) ?: return@forEach
+            for (rowIdx in indices) {
+                if (gen != sessionGeneration) return@launch
+                val row = data.rows.getOrNull(rowIdx) ?: continue
                 val pkValues = extractRowKey(tab.columns, data.columns, row)
                 if (pkValues.any { (col, valStr) ->
                         val cIdx = data.columns.indexOf(col)
@@ -1540,13 +1556,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (isRu()) "Строка #${rowIdx + 1}: PK содержит BLOB без исходных байтов"
                         else "Row #${rowIdx + 1}: PK contains BLOB without raw bytes"
                     )
-                    return@forEach
+                    continue
                 }
                 val fullRowMap = linkedMapOf<String, String?>()
                 val binMap = captureRowBinaryValues(data, rowIdx)
                 data.columns.forEachIndexed { cIdx, col -> fullRowMap[col] = row.getOrNull(cIdx) }
-                val redisMeta = buildRedisDeleteMeta(activeSession, tab, fullRowMap)
+                val redisMeta = if (activeSession is RedisDatabaseSession) {
+                    activeSession.inspectKeyMeta(
+                        schema = tab.table.schema,
+                        key = tab.table.name,
+                        pkValues = pkValues,
+                        fullRow = fullRowMap
+                    ) ?: buildRedisDeleteMeta(activeSession, tab, fullRowMap)
+                } else {
+                    buildRedisDeleteMeta(activeSession, tab, fullRowMap)
+                }
+                if (gen != sessionGeneration) return@launch
                 val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
+                if (gen != sessionGeneration) return@launch
                 if (res.isSuccess) {
                     val affected = res.getOrDefault(0)
                     if (affected > 0) {
@@ -1570,6 +1597,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     errorMessages.add(res.exceptionOrNull()?.localizedMessage ?: "Delete error")
                 }
             }
+            if (gen != sessionGeneration) return@launch
             updateTableTab(tab.id) { it.copy(selectedRowIndices = emptySet(), multiSelectMode = false) }
             val parts = mutableListOf<String>()
             if (isRu()) {
@@ -1705,6 +1733,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
         if (oldValue == newValue) {
             showBanner(if (isRu()) "Нет изменений" else "No changes")
@@ -1721,6 +1750,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             val res = activeSession.updateCell(tab.table.schema, tab.table.name, primaryKeys, columnName, newValue)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 val affected = res.getOrDefault(0)
                 if (affected == 0) {
@@ -1791,6 +1821,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
 
         val oldChanged = linkedMapOf<String, String?>()
@@ -1821,6 +1852,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             val res = activeSession.updateRow(tab.table.schema, tab.table.name, primaryKeys, newChanged)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 val affected = res.getOrDefault(0)
                 if (affected == 0) {
@@ -1864,6 +1896,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         if (values.values.any { isBlobPlaceholder(it) }) {
             showBanner(
@@ -1874,6 +1907,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val res = activeSession.insertRowReturningKeys(tab.table.schema, tab.table.name, values)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 val insertRes = res.getOrThrow()
                 if (insertRes.affectedRows == 0) {
@@ -1899,7 +1933,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 val isRedis = _uiState.value.activeConnection?.type == DatabaseType.REDIS
+                val isRedisListAppend = isRedis && insertRes.redisKeyMeta?.keyType == "list"
                 val hasFullVerifiedPk = when {
+                    isRedisListAppend -> false
                     isRedis -> insertRes.redisKeyMeta != null
                     pkColNames.isNotEmpty() -> pkColNames.all { pk -> verifiedPk.containsKey(pk) }
                     else -> verifiedPk.isNotEmpty()
@@ -1919,7 +1955,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     null
                 }
-                showBanner(if (isRu()) "Строка добавлена" else "Row inserted", undoEntryId = entryId)
+                val insertBanner = if (isRedisListAppend) {
+                    if (isRu()) "Элемент добавлен в List (откат RPUSH не поддерживается)"
+                    else "Element appended to List (RPUSH undo is not supported)"
+                } else {
+                    if (isRu()) "Строка добавлена" else "Row inserted"
+                }
+                showBanner(insertBanner, undoEntryId = entryId)
                 loadTableTabDataOnly(tab.id)
                 loadSchemasAndTables()
             } else {
@@ -1967,10 +2009,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
 
         viewModelScope.launch {
+            val resolvedRedisMeta = if (activeSession is RedisDatabaseSession) {
+                activeSession.inspectKeyMeta(
+                    schema = tab.table.schema,
+                    key = tab.table.name,
+                    pkValues = primaryKeys,
+                    fullRow = originalRowValues
+                ) ?: redisKeyMeta ?: buildRedisDeleteMeta(activeSession, tab, originalRowValues)
+            } else {
+                redisKeyMeta
+            }
+            if (gen != sessionGeneration) return@launch
             val res = activeSession.deleteRow(tab.table.schema, tab.table.name, primaryKeys)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 val affected = res.getOrDefault(0)
                 if (affected == 0) {
@@ -1988,7 +2043,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     summary = "Удалена строка из ${tab.table.name} (${primaryKeys.entries.joinToString { "${it.key}=${it.value}" }})",
                     pkValues = primaryKeys,
                     oldRowValues = originalRowValues,
-                    redisKeyMeta = redisKeyMeta,
+                    redisKeyMeta = resolvedRedisMeta,
                     oldBinaryValues = originalBinaryValues
                 )
                 recordAudit(entry)
@@ -2026,6 +2081,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun undoAuditEntry(entryId: String) {
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val entry = _uiState.value.auditLog.firstOrNull { it.id == entryId } ?: return
         if (entry.reverted) return
         val isRedis = _uiState.value.activeConnection?.type == DatabaseType.REDIS
@@ -2099,6 +2155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             // Exclude generated columns BEFORE the first write attempt (#24)
                             val cols = primaryMatchingTab?.columns?.takeIf { it.isNotEmpty() }
                                 ?: activeSession.getTableColumns(entry.schema, entry.tableName).getOrElse { emptyList() }
+                            if (gen != sessionGeneration) return@launch
                             val generatedNames = cols
                                 .filter { it.isGenerated && !it.isPrimaryKey }
                                 .map { it.name }
@@ -2137,50 +2194,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         val binUpdates = entry.oldBinaryValues
                         val textUpdates = entry.oldRowValues.filterKeys { it !in binUpdates }
-                        val updateRes = activeSession.updateRow(
-                            schema = entry.schema,
-                            table = entry.tableName,
-                            primaryKeys = entry.pkValues,
-                            updates = textUpdates,
-                            expectedValues = entry.newValues.takeIf { it.isNotEmpty() },
-                            binaryUpdates = binUpdates
-                        )
-                        if (updateRes.isSuccess && updateRes.getOrDefault(0) == 0) {
-                            matchingTabs.forEach { loadTableTabDataOnly(it.id) }
+                        val unresolvedBlobs = textUpdates.filterValues { isBlobPlaceholder(it) }.keys
+                        if (unresolvedBlobs.isNotEmpty()) {
                             Result.failure(
                                 IllegalStateException(
-                                    if (isRu()) "Конфликт: строка была изменена другим запросом"
-                                    else "Conflict: row was modified by another query"
+                                    if (isRu()) "Откат заблокирован: отсутствуют исходные бинарные данные для BLOB-колонок (${unresolvedBlobs.joinToString(", ")})"
+                                    else "Undo blocked: raw binary data missing for BLOB columns (${unresolvedBlobs.joinToString(", ")})"
                                 )
                             )
                         } else {
-                            updateRes
-                        }
-                    }
-                }
-                AuditActionType.INSERT -> {
-                    if (isRedis) {
-                        val meta = entry.redisKeyMeta
-                        if (meta == null) {
-                            Result.failure(
-                                IllegalStateException(
-                                    if (isRu()) "Невозможно откатить вставку Redis: метаданные ключа не сохранены"
-                                    else "Cannot undo Redis insert: key metadata was not captured"
-                                )
+                            val updateRes = activeSession.updateRow(
+                                schema = entry.schema,
+                                table = entry.tableName,
+                                primaryKeys = entry.pkValues,
+                                updates = textUpdates,
+                                expectedValues = entry.newValues.takeIf { it.isNotEmpty() },
+                                binaryUpdates = binUpdates
                             )
-                        } else {
-                            val redisPk = linkedMapOf<String, String?>()
-                            when (meta.keyType) {
-                                "hash" -> if (meta.member != null) redisPk["field"] = meta.member
-                                "set", "zset" -> if (meta.member != null) redisPk["member"] = meta.member
-                                else -> redisPk["key"] = meta.key
-                            }
-                            val delRes = activeSession.deleteRow(
-                                schema = "db${meta.dbIndex}",
-                                table = meta.key,
-                                pkValues = redisPk
-                            )
-                            if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
+                            if (gen != sessionGeneration) return@launch
+                            if (updateRes.isSuccess && updateRes.getOrDefault(0) == 0) {
                                 matchingTabs.forEach { loadTableTabDataOnly(it.id) }
                                 Result.failure(
                                     IllegalStateException(
@@ -2189,7 +2221,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     )
                                 )
                             } else {
-                                delRes
+                                updateRes
+                            }
+                        }
+                    }
+                }
+                AuditActionType.INSERT -> {
+                    if (isRedis) {
+                        val meta = entry.redisKeyMeta
+                        when {
+                            meta == null -> {
+                                Result.failure(
+                                    IllegalStateException(
+                                        if (isRu()) "Невозможно откатить вставку Redis: метаданные ключа не сохранены"
+                                        else "Cannot undo Redis insert: key metadata was not captured"
+                                    )
+                                )
+                            }
+                            meta.keyType == "list" -> {
+                                Result.failure(
+                                    IllegalStateException(
+                                        if (isRu()) "Откат добавления элемента в Redis List (RPUSH) не поддерживается"
+                                        else "Undo for Redis List append (RPUSH) is not supported"
+                                    )
+                                )
+                            }
+                            meta.keyType in setOf("hash", "set", "zset", "string") -> {
+                                val redisPk = linkedMapOf<String, String?>()
+                                when (meta.keyType) {
+                                    "hash" -> if (meta.member != null) redisPk["field"] = meta.member
+                                    "set", "zset" -> if (meta.member != null) redisPk["member"] = meta.member
+                                    "string" -> redisPk["key"] = meta.key
+                                }
+                                if (redisPk.isEmpty()) {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            if (isRu()) "Невозможно откатить вставку Redis: не указан целевой элемент ключа"
+                                            else "Cannot undo Redis insert: target field/member is missing"
+                                        )
+                                    )
+                                } else {
+                                    val delRes = activeSession.deleteRow(
+                                        schema = "db${meta.dbIndex}",
+                                        table = meta.key,
+                                        pkValues = redisPk,
+                                        expectedValues = entry.newValues.takeIf { it.isNotEmpty() }
+                                    )
+                                    if (gen != sessionGeneration) return@launch
+                                    if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
+                                        matchingTabs.forEach { loadTableTabDataOnly(it.id) }
+                                        Result.failure(
+                                            IllegalStateException(
+                                                if (isRu()) "Конфликт: строка была изменена другим запросом"
+                                                else "Conflict: row was modified by another query"
+                                            )
+                                        )
+                                    } else {
+                                        delRes
+                                    }
+                                }
+                            }
+                            else -> {
+                                Result.failure(
+                                    IllegalStateException(
+                                        if (isRu()) "Откат вставки не поддерживается для Redis типа «${meta.keyType}»"
+                                        else "Undo insert is not supported for Redis type '${meta.keyType}'"
+                                    )
+                                )
                             }
                         }
                     } else if (entry.pkValues.isEmpty()) {
@@ -2206,6 +2304,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             pkValues = entry.pkValues,
                             expectedValues = entry.newValues.takeIf { it.isNotEmpty() }
                         )
+                        if (gen != sessionGeneration) return@launch
                         if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
                             matchingTabs.forEach { loadTableTabDataOnly(it.id) }
                             Result.failure(
@@ -2221,6 +2320,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 val hasCascadeOrTriggers = primaryMatchingTab?.undoSafety?.hasCascadeDeleteOrTriggers == true
                 val successBanner = if (entry.action == AuditActionType.DELETE && hasCascadeOrTriggers) {
@@ -2231,11 +2331,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _uiState.update { state ->
                     state.copy(
-                        auditLog = state.auditLog.map { if (it.id == entryId) it.copy(reverted = true) else it },
-                        statusBanner = successBanner,
-                        bannerUndoEntryId = null
+                        auditLog = state.auditLog.map { if (it.id == entryId) it.copy(reverted = true) else it }
                     )
                 }
+                showBanner(successBanner)
                 if (matchingTabs.isNotEmpty()) {
                     matchingTabs.forEach { loadTableTabDataOnly(it.id) }
                 } else {
@@ -2265,7 +2364,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val contentRes = withContext(Dispatchers.IO) { readUriTextWithName(uri) }
             if (gen != sessionGeneration) return@launch
             if (contentRes.isFailure) {
-                _uiState.update { it.copy(importProgress = null, statusBanner = "Ошибка чтения файла") }
+                _uiState.update { it.copy(importProgress = null) }
+                showBanner("Ошибка чтения файла")
                 return@launch
             }
             val (fileName, text) = contentRes.getOrThrow()
@@ -2275,7 +2375,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (isJson) {
                         DataImporter.parseJsonArrayAsMaps(text).second
                     } else {
-                        val (headers, rows) = DataImporter.parseCsv(text)
+                        val (headers, rows) = DataImporter.parseCsv(text, validateCsvWidths = true)
                         rows.map { row ->
                             linkedMapOf<String, String?>().apply {
                                 headers.forEachIndexed { cIdx, h -> put(h, row.getOrNull(cIdx)) }
@@ -2286,12 +2386,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (gen != sessionGeneration) return@launch
             if (parsedMaps.isFailure) {
-                _uiState.update { it.copy(importProgress = null, statusBanner = "Ошибка парсинга: ${parsedMaps.exceptionOrNull()?.localizedMessage}") }
+                _uiState.update { it.copy(importProgress = null) }
+                showBanner("Ошибка парсинга: ${parsedMaps.exceptionOrNull()?.localizedMessage}")
                 return@launch
             }
             val rowMaps = parsedMaps.getOrThrow()
             if (rowMaps.isEmpty()) {
-                _uiState.update { it.copy(importProgress = null, statusBanner = "Файл пуст") }
+                _uiState.update { it.copy(importProgress = null) }
+                showBanner("Файл пуст")
                 return@launch
             }
             var inserted = 0
@@ -2305,12 +2407,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (r.isSuccess) inserted++ else failed++
             }
             if (gen != sessionGeneration) return@launch
-            _uiState.update {
-                it.copy(
-                    importProgress = null,
-                    statusBanner = "Импорт завершён: добавлено $inserted, ошибок $failed"
-                )
-            }
+            _uiState.update { it.copy(importProgress = null) }
+            showBanner("Импорт завершён: добавлено $inserted, ошибок $failed")
             loadTableTabDataOnly(tab.id)
             loadSchemasAndTables()
         }
@@ -2330,7 +2428,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val contentRes = withContext(Dispatchers.IO) { readUriTextWithName(uri) }
             if (gen != sessionGeneration) return@launch
             if (contentRes.isFailure) {
-                _uiState.update { it.copy(importProgress = null, statusBanner = "Ошибка чтения SQL-файла") }
+                _uiState.update { it.copy(importProgress = null) }
+                showBanner("Ошибка чтения SQL-файла")
                 return@launch
             }
             val (_, text) = contentRes.getOrThrow()
@@ -2339,7 +2438,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (gen != sessionGeneration) return@launch
             if (statements.isEmpty()) {
-                _uiState.update { it.copy(importProgress = null, statusBanner = "SQL-файл не содержит запросов") }
+                _uiState.update { it.copy(importProgress = null) }
+                showBanner("SQL-файл не содержит запросов")
                 return@launch
             }
             var ok = 0
@@ -2370,11 +2470,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     importProgress = null,
                     erNodes = emptyList(),
-                    erRelations = emptyList(),
-                    statusBanner = banner,
-                    bannerUndoEntryId = null
+                    erRelations = emptyList()
                 )
             }
+            showBanner(banner)
             loadSchemasAndTables()
         }
     }
@@ -2530,9 +2629,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sqlJobs[sqlTab.id] = job
     }
 
-    fun findStatementAtCursor(sql: String, cursorPos: Int): String? {
-        val isRedis = _uiState.value.activeConnection?.type == DatabaseType.REDIS
-        return findSqlStatementAtCursor(sql, cursorPos, isRedis = isRedis)
+    fun findStatementAtCursor(sql: String, cursorPos: Int, dialect: DatabaseType? = _uiState.value.activeConnection?.type): String? {
+        val isRedis = dialect == DatabaseType.REDIS
+        return findSqlStatementAtCursor(sql, cursorPos, isRedis = isRedis, dialect = dialect)
     }
 
     fun executeSqlAtCursor(sql: String, cursorPos: Int) {
@@ -2664,25 +2763,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val script = SavedScript(title = title.ifBlank { "Скрипт" }, sql = sql)
         val updated = listOf(script) + _uiState.value.savedScripts
         storage.saveScripts(updated)
-        _uiState.update {
-            it.copy(
-                savedScripts = updated,
-                statusBanner = if (isRu()) "Скрипт «${script.title}» сохранён" else "Script '${script.title}' saved",
-                bannerUndoEntryId = null
-            )
-        }
+        _uiState.update { it.copy(savedScripts = updated) }
+        showBanner(if (isRu()) "Скрипт «${script.title}» сохранён" else "Script '${script.title}' saved")
     }
 
     fun deleteScript(id: String) {
         val updated = _uiState.value.savedScripts.filterNot { it.id == id }
         storage.saveScripts(updated)
-        _uiState.update {
-            it.copy(
-                savedScripts = updated,
-                statusBanner = if (isRu()) "Скрипт удалён" else "Script deleted",
-                bannerUndoEntryId = null
-            )
-        }
+        _uiState.update { it.copy(savedScripts = updated) }
+        showBanner(if (isRu()) "Скрипт удалён" else "Script deleted")
     }
 
     fun createTableFromGui(createSql: String, onDone: (Result<Unit>) -> Unit) {
@@ -2691,8 +2780,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val activeSession = session ?: return
+        val gen = sessionGeneration
         viewModelScope.launch {
             val res = activeSession.executeQuery(createSql)
+            if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
                 showBanner(if (isRu()) "Таблица создана" else "Table created")
@@ -2722,8 +2813,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     allCols.add(col.name)
                     val fk = col.foreignKeyRef
                     if (!fk.isNullOrBlank()) {
-                        val refTable = fk.substringBefore("(").trim()
-                        val refCol = fk.substringAfter("(", "").substringBefore(")").trim()
+                        val refTable = normalizeErRefTableName(fk)
+                        val refCol = fk.substringAfter("(", "").substringBefore(")").trim().trim('"', '`', '[', ']')
                         if (refTable.isNotBlank()) {
                             relations.add(ErRelation(t.name, col.name, refTable, refCol))
                         }
@@ -2770,6 +2861,31 @@ internal fun qualifyTableName(dbType: DatabaseType, schema: String?, table: Stri
         quoteSqlIdentifier(table, dbType)
     }
 
+internal fun buildRenameColumnSql(
+    dbType: DatabaseType,
+    schema: String?,
+    tableName: String,
+    oldName: String,
+    newName: String
+): String {
+    val qualified = qualifyTableName(dbType, schema, tableName)
+    return when (dbType) {
+        DatabaseType.MSSQL -> {
+            val obj = "$qualified.${quoteSqlIdentifier(oldName, dbType)}".replace("'", "''")
+            val target = newName.trim().replace("'", "''")
+            "EXEC sp_rename '$obj', '$target', 'COLUMN';"
+        }
+        else -> "ALTER TABLE $qualified RENAME COLUMN ${quoteSqlIdentifier(oldName, dbType)} TO ${quoteSqlIdentifier(newName.trim(), dbType)};"
+    }
+}
+
+internal fun normalizeErRefTableName(foreignKeyRef: String): String {
+    val raw = foreignKeyRef.substringBefore("(").trim()
+    if (raw.isBlank()) return ""
+    val tablePart = if (raw.contains('.')) raw.substringAfterLast('.') else raw
+    return tablePart.trim().trim('"', '`', '[', ']')
+}
+
 internal fun buildSelectPreviewSql(
     dbType: DatabaseType,
     schema: String?,
@@ -2783,10 +2899,15 @@ internal fun buildSelectPreviewSql(
     }
 }
 
-internal fun findSqlStatementAtCursor(sql: String, cursorPos: Int, isRedis: Boolean = false): String? {
+internal fun findSqlStatementAtCursor(
+    sql: String,
+    cursorPos: Int,
+    isRedis: Boolean = false,
+    dialect: DatabaseType? = null
+): String? {
     if (sql.isBlank()) return null
     val safeCursor = cursorPos.coerceIn(0, sql.length)
-    if (isRedis) {
+    if (isRedis || dialect == DatabaseType.REDIS) {
         var idx = 0
         val len = sql.length
         while (idx <= len) {
@@ -2815,8 +2936,10 @@ internal fun findSqlStatementAtCursor(sql: String, cursorPos: Int, isRedis: Bool
     var segStart = 0
     var hasCode = false
     var inSingle = false
+    var singleUsesBackslash = false
     var inDouble = false
     var inBacktick = false
+    var inBracket = false
     var inLineComment = false
     var inBlockComment = false
     var dollarTag: String? = null
@@ -2839,10 +2962,11 @@ internal fun findSqlStatementAtCursor(sql: String, cursorPos: Int, isRedis: Bool
             i++; continue
         }
         if (inSingle) {
-            if (ch == '\\' && next != '\u0000') { i += 2; continue }
+            if (singleUsesBackslash && ch == '\\' && next != '\u0000') { i += 2; continue }
             if (ch == '\'') {
                 if (next == '\'') { i += 2; continue }
                 inSingle = false
+                singleUsesBackslash = false
             }
             i++; continue
         }
@@ -2860,8 +2984,15 @@ internal fun findSqlStatementAtCursor(sql: String, cursorPos: Int, isRedis: Bool
             }
             i++; continue
         }
+        if (inBracket) {
+            if (ch == ']') {
+                if (next == ']') { i += 2; continue }
+                inBracket = false
+            }
+            i++; continue
+        }
         if (ch == '-' && next == '-') { inLineComment = true; i += 2; continue }
-        if (ch == '#') { inLineComment = true; i++; continue }
+        if (ch == '#' && DataImporter.isHashCommentStart(sql, i, dialect)) { inLineComment = true; i++; continue }
         if (ch == '/' && next == '*') { inBlockComment = true; i += 2; continue }
         if (ch == '$') {
             val tag = matchSqlDollarTag(sql, i)
@@ -2877,9 +3008,19 @@ internal fun findSqlStatementAtCursor(sql: String, cursorPos: Int, isRedis: Bool
             i++; continue
         }
         when (ch) {
-            '\'' -> { inSingle = true; hasCode = true }
+            '\'' -> {
+                inSingle = true
+                singleUsesBackslash = DataImporter.supportsBackslashEscape(sql, i, dialect)
+                hasCode = true
+            }
             '"' -> { inDouble = true; hasCode = true }
             '`' -> { inBacktick = true; hasCode = true }
+            '[' -> {
+                if (dialect == null || dialect == DatabaseType.MSSQL || dialect == DatabaseType.SQLITE) {
+                    inBracket = true
+                }
+                hasCode = true
+            }
             else -> if (!ch.isWhitespace()) hasCode = true
         }
         i++
@@ -2888,14 +3029,18 @@ internal fun findSqlStatementAtCursor(sql: String, cursorPos: Int, isRedis: Bool
     if (hasCode && tail.isNotEmpty()) {
         spans.add(Triple(segStart, len, tail))
     }
-    if (spans.isEmpty()) return DataImporter.splitSqlStatements(sql).firstOrNull()
+    if (spans.isEmpty()) return DataImporter.splitSqlStatements(sql, dialect = dialect).firstOrNull()
     return spans.firstOrNull { (start, end, _) -> safeCursor >= start && safeCursor < end }?.third
         ?: spans.lastOrNull { (start, _, _) -> start <= safeCursor }?.third
         ?: spans.first().third
 }
 
-internal fun findStatementAtCursor(sql: String, cursorPos: Int, isRedis: Boolean = false): String? =
-    findSqlStatementAtCursor(sql, cursorPos, isRedis)
+internal fun findStatementAtCursor(
+    sql: String,
+    cursorPos: Int,
+    isRedis: Boolean = false,
+    dialect: DatabaseType? = null
+): String? = findSqlStatementAtCursor(sql, cursorPos, isRedis, dialect)
 
 private fun matchSqlDollarTag(sql: String, start: Int): String? {
     if (start >= sql.length || sql[start] != '$') return null

@@ -52,7 +52,6 @@ import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
 import com.droidbeaver.app.ui.theme.IdeColors
-import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -68,14 +67,6 @@ fun WorkspaceScreen(
     var showAuditDialog by remember { mutableStateOf(false) }
     val auditAnchor = rememberHyperAnchor()
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
-
-    // Auto-dismiss snackbar after 4 seconds
-    LaunchedEffect(state.statusBanner) {
-        if (state.statusBanner != null) {
-            delay(4000L)
-            viewModel.clearBanner()
-        }
-    }
 
     BackHandler(enabled = state.currentTab != WorkspaceTab.NAVIGATOR) {
         viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR)

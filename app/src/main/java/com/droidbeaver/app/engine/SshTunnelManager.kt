@@ -41,11 +41,22 @@ sealed class SshHostKeyException(message: String) : SecurityException(message) {
 class SshTunnelManager(
     private val knownHostStore: KnownHostStore? = null
 ) {
+    private val lock = Any()
     private var sshSession: Session? = null
+    @Volatile
     var localPort: Int? = null
         private set
 
-    fun openTunnel(config: ConnectionConfig, connectTimeoutSec: Int = 10): Int {
+    fun ensureTunnelOpen(config: ConnectionConfig, connectTimeoutSec: Int = 10): Int = synchronized(lock) {
+        val currentSession = sshSession
+        val currentPort = localPort
+        if (currentSession != null && currentSession.isConnected && currentPort != null && currentPort > 0) {
+            return currentPort
+        }
+        openTunnel(config, connectTimeoutSec)
+    }
+
+    fun openTunnel(config: ConnectionConfig, connectTimeoutSec: Int = 10): Int = synchronized(lock) {
         closeTunnel()
         val jsch = JSch()
         val sshHost = config.sshHost.trim()
@@ -137,7 +148,7 @@ class SshTunnelManager(
         }
     }
 
-    fun closeTunnel() {
+    fun closeTunnel() = synchronized(lock) {
         runCatching { sshSession?.disconnect() }
         sshSession = null
         localPort = null

@@ -15,7 +15,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -190,6 +192,21 @@ fun DatabaseDataGrid(
     val canFreeze = freezeFirstColumn && visibleColIndices.isNotEmpty()
     val frozenWidthPx = if (canFreeze) rowNumPx + colWidthsPx[0] else 0f
 
+    val latestResult by rememberUpdatedState(result)
+    val latestVisibleColIndices by rememberUpdatedState(visibleColIndices)
+    val latestColStartsPx by rememberUpdatedState(colStartsPx)
+    val latestCanFreeze by rememberUpdatedState(canFreeze)
+    val latestFrozenWidthPx by rememberUpdatedState(frozenWidthPx)
+    val latestRowNumPx by rememberUpdatedState(rowNumPx)
+    val latestMultiSelectMode by rememberUpdatedState(multiSelectMode)
+    val latestShowDeleteCol by rememberUpdatedState(showDeleteCol)
+    val latestOnHeaderClick by rememberUpdatedState(onHeaderClick)
+    val latestOnHeaderLongClick by rememberUpdatedState(onHeaderLongClick)
+    val latestOnCellClick by rememberUpdatedState(onCellClick)
+    val latestOnRowLongClick by rememberUpdatedState(onRowLongClick)
+    val latestOnToggleRowSelect by rememberUpdatedState(onToggleRowSelect)
+    val latestOnDeleteRow by rememberUpdatedState(onDeleteRow)
+
     Box(
         modifier = modifier
             .background(palette.background)
@@ -206,40 +223,50 @@ fun DatabaseDataGrid(
                     .width(totalWidthDp)
                     .height(headerHeight)
                     .background(palette.surfaceVariant)
-                    .pointerInput(visibleColIndices, canFreeze, onHeaderClick, onHeaderLongClick) {
+                    .pointerInput(hScroll) {
                         detectTapGestures(
                             onLongPress = { offset ->
-                                if (onHeaderLongClick == null) return@detectTapGestures
+                                val handler = latestOnHeaderLongClick ?: return@detectTapGestures
+                                val vis = latestVisibleColIndices
+                                val cols = latestResult.columns
+                                val starts = latestColStartsPx
+                                if (vis.isEmpty()) return@detectTapGestures
                                 val sx = hScroll.value.toFloat()
                                 val tapX = offset.x
-                                if (canFreeze) {
-                                    if (tapX >= sx && tapX < sx + rowNumPx) return@detectTapGestures
-                                    if (tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
-                                        onHeaderLongClick(result.columns[visibleColIndices[0]])
+                                val curRowNumPx = latestRowNumPx
+                                if (latestCanFreeze) {
+                                    if (tapX >= sx && tapX < sx + curRowNumPx) return@detectTapGestures
+                                    if (tapX >= sx + curRowNumPx && tapX < sx + latestFrozenWidthPx) {
+                                        cols.getOrNull(vis[0])?.let(handler)
                                         return@detectTapGestures
                                     }
                                 }
-                                for (vIdx in visibleColIndices.indices) {
-                                    if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
-                                        onHeaderLongClick(result.columns[visibleColIndices[vIdx]])
+                                for (vIdx in vis.indices) {
+                                    if (vIdx + 1 < starts.size && tapX >= starts[vIdx] && tapX < starts[vIdx + 1]) {
+                                        cols.getOrNull(vis[vIdx])?.let(handler)
                                         break
                                     }
                                 }
                             },
                             onTap = { offset ->
-                                if (onHeaderClick == null) return@detectTapGestures
+                                val handler = latestOnHeaderClick ?: return@detectTapGestures
+                                val vis = latestVisibleColIndices
+                                val cols = latestResult.columns
+                                val starts = latestColStartsPx
+                                if (vis.isEmpty()) return@detectTapGestures
                                 val sx = hScroll.value.toFloat()
                                 val tapX = offset.x
-                                if (canFreeze) {
-                                    if (tapX >= sx && tapX < sx + rowNumPx) return@detectTapGestures
-                                    if (tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
-                                        onHeaderClick(result.columns[visibleColIndices[0]])
+                                val curRowNumPx = latestRowNumPx
+                                if (latestCanFreeze) {
+                                    if (tapX >= sx && tapX < sx + curRowNumPx) return@detectTapGestures
+                                    if (tapX >= sx + curRowNumPx && tapX < sx + latestFrozenWidthPx) {
+                                        cols.getOrNull(vis[0])?.let(handler)
                                         return@detectTapGestures
                                     }
                                 }
-                                for (vIdx in visibleColIndices.indices) {
-                                    if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
-                                        onHeaderClick(result.columns[visibleColIndices[vIdx]])
+                                for (vIdx in vis.indices) {
+                                    if (vIdx + 1 < starts.size && tapX >= starts[vIdx] && tapX < starts[vIdx + 1]) {
+                                        cols.getOrNull(vis[vIdx])?.let(handler)
                                         break
                                     }
                                 }
@@ -347,52 +374,47 @@ fun DatabaseDataGrid(
                             (rowIndex and 1) == 0 -> palette.background
                             else -> palette.altRow
                         }
+                        val latestRowIndex by rememberUpdatedState(rowIndex)
                         Canvas(
                             modifier = Modifier
                                 .width(totalWidthDp)
                                 .height(rowHeight)
                                 .background(rowBg)
-                                .pointerInput(
-                                    rowIndex,
-                                    visibleColIndices,
-                                    canFreeze,
-                                    multiSelectMode,
-                                    showDeleteCol,
-                                    onCellClick,
-                                    onRowLongClick,
-                                    onToggleRowSelect,
-                                    onDeleteRow
-                                ) {
+                                .pointerInput(rowIndex, hScroll) {
                                     detectTapGestures(
-                                        onLongPress = { onRowLongClick?.invoke(rowIndex) },
+                                        onLongPress = { latestOnRowLongClick?.invoke(latestRowIndex) },
                                         onTap = { offset ->
-                                            if (multiSelectMode) {
-                                                onToggleRowSelect?.invoke(rowIndex)
+                                            val rIdx = latestRowIndex
+                                            if (latestMultiSelectMode) {
+                                                latestOnToggleRowSelect?.invoke(rIdx)
                                                 return@detectTapGestures
                                             }
+                                            val vis = latestVisibleColIndices
+                                            val starts = latestColStartsPx
+                                            val curRowNumPx = latestRowNumPx
                                             val sx = hScroll.value.toFloat()
                                             val tapX = offset.x
-                                            if (canFreeze) {
-                                                if (tapX >= sx && tapX < sx + rowNumPx) {
-                                                    onRowLongClick?.invoke(rowIndex)
+                                            if (latestCanFreeze && vis.isNotEmpty()) {
+                                                if (tapX >= sx && tapX < sx + curRowNumPx) {
+                                                    latestOnRowLongClick?.invoke(rIdx)
                                                     return@detectTapGestures
                                                 }
-                                                if (tapX >= sx + rowNumPx && tapX < sx + frozenWidthPx) {
-                                                    onCellClick?.invoke(rowIndex, visibleColIndices[0])
+                                                if (tapX >= sx + curRowNumPx && tapX < sx + latestFrozenWidthPx) {
+                                                    latestOnCellClick?.invoke(rIdx, vis[0])
                                                     return@detectTapGestures
                                                 }
                                             }
-                                            if (showDeleteCol && tapX >= colStartsPx[visibleColIndices.size]) {
-                                                onDeleteRow?.invoke(rowIndex)
+                                            if (latestShowDeleteCol && vis.size < starts.size && tapX >= starts[vis.size]) {
+                                                latestOnDeleteRow?.invoke(rIdx)
                                                 return@detectTapGestures
                                             }
-                                            if (tapX < rowNumPx) {
-                                                onRowLongClick?.invoke(rowIndex)
+                                            if (tapX < curRowNumPx) {
+                                                latestOnRowLongClick?.invoke(rIdx)
                                                 return@detectTapGestures
                                             }
-                                            for (vIdx in visibleColIndices.indices) {
-                                                if (tapX >= colStartsPx[vIdx] && tapX < colStartsPx[vIdx + 1]) {
-                                                    onCellClick?.invoke(rowIndex, visibleColIndices[vIdx])
+                                            for (vIdx in vis.indices) {
+                                                if (vIdx + 1 < starts.size && tapX >= starts[vIdx] && tapX < starts[vIdx + 1]) {
+                                                    latestOnCellClick?.invoke(rIdx, vis[vIdx])
                                                     break
                                                 }
                                             }

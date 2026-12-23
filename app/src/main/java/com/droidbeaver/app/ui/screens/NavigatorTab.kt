@@ -92,7 +92,7 @@ fun NavigatorTab(
                     iconSize = 18.dp
                 )
             }
-            if (!state.isReadOnly) {
+            if (!state.isReadOnly && state.activeConnection?.type != DatabaseType.REDIS) {
                 HyperIconButton(
                     icon = Icons.Default.Add,
                     contentDescription = str.add,
@@ -199,7 +199,7 @@ fun NavigatorTab(
         }
     }
 
-    if (showCreateTableDialog) {
+    if (showCreateTableDialog && state.activeConnection?.type != DatabaseType.REDIS) {
         CreateTableWizardDialog(
             dbType = state.activeConnection?.type ?: DatabaseType.SQLITE,
             schema = state.selectedSchema,
@@ -331,12 +331,46 @@ private fun SchemaDiffDialog(
     )
 }
 
-private data class DraftColumn(
+internal data class DraftColumn(
     val name: String,
     val type: String,
     val isPk: Boolean,
     val notNull: Boolean
 )
+
+internal fun buildCreateTableSql(
+    dbType: DatabaseType,
+    schema: String?,
+    tableName: String,
+    columns: List<DraftColumn>
+): String {
+    val fullName = com.droidbeaver.app.ui.qualifyTableName(dbType, schema, tableName.trim())
+    val validCols = columns.filter { it.name.isNotBlank() }
+    val pkCols = validCols.filter { it.isPk }
+    val isCompositePk = pkCols.size > 1
+
+    val defs = validCols.map { col ->
+        val qCol = com.droidbeaver.app.ui.quoteSqlIdentifier(col.name.trim(), dbType)
+        val colType = col.type.trim()
+        val pk = when {
+            isCompositePk -> ""
+            col.isPk && dbType == DatabaseType.SQLITE && colType.equals("INTEGER", true) -> " PRIMARY KEY AUTOINCREMENT"
+            col.isPk && (dbType == DatabaseType.MYSQL || dbType == DatabaseType.MARIADB) && colType.uppercase(java.util.Locale.ROOT).contains("INT") -> " PRIMARY KEY AUTO_INCREMENT"
+            col.isPk -> " PRIMARY KEY"
+            else -> ""
+        }
+        val nn = if (col.notNull && (!col.isPk || isCompositePk) || (col.isPk && isCompositePk)) " NOT NULL" else ""
+        "  $qCol $colType$pk$nn"
+    }.toMutableList()
+
+    if (isCompositePk) {
+        val pkList = pkCols.joinToString(", ") {
+            com.droidbeaver.app.ui.quoteSqlIdentifier(it.name.trim(), dbType)
+        }
+        defs.add("  PRIMARY KEY ($pkList)")
+    }
+    return "CREATE TABLE $fullName (\n${defs.joinToString(",\n")}\n);"
+}
 
 @Composable
 private fun CreateTableWizardDialog(
@@ -356,25 +390,7 @@ private fun CreateTableWizardDialog(
     }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    fun buildCreateSql(): String {
-        val q = if (dbType == DatabaseType.MYSQL || dbType == DatabaseType.MARIADB) "`" else "\""
-        val fullName = if (!schema.isNullOrBlank() && dbType != DatabaseType.SQLITE) {
-            "$q$schema$q.$q${tableName.trim()}$q"
-        } else {
-            "$q${tableName.trim()}$q"
-        }
-        val defs = columns.filter { it.name.isNotBlank() }.map { col ->
-            val nn = if (col.notNull && !col.isPk) " NOT NULL" else ""
-            val pk = when {
-                col.isPk && dbType == DatabaseType.SQLITE && col.type.equals("INTEGER", true) -> " PRIMARY KEY AUTOINCREMENT"
-                col.isPk && (dbType == DatabaseType.MYSQL || dbType == DatabaseType.MARIADB) && col.type.uppercase().contains("INT") -> " PRIMARY KEY AUTO_INCREMENT"
-                col.isPk -> " PRIMARY KEY"
-                else -> ""
-            }
-            "  $q${col.name.trim()}$q ${col.type.trim()}$pk$nn"
-        }
-        return "CREATE TABLE $fullName (\n${defs.joinToString(",\n")}\n);"
-    }
+    fun buildCreateSql(): String = buildCreateTableSql(dbType, schema, tableName, columns)
 
     AlertDialog(
         onDismissRequest = onDismiss,

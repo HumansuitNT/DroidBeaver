@@ -20,7 +20,7 @@ data class SmartCellPreview(
 object DataImporter {
 
     private val WRITE_SQL_REGEX = Regex(
-        "\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|CALL|EXEC|EXECUTE|COPY|ATTACH|DETACH|PRAGMA|VACUUM|DO|SET|LOAD|GRANT|REVOKE)\\b",
+        "\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|CALL|EXEC|EXECUTE|COPY|ATTACH|DETACH|PRAGMA|VACUUM|ANALYZE|DO|SET|LOAD|GRANT|REVOKE)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -95,11 +95,23 @@ object DataImporter {
         return null
     }
 
-    private fun isHashCommentStart(sql: String, index: Int, dialect: DatabaseType?): Boolean {
+    internal fun isHashCommentStart(sql: String, index: Int, dialect: DatabaseType?): Boolean {
         if (dialect == DatabaseType.MYSQL || dialect == DatabaseType.MARIADB) return true
         if (dialect == DatabaseType.POSTGRESQL || dialect == DatabaseType.MSSQL || dialect == DatabaseType.SQLITE) return false
         val next = if (index + 1 < sql.length) sql[index + 1] else '\u0000'
         if (next == '\u0000' || next == '\n' || next == '\r' || next == ' ' || next == '\t') return true
+        return false
+    }
+
+    internal fun supportsBackslashEscape(sql: String, openQuoteIdx: Int, dialect: DatabaseType?): Boolean {
+        if (dialect == null || dialect == DatabaseType.MYSQL || dialect == DatabaseType.MARIADB) return true
+        if (dialect == DatabaseType.POSTGRESQL && openQuoteIdx > 0) {
+            val prev = sql[openQuoteIdx - 1]
+            if (prev == 'E' || prev == 'e') {
+                val beforePrev = if (openQuoteIdx >= 2) sql[openQuoteIdx - 2] else '\u0000'
+                return !(beforePrev.isLetterOrDigit() || beforePrev == '_' || beforePrev == '$')
+            }
+        }
         return false
     }
 
@@ -120,6 +132,7 @@ object DataImporter {
         var hasCode = false
 
         var inSingle = false
+        var singleUsesBackslash = false
         var inDouble = false
         var inBacktick = false
         var inBracket = false
@@ -163,7 +176,7 @@ object DataImporter {
             }
             if (inSingle) {
                 cur.append(ch)
-                if (ch == '\\' && next != '\u0000') {
+                if (singleUsesBackslash && ch == '\\' && next != '\u0000') {
                     cur.append(next)
                     i += 2
                     continue
@@ -175,6 +188,7 @@ object DataImporter {
                         continue
                     }
                     inSingle = false
+                    singleUsesBackslash = false
                 }
                 i++
                 continue
@@ -262,6 +276,7 @@ object DataImporter {
             when (ch) {
                 '\'' -> {
                     inSingle = true
+                    singleUsesBackslash = supportsBackslashEscape(cleanSql, i, dialect)
                     hasCode = true
                     cur.append(ch)
                 }
@@ -304,6 +319,7 @@ object DataImporter {
     internal fun stripCommentsAndLiterals(sql: String, dialect: DatabaseType? = null): String {
         val sb = StringBuilder(sql.length)
         var inSingle = false
+        var singleUsesBackslash = false
         var inDouble = false
         var inBacktick = false
         var inBracket = false
@@ -346,7 +362,7 @@ object DataImporter {
                 continue
             }
             if (inSingle) {
-                if (ch == '\\' && next != '\u0000') {
+                if (singleUsesBackslash && ch == '\\' && next != '\u0000') {
                     i += 2
                     continue
                 }
@@ -356,6 +372,7 @@ object DataImporter {
                         continue
                     }
                     inSingle = false
+                    singleUsesBackslash = false
                     sb.append(' ')
                 }
                 i++
@@ -428,6 +445,7 @@ object DataImporter {
             when (ch) {
                 '\'' -> {
                     inSingle = true
+                    singleUsesBackslash = supportsBackslashEscape(sql, i, dialect)
                     sb.append(' ')
                 }
                 '"' -> {
@@ -534,10 +552,11 @@ object DataImporter {
             // Single-quoted string
             if (ch == '\'') {
                 flush(false)
+                val useBackslash = supportsBackslashEscape(raw, i, dialect)
                 val start = i
                 i++
                 while (i < len) {
-                    if (raw[i] == '\\' && i + 1 < len) {
+                    if (useBackslash && raw[i] == '\\' && i + 1 < len) {
                         i += 2
                         continue
                     }

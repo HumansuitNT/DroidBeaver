@@ -456,6 +456,8 @@ class SqliteDatabaseSession(
                     val colTypes = MutableList(cols.size) { "" }
                     val binaryCols = mutableSetOf<Int>()
                     val pageRows = mutableListOf<List<String?>>()
+                    val pageBinaries = mutableListOf<Map<Int, ByteArray>>()
+                    var anyBinary = false
                     var totalMatches = 0L
 
                     while (cursor.moveToNext()) {
@@ -476,6 +478,7 @@ class SqliteDatabaseSession(
                         if (matches) {
                             if (totalMatches >= offset && pageRows.size < limit) {
                                 val row = ArrayList<String?>(cols.size)
+                                var binMap: MutableMap<Int, ByteArray>? = null
                                 for (i in cols.indices) {
                                     val type = cursor.getType(i)
                                     if (type == Cursor.FIELD_TYPE_BLOB) {
@@ -490,9 +493,20 @@ class SqliteDatabaseSession(
                                             else -> ""
                                         }
                                     }
-                                    row.add(readCursorValue(cursor, i, type))
+                                    if (type == Cursor.FIELD_TYPE_BLOB) {
+                                        val bytes = cursor.getBlob(i)
+                                        if (bytes.size <= MAX_BINARY_CELL_BYTES) {
+                                            if (binMap == null) binMap = mutableMapOf()
+                                            binMap!![i] = bytes
+                                            anyBinary = true
+                                        }
+                                        row.add("<BLOB ${bytes.size} bytes>")
+                                    } else {
+                                        row.add(readCursorValue(cursor, i, type))
+                                    }
                                 }
                                 pageRows.add(row)
+                                pageBinaries.add(binMap ?: emptyMap())
                             }
                             totalMatches++
                         }
@@ -507,7 +521,8 @@ class SqliteDatabaseSession(
                         executionTimeMs = elapsed,
                         isTabular = true,
                         message = "Найдено строк: $totalMatches",
-                        binaryColumnIndices = binaryCols.toSet()
+                        binaryColumnIndices = binaryCols.toSet(),
+                        rowBinaryValues = if (anyBinary) pageBinaries else emptyList()
                     )
                 }
             }
@@ -531,10 +546,13 @@ class SqliteDatabaseSession(
             ).use { cursor ->
                 val cols = cursor.columnNames.toList()
                 val rows = mutableListOf<List<String?>>()
+                val rowBinaries = mutableListOf<Map<Int, ByteArray>>()
+                var anyBinary = false
                 val colTypes = MutableList(cols.size) { "" }
                 val binaryCols = mutableSetOf<Int>()
                 while (cursor.moveToNext()) {
                     val row = ArrayList<String?>(cols.size)
+                    var binMap: MutableMap<Int, ByteArray>? = null
                     for (i in cols.indices) {
                         val type = cursor.getType(i)
                         if (type == Cursor.FIELD_TYPE_BLOB) {
@@ -549,9 +567,20 @@ class SqliteDatabaseSession(
                                 else -> ""
                             }
                         }
-                        row.add(readCursorValue(cursor, i, type))
+                        if (type == Cursor.FIELD_TYPE_BLOB) {
+                            val bytes = cursor.getBlob(i)
+                            if (bytes.size <= MAX_BINARY_CELL_BYTES) {
+                                if (binMap == null) binMap = mutableMapOf()
+                                binMap!![i] = bytes
+                                anyBinary = true
+                            }
+                            row.add("<BLOB ${bytes.size} bytes>")
+                        } else {
+                            row.add(readCursorValue(cursor, i, type))
+                        }
                     }
                     rows.add(row)
+                    rowBinaries.add(binMap ?: emptyMap())
                 }
                 val elapsed = System.currentTimeMillis() - start
                 QueryResult(
@@ -563,7 +592,8 @@ class SqliteDatabaseSession(
                     executionTimeMs = elapsed,
                     isTabular = true,
                     message = "Найдено строк: ${totalCount ?: rows.size}",
-                    binaryColumnIndices = binaryCols.toSet()
+                    binaryColumnIndices = binaryCols.toSet(),
+                    rowBinaryValues = if (anyBinary) rowBinaries else emptyList()
                 )
             }
         }
@@ -585,7 +615,7 @@ class SqliteDatabaseSession(
                     message = "Пустой запрос"
                 )
             }
-            if (config.readOnly && DataImporter.isWriteSql(trimmed)) {
+            if (config.readOnly && DataImporter.isWriteSql(trimmed, DatabaseType.SQLITE)) {
                 throw SecurityException("Режим только для чтения (Read-Only): изменение данных запрещено.")
             }
 
@@ -602,6 +632,8 @@ class SqliteDatabaseSession(
                     database.rawQuery(trimmed, null, signal).use { cursor ->
                         val cols = cursor.columnNames.toList()
                         val rows = mutableListOf<List<String?>>()
+                        val rowBinaries = mutableListOf<Map<Int, ByteArray>>()
+                        var anyBinary = false
                         val colTypes = MutableList(cols.size) { "" }
                         val binaryCols = mutableSetOf<Int>()
                         var truncated = false
@@ -611,6 +643,7 @@ class SqliteDatabaseSession(
                                 break
                             }
                             val row = ArrayList<String?>(cols.size)
+                            var binMap: MutableMap<Int, ByteArray>? = null
                             for (i in cols.indices) {
                                 val type = cursor.getType(i)
                                 if (type == Cursor.FIELD_TYPE_BLOB) {
@@ -625,9 +658,20 @@ class SqliteDatabaseSession(
                                         else -> ""
                                     }
                                 }
-                                row.add(readCursorValue(cursor, i, type))
+                                if (type == Cursor.FIELD_TYPE_BLOB) {
+                                    val bytes = cursor.getBlob(i)
+                                    if (bytes.size <= MAX_BINARY_CELL_BYTES) {
+                                        if (binMap == null) binMap = mutableMapOf()
+                                        binMap!![i] = bytes
+                                        anyBinary = true
+                                    }
+                                    row.add("<BLOB ${bytes.size} bytes>")
+                                } else {
+                                    row.add(readCursorValue(cursor, i, type))
+                                }
                             }
                             rows.add(row)
+                            rowBinaries.add(binMap ?: emptyMap())
                         }
                         val elapsed = System.currentTimeMillis() - start
                         QueryResult(
@@ -639,7 +683,8 @@ class SqliteDatabaseSession(
                             isTabular = true,
                             message = if (truncated) "Показаны первые ${rows.size} строк (усечено)" else "Найдено строк: ${rows.size}",
                             truncated = truncated,
-                            binaryColumnIndices = binaryCols.toSet()
+                            binaryColumnIndices = binaryCols.toSet(),
+                            rowBinaryValues = if (anyBinary) rowBinaries else emptyList()
                         )
                     }
                 } finally {
@@ -770,30 +815,72 @@ class SqliteDatabaseSession(
         newValue: String?
     ): Result<Int> = updateRow(schema, table, pkValues, mapOf(column to newValue))
 
+    private fun isBlobPlaceholder(value: String?): Boolean =
+        value != null && value.startsWith("<BLOB ") && value.endsWith(" bytes>")
+
     override suspend fun updateRow(
         schema: String?,
         table: String,
         primaryKeys: Map<String, String?>,
         updates: Map<String, String?>
+    ): Result<Int> = updateRow(
+        schema = schema,
+        table = table,
+        primaryKeys = primaryKeys,
+        updates = updates,
+        expectedValues = null,
+        binaryUpdates = emptyMap()
+    )
+
+    override suspend fun updateRow(
+        schema: String?,
+        table: String,
+        primaryKeys: Map<String, String?>,
+        updates: Map<String, String?>,
+        expectedValues: Map<String, String?>?,
+        binaryUpdates: Map<String, ByteArray?>
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            if (updates.isEmpty()) return@runCatching 0
+            if (updates.isEmpty() && binaryUpdates.isEmpty()) return@runCatching 0
             val database = requireDb()
             require(primaryKeys.isNotEmpty()) { "Невозможно обновить строку без первичного ключа" }
+            if (primaryKeys.values.any { isBlobPlaceholder(it) }) {
+                error("Невозможно обновить строку: первичный ключ содержит бинарное значение без исходных байт")
+            }
             val setParts = mutableListOf<String>()
             val whereParts = mutableListOf<String>()
-            val args = mutableListOf<String?>()
+            val bindValues = mutableListOf<Any?>()
+            val bindIsBinary = mutableListOf<Boolean>()
 
             updates.forEach { (col, v) ->
+                if (col in binaryUpdates) return@forEach
                 setParts.add("${quote(col)} = ?")
-                args.add(v)
+                bindValues.add(v)
+                bindIsBinary.add(false)
+            }
+            binaryUpdates.forEach { (col, bytes) ->
+                setParts.add("${quote(col)} = ?")
+                bindValues.add(bytes)
+                bindIsBinary.add(true)
             }
             primaryKeys.forEach { (k, v) ->
                 if (v == null) {
                     whereParts.add("${quote(k)} IS NULL")
                 } else {
                     whereParts.add("${quote(k)} = ?")
-                    args.add(v)
+                    bindValues.add(v)
+                    bindIsBinary.add(false)
+                }
+            }
+            expectedValues?.forEach { (col, expectedVal) ->
+                if (col in primaryKeys) return@forEach
+                if (isBlobPlaceholder(expectedVal)) return@forEach
+                if (expectedVal == null) {
+                    whereParts.add("${quote(col)} IS NULL")
+                } else {
+                    whereParts.add("${quote(col)} = ?")
+                    bindValues.add(expectedVal)
+                    bindIsBinary.add(false)
                 }
             }
             val sql = "UPDATE ${quote(table)} SET ${setParts.joinToString(", ")} WHERE ${whereParts.joinToString(" AND ")}"
@@ -801,14 +888,21 @@ class SqliteDatabaseSession(
             try {
                 val stmt = database.compileStatement(sql)
                 val affected = try {
-                    args.forEachIndexed { idx, value ->
-                        if (value == null) stmt.bindNull(idx + 1) else stmt.bindString(idx + 1, value)
+                    bindValues.forEachIndexed { idx, value ->
+                        when {
+                            bindIsBinary[idx] -> {
+                                val bytes = value as? ByteArray
+                                if (bytes == null) stmt.bindNull(idx + 1) else stmt.bindBlob(idx + 1, bytes)
+                            }
+                            value == null -> stmt.bindNull(idx + 1)
+                            else -> stmt.bindString(idx + 1, value as String)
+                        }
                     }
                     stmt.executeUpdateDelete()
                 } catch (e: android.database.sqlite.SQLiteConstraintException) {
                     val msg = e.message.orEmpty()
                     if (msg.contains("FOREIGN KEY", ignoreCase = true) || msg.contains("787")) {
-                        val firstCol = updates.keys.firstOrNull().orEmpty()
+                        val firstCol = updates.keys.firstOrNull() ?: binaryUpdates.keys.firstOrNull().orEmpty()
                         val firstVal = updates.values.firstOrNull() ?: "NULL"
                         throw IllegalStateException("Нарушение внешнего ключа (FK): значение «$firstVal» отсутствует в связанной таблице для колонки $firstCol.")
                     }
@@ -889,30 +983,47 @@ class SqliteDatabaseSession(
             }
 
             // Prefer INSERT ... RETURNING <pkCols> when supported (SQLite 3.35+ / Android API 35+)
-            if (pkCols.isNotEmpty()) {
-                val returningSql = "$baseSql RETURNING ${pkCols.joinToString(", ") { quote(it) }}"
-                val args = Array<String?>(allCols.size) { idx ->
-                    val col = allCols[idx]
-                    if (col in binaryValues) return@Array null
-                    values[col]
-                }
-                if (binaryValues.isEmpty()) {
-                    val returningAttempt = runCatching {
-                        database.rawQuery(returningSql, args).use { c ->
-                            val returned = linkedMapOf<String, String?>()
-                            if (c.moveToFirst()) {
-                                pkCols.forEachIndexed { idx, pkName ->
-                                    returned[pkName] = if (c.isNull(idx)) null else c.getString(idx)
-                                }
-                                InsertResult(affectedRows = 1, generatedKeys = returned)
-                            } else {
-                                InsertResult(affectedRows = 0, generatedKeys = emptyMap())
-                            }
+            if (pkCols.isNotEmpty() && binaryValues.isEmpty()) {
+                val nonNullArgs = mutableListOf<String>()
+                val returningBaseSql = if (allCols.isEmpty()) {
+                    "INSERT INTO ${quote(table)} DEFAULT VALUES"
+                } else {
+                    val colList = allCols.joinToString(", ") { quote(it) }
+                    val valueExprs = allCols.joinToString(", ") { col ->
+                        val v = values[col]
+                        if (v == null) {
+                            "NULL"
+                        } else {
+                            nonNullArgs.add(v)
+                            "?"
                         }
                     }
-                    if (returningAttempt.isSuccess) {
-                        return@runCatching returningAttempt.getOrThrow()
+                    "INSERT INTO ${quote(table)} ($colList) VALUES ($valueExprs)"
+                }
+                val returningSql = "$returningBaseSql RETURNING ${pkCols.joinToString(", ") { quote(it) }}"
+                try {
+                    return@runCatching database.rawQuery(
+                        returningSql,
+                        if (nonNullArgs.isEmpty()) null else nonNullArgs.toTypedArray()
+                    ).use { c ->
+                        val returned = linkedMapOf<String, String?>()
+                        if (c.moveToFirst()) {
+                            pkCols.forEachIndexed { idx, pkName ->
+                                returned[pkName] = if (c.isNull(idx)) null else c.getString(idx)
+                            }
+                            InsertResult(affectedRows = 1, generatedKeys = returned)
+                        } else {
+                            InsertResult(affectedRows = 0, generatedKeys = emptyMap())
+                        }
                     }
+                } catch (e: android.database.sqlite.SQLiteException) {
+                    val msg = e.message.orEmpty()
+                    val isReturningUnsupported = msg.contains("syntax error", ignoreCase = true) ||
+                        msg.contains("RETURNING", ignoreCase = true)
+                    if (!isReturningUnsupported) {
+                        throw e
+                    }
+                    // Fall through to legacy compileStatement path for older SQLite without RETURNING
                 }
             }
 
@@ -966,10 +1077,20 @@ class SqliteDatabaseSession(
         schema: String?,
         table: String,
         pkValues: Map<String, String?>
+    ): Result<Int> = deleteRow(schema, table, pkValues, expectedValues = null)
+
+    override suspend fun deleteRow(
+        schema: String?,
+        table: String,
+        pkValues: Map<String, String?>,
+        expectedValues: Map<String, String?>?
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val database = requireDb()
             require(pkValues.isNotEmpty()) { "Невозможно удалить строку без первичного ключа" }
+            if (pkValues.values.any { isBlobPlaceholder(it) }) {
+                error("Невозможно удалить строку: первичный ключ содержит бинарное значение без исходных байт")
+            }
             val whereParts = mutableListOf<String>()
             val args = mutableListOf<String>()
             pkValues.forEach { (k, v) ->
@@ -978,6 +1099,16 @@ class SqliteDatabaseSession(
                 } else {
                     whereParts.add("${quote(k)} = ?")
                     args.add(v)
+                }
+            }
+            expectedValues?.forEach { (col, expectedVal) ->
+                if (col in pkValues) return@forEach
+                if (isBlobPlaceholder(expectedVal)) return@forEach
+                if (expectedVal == null) {
+                    whereParts.add("${quote(col)} IS NULL")
+                } else {
+                    whereParts.add("${quote(col)} = ?")
+                    args.add(expectedVal)
                 }
             }
             val sql = "DELETE FROM ${quote(table)} WHERE ${whereParts.joinToString(" AND ")}"
@@ -1001,5 +1132,9 @@ class SqliteDatabaseSession(
                 database.endTransaction()
             }
         }
+    }
+
+    companion object {
+        private const val MAX_BINARY_CELL_BYTES = 256 * 1024
     }
 }

@@ -165,6 +165,9 @@ fun ErDiagramTab(
                 }
                 map
             }
+            val positionsByLower = remember(positions) {
+                positions.entries.associate { (name, box) -> name.lowercase(java.util.Locale.ROOT) to box }
+            }
 
             Box(
                 modifier = Modifier
@@ -204,7 +207,9 @@ fun ErDiagramTab(
                         // Draw Foreign Key Bezier connections
                         state.erRelations.forEach { rel ->
                             val fromBox = positions[rel.fromTable]
+                                ?: positionsByLower[rel.fromTable.lowercase(java.util.Locale.ROOT)]
                             val toBox = positions[rel.toTable]
+                                ?: positionsByLower[rel.toTable.lowercase(java.util.Locale.ROOT)]
                             if (fromBox != null && toBox != null) {
                                 val start = Offset(
                                     fromBox.first.x + fromBox.second.width,

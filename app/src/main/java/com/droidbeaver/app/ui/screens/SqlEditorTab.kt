@@ -213,7 +213,11 @@ fun SqlEditorTab(
                 if (selectedText.isEmpty()) {
                     HyperButton(
                         onClick = {
-                            val stmt = viewModel.findStatementAtCursor(tfv.text, tfv.selection.start)
+                            val stmt = viewModel.findStatementAtCursor(
+                                tfv.text,
+                                tfv.selection.start,
+                                dialect = state.activeConnection?.type
+                            )
                             if (!stmt.isNullOrBlank()) triggerRun(stmt)
                         },
                         enabled = tfv.text.isNotBlank(),

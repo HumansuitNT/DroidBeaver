@@ -165,89 +165,115 @@ fun ConnectionsScreen(
             )
         }
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (state.isConnecting) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = IdeColors.Primary
-                )
-            }
+            Column(
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (state.isConnecting) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = IdeColors.Primary
+                    )
+                }
 
-            state.connectionError?.let { err ->
-                Surface(
-                    color = IdeColors.Error.copy(alpha = 0.16f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                state.connectionError?.let { err ->
+                    Surface(
+                        color = IdeColors.Error.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp)
+                            .clip(RoundedCornerShape(12.dp))
                     ) {
-                        Text(
-                            text = err,
-                            color = IdeColors.Error,
-                            fontSize = 13.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        HyperButton(
-                            onClick = { viewModel.clearBanner() },
-                            style = HyperButtonStyle.TONAL,
-                            accentColor = IdeColors.Error,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(str.ok, fontSize = 12.sp)
+                            Text(
+                                text = err,
+                                color = IdeColors.Error,
+                                fontSize = 13.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            HyperButton(
+                                onClick = { viewModel.clearConnectionError() },
+                                style = HyperButtonStyle.TONAL,
+                                accentColor = IdeColors.Error,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(str.ok, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                if (state.connections.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                Icons.Default.Storage,
+                                contentDescription = null,
+                                tint = IdeColors.OnSurfaceMuted,
+                                modifier = Modifier.size(56.dp)
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(str.noConnections, color = IdeColors.OnSurface)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                str.noConnectionsHint,
+                                color = IdeColors.OnSurfaceMuted,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(12.dp, 12.dp, 12.dp, 88.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(state.connections, key = { it.id }) { conn ->
+                            val cardAnchor = rememberHyperAnchor()
+                            ConnectionCard(
+                                config = conn,
+                                anchor = cardAnchor,
+                                onConnect = { viewModel.connect(conn) },
+                                onEdit = {
+                                    editingConfig = conn
+                                    editorAnchor = cardAnchor
+                                    showEditor = true
+                                },
+                                onDelete = { deleteCandidate = conn }
+                            )
                         }
                     }
                 }
             }
 
-            if (state.connections.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            Icons.Default.Storage,
-                            contentDescription = null,
-                            tint = IdeColors.OnSurfaceMuted,
-                            modifier = Modifier.size(56.dp)
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(str.noConnections, color = IdeColors.OnSurface)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            str.noConnectionsHint,
-                            color = IdeColors.OnSurfaceMuted,
-                            fontSize = 13.sp
-                        )
+            state.statusBanner?.let { banner ->
+                Snackbar(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 76.dp),
+                    containerColor = IdeColors.SurfaceVariant,
+                    contentColor = IdeColors.OnSurface,
+                    action = {
+                        HyperButton(
+                            onClick = { viewModel.clearBanner() },
+                            style = HyperButtonStyle.TONAL,
+                            accentColor = IdeColors.Primary,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(str.ok, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
-                }
-            } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(12.dp, 12.dp, 12.dp, 88.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(state.connections, key = { it.id }) { conn ->
-                        val cardAnchor = rememberHyperAnchor()
-                        ConnectionCard(
-                            config = conn,
-                            anchor = cardAnchor,
-                            onConnect = { viewModel.connect(conn) },
-                            onEdit = {
-                                editingConfig = conn
-                                editorAnchor = cardAnchor
-                                showEditor = true
-                            },
-                            onDelete = { deleteCandidate = conn }
-                        )
-                    }
+                    Text(banner, fontSize = 12.sp)
                 }
             }
         }
