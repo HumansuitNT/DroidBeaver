@@ -434,6 +434,10 @@ class JdbcDatabaseSession(
                         }
                         val nullable = rs.getInt("NULLABLE") != 0
                         val defVal = rs.getString("COLUMN_DEF")
+                        val isAutoInc = runCatching { rs.getString("IS_AUTOINCREMENT") }.getOrNull()
+                            .equals("YES", ignoreCase = true)
+                        val isGen = runCatching { rs.getString("IS_GENERATEDCOLUMN") }.getOrNull()
+                            .equals("YES", ignoreCase = true)
                         cols.add(
                             ColumnInfo(
                                 name = colName,
@@ -441,7 +445,9 @@ class JdbcDatabaseSession(
                                 nullable = nullable,
                                 isPrimaryKey = colName in pkSet,
                                 defaultValue = defVal,
-                                foreignKeyRef = fkMap[colName]
+                                foreignKeyRef = fkMap[colName],
+                                isAutoIncrement = isAutoInc,
+                                isGenerated = isGen
                             )
                         )
                     }
@@ -456,6 +462,9 @@ class JdbcDatabaseSession(
                                     val isNull = rs.getString("Null").equals("YES", ignoreCase = true)
                                     val isPk = rs.getString("Key").equals("PRI", ignoreCase = true)
                                     val defVal = rs.getString("Default")
+                                    val extra = runCatching { rs.getString("Extra") }.getOrNull().orEmpty()
+                                    val isAutoInc = extra.contains("auto_increment", ignoreCase = true)
+                                    val isGen = extra.contains("generated", ignoreCase = true)
                                     cols.add(
                                         ColumnInfo(
                                             name = field,
@@ -463,7 +472,9 @@ class JdbcDatabaseSession(
                                             nullable = isNull,
                                             isPrimaryKey = isPk,
                                             defaultValue = defVal,
-                                            foreignKeyRef = fkMap[field]
+                                            foreignKeyRef = fkMap[field],
+                                            isAutoIncrement = isAutoInc,
+                                            isGenerated = isGen
                                         )
                                     )
                                 }
@@ -572,7 +583,7 @@ class JdbcDatabaseSession(
                                 if (deleteRule == DatabaseMetaData.importedKeyCascade) {
                                     hasCascadeOrTriggers = true
                                     val fkTable = rs.getString("FKTABLE_NAME").orEmpty()
-                                    warnings.add("Таблица «$fkTable» ссылается через ON DELETE CASCADE.")
+                                    warnings.add("Таблица «$fkTable» ссылается через ON DELETE CASCADE")
                                 }
                             }
                         }
@@ -589,7 +600,7 @@ class JdbcDatabaseSession(
                                     ps.executeQuery().use { rs ->
                                         if (rs.next() && rs.getInt(1) > 0) {
                                             hasCascadeOrTriggers = true
-                                            warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным.")
+                                            warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным")
                                         }
                                     }
                                 }
@@ -604,7 +615,7 @@ class JdbcDatabaseSession(
                                         ps.executeQuery().use { rs ->
                                             if (rs.next() && rs.getInt(1) > 0) {
                                                 hasCascadeOrTriggers = true
-                                                warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным.")
+                                                warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным")
                                             }
                                         }
                                     }
@@ -618,7 +629,7 @@ class JdbcDatabaseSession(
                                     ps.executeQuery().use { rs ->
                                         if (rs.next() && rs.getInt(1) > 0) {
                                             hasCascadeOrTriggers = true
-                                            warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным.")
+                                            warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным")
                                         }
                                     }
                                 }
@@ -652,9 +663,9 @@ class JdbcDatabaseSession(
                         }
                     }
 
-                    if (!hasPk) warnings.add("Отсутствует первичный ключ (PRIMARY KEY).")
-                    if (hasBlob) warnings.add("Таблица содержит BLOB/BYTEA/BINARY колонки (не восстанавливаются при Undo).")
-                    if (hasGeneratedOrAutoInc) warnings.add("Таблица содержит GENERATED / IDENTITY / AUTO_INCREMENT колонки.")
+                    if (!hasPk) warnings.add("Отсутствует первичный ключ (PRIMARY KEY)")
+                    if (hasBlob) warnings.add("Таблица содержит BLOB/BYTEA/BINARY колонки (не восстанавливаются при Undo)")
+                    if (hasGeneratedOrAutoInc) warnings.add("Таблица содержит GENERATED / IDENTITY / AUTO_INCREMENT колонки")
 
                     TableUndoSafety(
                         hasPrimaryKey = hasPk,

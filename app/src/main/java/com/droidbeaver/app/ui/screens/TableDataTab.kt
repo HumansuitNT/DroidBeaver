@@ -2,6 +2,13 @@ package com.droidbeaver.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +34,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.FilterAlt
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PushPin
@@ -35,7 +43,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -62,7 +69,14 @@ import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.SqlHighlighter
 import com.droidbeaver.app.ui.TableSubTab
+import com.droidbeaver.app.ui.components.HyperButton
+import com.droidbeaver.app.ui.components.HyperButtonStyle
+import com.droidbeaver.app.ui.components.HyperChip
+import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.HyperMorphDialog
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
+import com.droidbeaver.app.ui.components.hyperAnchor
+import com.droidbeaver.app.ui.components.rememberHyperAnchor
 import com.droidbeaver.app.ui.theme.IdeColors
 import com.droidbeaver.app.ui.theme.LocalIdePalette
 import kotlinx.coroutines.delay
@@ -97,12 +111,18 @@ fun TableDataTab(
     var searchDraft by remember(tab.id) { mutableStateOf(tab.searchText) }
     var filterDraft by remember(tab.id) { mutableStateOf(tab.filterWhere) }
     var showWhereBar by remember(tab.id) { mutableStateOf(tab.filterWhere.isNotBlank()) }
+    var showUndoNotes by remember(tab.id) { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
     var showSelectedExportMenu by remember { mutableStateOf(false) }
     var showPageSizeMenu by remember { mutableStateOf(false) }
     var showSearchColsDialog by remember { mutableStateOf(false) }
     var showHideColsDialog by remember { mutableStateOf(false) }
     var showPresetsDialog by remember { mutableStateOf(false) }
+
+    val addRowAnchor = rememberHyperAnchor()
+    val hideColsAnchor = rememberHyperAnchor()
+    val searchColsAnchor = rememberHyperAnchor()
+    val presetsAnchor = rememberHyperAnchor()
 
     var editingCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var inspectingRowIndex by remember { mutableStateOf<Int?>(null) }
@@ -144,6 +164,7 @@ fun TableDataTab(
     }
 
     val isEditable = table.type == TableType.TABLE && !state.isReadOnly
+    val undoWarnings = tab.undoSafety?.warnings.orEmpty()
 
     Column(
         modifier = Modifier
@@ -155,8 +176,9 @@ fun TableDataTab(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(IdeColors.Surface)
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Text(
                 text = table.name,
@@ -166,60 +188,88 @@ fun TableDataTab(
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f)
             )
+            // Unobtrusive collapsible info pill for table Undo notes (Undo is always enabled)
+            if (isEditable && tab.subTab == TableSubTab.DATA && undoWarnings.isNotEmpty()) {
+                HyperIconButton(
+                    icon = Icons.Default.Info,
+                    contentDescription = str.undoUnsafeTitle,
+                    onClick = { showUndoNotes = !showUndoNotes },
+                    active = showUndoNotes,
+                    activeColor = IdeColors.Primary,
+                    inactiveTint = IdeColors.OnSurfaceMuted,
+                    size = 30.dp,
+                    iconSize = 16.dp
+                )
+            }
             if (tab.subTab == TableSubTab.DATA && tab.data != null) {
-                IconButton(
+                HyperIconButton(
+                    icon = Icons.Default.PushPin,
+                    contentDescription = "Freeze first column",
                     onClick = { viewModel.toggleFreezeFirstColumn() },
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        Icons.Default.PushPin,
-                        contentDescription = "Freeze first column",
-                        tint = if (tab.freezeFirstColumn) IdeColors.Primary else IdeColors.OnSurfaceMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(
+                    active = tab.freezeFirstColumn,
+                    activeColor = IdeColors.Primary,
+                    inactiveTint = IdeColors.OnSurfaceMuted,
+                    size = 32.dp,
+                    iconSize = 17.dp
+                )
+                HyperIconButton(
+                    icon = Icons.Default.VisibilityOff,
+                    contentDescription = "Hide columns",
                     onClick = { showHideColsDialog = true },
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        Icons.Default.VisibilityOff,
-                        contentDescription = "Hide columns",
-                        tint = if (tab.hiddenColumns.isNotEmpty()) IdeColors.Warning else IdeColors.OnSurfaceMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(
+                    active = tab.hiddenColumns.isNotEmpty() || showHideColsDialog,
+                    activeColor = IdeColors.Warning,
+                    inactiveTint = IdeColors.OnSurfaceMuted,
+                    size = 32.dp,
+                    iconSize = 17.dp,
+                    modifier = Modifier.hyperAnchor(hideColsAnchor)
+                )
+                HyperIconButton(
+                    icon = Icons.Default.CheckBox,
+                    contentDescription = "Multi-select",
                     onClick = { viewModel.toggleMultiSelectMode() },
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        Icons.Default.CheckBox,
-                        contentDescription = "Multi-select",
-                        tint = if (tab.multiSelectMode) IdeColors.Primary else IdeColors.OnSurfaceMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+                    active = tab.multiSelectMode,
+                    activeColor = IdeColors.Primary,
+                    inactiveTint = IdeColors.OnSurfaceMuted,
+                    size = 32.dp,
+                    iconSize = 17.dp
+                )
             }
             if (isEditable && tab.subTab == TableSubTab.DATA) {
-                IconButton(
+                HyperIconButton(
+                    icon = Icons.Default.Add,
+                    contentDescription = str.add,
                     onClick = {
                         insertPrefill = emptyMap()
                         showInsertDialog = true
                     },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = str.add, tint = IdeColors.Success)
-                }
-                IconButton(onClick = { importPicker.launch(arrayOf("*/*")) }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.FileUpload, contentDescription = "Import CSV/JSON", tint = IdeColors.Warning)
-                }
+                    active = true,
+                    activeColor = IdeColors.Success,
+                    size = 32.dp,
+                    iconSize = 18.dp,
+                    modifier = Modifier.hyperAnchor(addRowAnchor)
+                )
+                HyperIconButton(
+                    icon = Icons.Default.FileUpload,
+                    contentDescription = "Import CSV/JSON",
+                    onClick = { importPicker.launch(arrayOf("*/*")) },
+                    inactiveTint = IdeColors.Warning,
+                    activeColor = IdeColors.Warning,
+                    size = 32.dp,
+                    iconSize = 17.dp
+                )
             }
             if (tab.subTab == TableSubTab.DATA && tab.data != null) {
                 Box {
-                    IconButton(onClick = { showExportMenu = true }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.FileDownload, contentDescription = "Export", tint = IdeColors.Primary)
-                    }
+                    HyperIconButton(
+                        icon = Icons.Default.FileDownload,
+                        contentDescription = "Export",
+                        onClick = { showExportMenu = true },
+                        active = showExportMenu,
+                        activeColor = IdeColors.Primary,
+                        inactiveTint = IdeColors.Primary,
+                        size = 32.dp,
+                        iconSize = 17.dp
+                    )
                     DropdownMenu(
                         expanded = showExportMenu,
                         onDismissRequest = { showExportMenu = false }
@@ -236,19 +286,86 @@ fun TableDataTab(
                     }
                 }
             }
-            IconButton(onClick = { viewModel.reloadActiveTable() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Refresh, contentDescription = str.refresh, tint = IdeColors.OnSurface)
+            HyperIconButton(
+                icon = Icons.Default.Refresh,
+                contentDescription = str.refresh,
+                onClick = { viewModel.reloadActiveTable() },
+                size = 32.dp,
+                iconSize = 17.dp
+            )
+        }
+
+        // Collapsible Undo Info Pill Note (only shown when user taps the tiny ⓘ icon)
+        AnimatedVisibility(
+            visible = showUndoNotes && isEditable && tab.subTab == TableSubTab.DATA && undoWarnings.isNotEmpty(),
+            enter = expandVertically(spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Surface(
+                color = IdeColors.PrimaryContainer.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(0.5.dp, IdeColors.Primary.copy(alpha = 0.4f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Info,
+                        contentDescription = null,
+                        tint = IdeColors.Primary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = str.undoUnsafeTitle,
+                            color = IdeColors.Primary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        val cleanedWarnings = undoWarnings
+                            .map { it.trim().trimEnd('.') }
+                            .filter { it.isNotEmpty() }
+                        val detail = buildString {
+                            if (cleanedWarnings.isNotEmpty()) {
+                                append(cleanedWarnings.joinToString(" • "))
+                                append(". ")
+                            }
+                            append(str.undoUnsafeAdvice)
+                        }
+                        Text(
+                            text = detail,
+                            color = IdeColors.OnSurface,
+                            fontSize = 10.sp,
+                            lineHeight = 13.sp
+                        )
+                    }
+                    HyperIconButton(
+                        icon = Icons.Default.Close,
+                        contentDescription = str.close,
+                        onClick = { showUndoNotes = false },
+                        size = 26.dp,
+                        iconSize = 14.dp
+                    )
+                }
             }
         }
 
         // Multi-Select contextual bar
-        if (tab.multiSelectMode && tab.subTab == TableSubTab.DATA) {
+        AnimatedVisibility(
+            visible = tab.multiSelectMode && tab.subTab == TableSubTab.DATA,
+            enter = expandVertically(spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(IdeColors.PrimaryContainer)
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = if (isRu) "Выбрано: ${tab.selectedRowIndices.size}" else "Selected: ${tab.selectedRowIndices.size}",
@@ -257,14 +374,24 @@ fun TableDataTab(
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = { viewModel.selectAllVisibleRows() }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.SelectAll, contentDescription = "Select all", tint = IdeColors.OnSurface)
-                }
+                HyperIconButton(
+                    icon = Icons.Default.SelectAll,
+                    contentDescription = "Select all",
+                    onClick = { viewModel.selectAllVisibleRows() },
+                    size = 32.dp,
+                    iconSize = 17.dp
+                )
                 if (tab.selectedRowIndices.isNotEmpty()) {
                     Box {
-                        IconButton(onClick = { showSelectedExportMenu = true }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.FileDownload, contentDescription = "Export selected", tint = IdeColors.Primary)
-                        }
+                        HyperIconButton(
+                            icon = Icons.Default.FileDownload,
+                            contentDescription = "Export selected",
+                            onClick = { showSelectedExportMenu = true },
+                            active = showSelectedExportMenu,
+                            activeColor = IdeColors.Primary,
+                            size = 32.dp,
+                            iconSize = 17.dp
+                        )
                         DropdownMenu(
                             expanded = showSelectedExportMenu,
                             onDismissRequest = { showSelectedExportMenu = false }
@@ -281,14 +408,24 @@ fun TableDataTab(
                         }
                     }
                     if (isEditable) {
-                        IconButton(onClick = { showBulkDeleteConfirm = true }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.Delete, contentDescription = str.delete, tint = IdeColors.Error)
-                        }
+                        HyperIconButton(
+                            icon = Icons.Default.Delete,
+                            contentDescription = str.delete,
+                            onClick = { showBulkDeleteConfirm = true },
+                            active = true,
+                            activeColor = IdeColors.Error,
+                            size = 32.dp,
+                            iconSize = 17.dp
+                        )
                     }
                 }
-                IconButton(onClick = { viewModel.toggleMultiSelectMode() }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = str.close, tint = IdeColors.OnSurface)
-                }
+                HyperIconButton(
+                    icon = Icons.Default.Close,
+                    contentDescription = str.close,
+                    onClick = { viewModel.toggleMultiSelectMode() },
+                    size = 32.dp,
+                    iconSize = 17.dp
+                )
             }
         }
 
@@ -318,53 +455,6 @@ fun TableDataTab(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = IdeColors.Primary)
         }
 
-        // Undo safety warning banner (no PK, CASCADE/triggers, BLOBs, etc.)
-        val undoSafety = tab.undoSafety
-        if (isEditable && tab.subTab == TableSubTab.DATA && undoSafety != null &&
-            (!undoSafety.isSafeForDeleteUndo || !undoSafety.isSafeForUpdateUndo)
-        ) {
-            Surface(
-                color = IdeColors.Warning.copy(alpha = 0.14f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(0.5.dp, IdeColors.Warning.copy(alpha = 0.45f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Warning,
-                        contentDescription = null,
-                        tint = IdeColors.Warning,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = str.undoUnsafeTitle,
-                            color = IdeColors.Warning,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        val detail = buildString {
-                            if (undoSafety.warnings.isNotEmpty()) {
-                                append(undoSafety.warnings.joinToString(" • "))
-                                append(". ")
-                            }
-                            append(str.undoUnsafeAdvice)
-                        }
-                        Text(
-                            text = detail,
-                            color = IdeColors.OnSurface,
-                            fontSize = 10.sp,
-                            lineHeight = 13.sp
-                        )
-                    }
-                }
-            }
-        }
-
         tab.error?.let { err ->
             Surface(
                 color = IdeColors.Error.copy(alpha = 0.16f),
@@ -389,7 +479,8 @@ fun TableDataTab(
                         .fillMaxWidth()
                         .background(IdeColors.SurfaceVariant)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     OutlinedTextField(
                         value = searchDraft,
@@ -421,25 +512,36 @@ fun TableDataTab(
                         textStyle = LocalTextStyle.current.copy(fontSize = 13.sp),
                         modifier = Modifier.weight(1f)
                     )
-                    Spacer(Modifier.width(4.dp))
-                    // Column Scope Selector button
-                    IconButton(onClick = { showSearchColsDialog = true }) {
-                        Icon(
-                            Icons.Default.ViewColumn,
-                            contentDescription = "Search columns",
-                            tint = if (tab.searchColumns.isNotEmpty()) IdeColors.Primary else IdeColors.OnSurfaceMuted
-                        )
-                    }
-                    FilledTonalIconButton(onClick = { viewModel.applyTableSearch(searchDraft) }) {
-                        Icon(Icons.Default.Search, contentDescription = "Search")
-                    }
-                    IconButton(onClick = { showWhereBar = !showWhereBar }) {
-                        Icon(
-                            Icons.Default.FilterAlt,
-                            contentDescription = "SQL WHERE",
-                            tint = if (showWhereBar || tab.filterWhere.isNotBlank()) IdeColors.Primary else IdeColors.OnSurfaceMuted
-                        )
-                    }
+                    HyperIconButton(
+                        icon = Icons.Default.ViewColumn,
+                        contentDescription = "Search columns",
+                        onClick = { showSearchColsDialog = true },
+                        active = tab.searchColumns.isNotEmpty() || showSearchColsDialog,
+                        activeColor = IdeColors.Primary,
+                        inactiveTint = IdeColors.OnSurfaceMuted,
+                        size = 38.dp,
+                        iconSize = 19.dp,
+                        modifier = Modifier.hyperAnchor(searchColsAnchor)
+                    )
+                    HyperIconButton(
+                        icon = Icons.Default.Search,
+                        contentDescription = "Search",
+                        onClick = { viewModel.applyTableSearch(searchDraft) },
+                        active = searchDraft.isNotBlank() || tab.searchText.isNotBlank(),
+                        activeColor = IdeColors.Primary,
+                        size = 38.dp,
+                        iconSize = 19.dp
+                    )
+                    HyperIconButton(
+                        icon = Icons.Default.FilterAlt,
+                        contentDescription = "SQL WHERE",
+                        onClick = { showWhereBar = !showWhereBar },
+                        active = showWhereBar || tab.filterWhere.isNotBlank(),
+                        activeColor = IdeColors.Primary,
+                        inactiveTint = IdeColors.OnSurfaceMuted,
+                        size = 38.dp,
+                        iconSize = 19.dp
+                    )
                 }
 
                 // Quick 1-tap Column + Operator Search strip
@@ -456,7 +558,7 @@ fun TableDataTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Live Auto-Refresh chip (Off -> 5s -> 10s -> 30s)
-                    FilterChip(
+                    HyperChip(
                         selected = tab.autoRefreshSec > 0,
                         onClick = {
                             val next = when (tab.autoRefreshSec) {
@@ -467,57 +569,59 @@ fun TableDataTab(
                             }
                             viewModel.setTableAutoRefresh(next)
                         },
-                        label = {
-                            Text(
-                                if (tab.autoRefreshSec == 0) str.autoRefreshOff else "Live ${tab.autoRefreshSec}s",
-                                fontSize = 10.sp
-                            )
-                        }
+                        label = if (tab.autoRefreshSec == 0) str.autoRefreshOff else "Live ${tab.autoRefreshSec}s",
+                        activeColor = IdeColors.Success,
+                        fontSizeSp = 10.5f
                     )
 
                     // Filter Presets chip
-                    AssistChip(
+                    HyperChip(
+                        selected = showPresetsDialog,
                         onClick = { showPresetsDialog = true },
-                        leadingIcon = { Icon(Icons.Default.Bookmark, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                        label = { Text(str.presets, fontSize = 10.sp) }
+                        label = str.presets,
+                        leadingIcon = Icons.Default.Bookmark,
+                        fontSizeSp = 10.5f,
+                        modifier = Modifier.hyperAnchor(presetsAnchor)
                     )
 
                     // Operator selector chip (cycles Contains -> Equals -> Starts With)
-                    AssistChip(
+                    HyperChip(
+                        selected = tab.searchOperator != SearchOperator.CONTAINS,
                         onClick = {
                             val ops = SearchOperator.entries
                             val next = ops[(tab.searchOperator.ordinal + 1) % ops.size]
                             viewModel.setSearchOperator(next)
                         },
-                        label = {
-                            Text(
-                                if (isRu) tab.searchOperator.labelRu else tab.searchOperator.labelEn,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        label = if (isRu) tab.searchOperator.labelRu else tab.searchOperator.labelEn,
+                        fontSizeSp = 10.5f
                     )
 
-                    FilterChip(
+                    HyperChip(
                         selected = tab.searchColumns.isEmpty(),
                         onClick = { viewModel.setSearchColumns(emptySet()) },
-                        label = { Text(str.allCols, fontSize = 11.sp) }
+                        label = str.allCols,
+                        fontSizeSp = 11f
                     )
                     quickCols.take(12).forEach { col ->
                         val isOnlyThis = tab.searchColumns.size == 1 && col in tab.searchColumns
                         val isIncluded = col in tab.searchColumns
-                        FilterChip(
+                        HyperChip(
                             selected = isIncluded,
                             onClick = {
                                 if (isOnlyThis) viewModel.setSearchColumns(emptySet())
                                 else viewModel.setSearchColumns(setOf(col))
                             },
-                            label = { Text(col, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+                            label = col,
+                            fontSizeSp = 11f
                         )
                     }
                 }
 
-                if (showWhereBar) {
+                AnimatedVisibility(
+                    visible = showWhereBar,
+                    enter = expandVertically(spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -541,11 +645,13 @@ fun TableDataTab(
                             modifier = Modifier.weight(1f)
                         )
                         Spacer(Modifier.width(6.dp))
-                        FilledTonalButton(
+                        HyperButton(
                             onClick = { viewModel.applyFilter(filterDraft) },
-                            contentPadding = PaddingValues(horizontal = 10.dp)
+                            style = HyperButtonStyle.TONAL,
+                            active = filterDraft.isNotBlank(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                         ) {
-                            Text(str.ok, fontSize = 12.sp)
+                            Text(str.ok, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -600,8 +706,9 @@ fun TableDataTab(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(IdeColors.Surface)
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         val totalPart = data.totalCount?.let { if (isRu) "из $it " else "/ $it " } ?: ""
                         Text(
@@ -612,9 +719,11 @@ fun TableDataTab(
                         )
 
                         Box {
-                            TextButton(
+                            HyperButton(
                                 onClick = { showPageSizeMenu = true },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                style = HyperButtonStyle.TONAL,
+                                active = showPageSizeMenu,
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
                             ) {
                                 Text("${str.pageLimit}: ${tab.pageSize}", fontSize = 11.sp)
                             }
@@ -634,20 +743,22 @@ fun TableDataTab(
                             }
                         }
 
-                        IconButton(
+                        HyperIconButton(
+                            icon = Icons.Default.ChevronLeft,
+                            contentDescription = str.prevPage,
                             onClick = { viewModel.prevPage() },
                             enabled = tab.pageOffset > 0,
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(Icons.Default.ChevronLeft, contentDescription = str.prevPage)
-                        }
-                        IconButton(
+                            size = 30.dp,
+                            iconSize = 18.dp
+                        )
+                        HyperIconButton(
+                            icon = Icons.Default.ChevronRight,
+                            contentDescription = str.nextPage,
                             onClick = { viewModel.nextPage() },
                             enabled = hasNextPage,
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(Icons.Default.ChevronRight, contentDescription = str.nextPage)
-                        }
+                            size = 30.dp,
+                            iconSize = 18.dp
+                        )
                     }
                 }
             }
@@ -773,86 +884,116 @@ fun TableDataTab(
     }
 
     // Column Picker Dialog for Search Scope
-    if (showSearchColsDialog) {
+    run {
         val availableCols = tab.columns.map { it.name }.ifEmpty { tab.data?.columns.orEmpty() }
-        var draftSelection by remember(tab.id, tab.searchColumns) { mutableStateOf(tab.searchColumns) }
-        AlertDialog(
+        var draftSelection by remember(tab.id, tab.searchColumns, showSearchColsDialog) { mutableStateOf(tab.searchColumns) }
+        HyperMorphDialog(
+            visible = showSearchColsDialog,
+            anchor = searchColsAnchor,
             onDismissRequest = { showSearchColsDialog = false },
-            containerColor = IdeColors.Surface,
-            title = { Text("Колонки для поиска", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { draftSelection = emptySet() }, modifier = Modifier.weight(1f)) {
-                            Text("Все колонки", fontSize = 11.sp)
-                        }
-                        OutlinedButton(onClick = { draftSelection = availableCols.toSet() }, modifier = Modifier.weight(1f)) {
-                            Text("Отметить все", fontSize = 11.sp)
-                        }
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text("Колонки для поиска", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HyperButton(
+                        onClick = { draftSelection = emptySet() },
+                        style = HyperButtonStyle.OUTLINED,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
+                    ) {
+                        Text("Все колонки", fontSize = 11.sp)
                     }
-                    Spacer(Modifier.height(6.dp))
-                    availableCols.forEach { col ->
-                        val checked = col in draftSelection
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    draftSelection = if (checked) draftSelection - col else draftSelection + col
-                                }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = { c ->
-                                    draftSelection = if (c) draftSelection + col else draftSelection - col
-                                }
-                            )
-                            Text(col, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = IdeColors.OnSurface)
-                        }
+                    HyperButton(
+                        onClick = { draftSelection = availableCols.toSet() },
+                        style = HyperButtonStyle.OUTLINED,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
+                    ) {
+                        Text("Отметить все", fontSize = 11.sp)
                     }
                 }
-            },
-            confirmButton = {
-                Button(
+                Spacer(Modifier.height(6.dp))
+                availableCols.forEach { col ->
+                    val checked = col in draftSelection
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                draftSelection = if (checked) draftSelection - col else draftSelection + col
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { c ->
+                                draftSelection = if (c) draftSelection + col else draftSelection - col
+                            }
+                        )
+                        Text(col, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = IdeColors.OnSurface)
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                HyperButton(onClick = { showSearchColsDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     onClick = {
                         viewModel.setSearchColumns(draftSelection)
                         showSearchColsDialog = false
-                    }
-                ) { Text("Применить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSearchColsDialog = false }) { Text("Отмена") }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.apply, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
     // Column Statistics Dialog
-    columnStatsDialog?.let { stats ->
-        AlertDialog(
-            onDismissRequest = { columnStatsDialog = null },
-            containerColor = IdeColors.Surface,
-            title = { Text("Статистика: ${stats.columnName}", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StatLine("Всего строк (COUNT *)", stats.totalRows.toString())
-                    StatLine("Заполнено (NOT NULL)", stats.nonNullRows.toString())
-                    StatLine("Пустых (NULL)", stats.nullRows.toString())
-                    StatLine("Уникальных (DISTINCT)", stats.distinctValues.toString())
-                    StatLine("Минимум (MIN)", stats.minValue ?: "NULL")
-                    StatLine("Максимум (MAX)", stats.maxValue ?: "NULL")
-                    stats.avgValue?.let { StatLine("Среднее (AVG)", it) }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { columnStatsDialog = null }) { Text("Закрыть") }
+    var lastColumnStats by remember { mutableStateOf<ColumnStats?>(null) }
+    if (columnStatsDialog != null) lastColumnStats = columnStatsDialog
+    HyperMorphDialog(
+        visible = columnStatsDialog != null,
+        onDismissRequest = { columnStatsDialog = null },
+        screenProtection = state.settings.screenProtection
+    ) {
+        val stats = lastColumnStats
+        if (stats != null) {
+            Text(
+                "Статистика: ${stats.columnName}",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = IdeColors.OnSurface
+            )
+            Spacer(Modifier.height(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatLine("Всего строк (COUNT *)", stats.totalRows.toString())
+                StatLine("Заполнено (NOT NULL)", stats.nonNullRows.toString())
+                StatLine("Пустых (NULL)", stats.nullRows.toString())
+                StatLine("Уникальных (DISTINCT)", stats.distinctValues.toString())
+                StatLine("Минимум (MIN)", stats.minValue ?: "NULL")
+                StatLine("Максимум (MAX)", stats.maxValue ?: "NULL")
+                stats.avgValue?.let { StatLine("Среднее (AVG)", it) }
             }
-        )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                HyperButton(onClick = { columnStatsDialog = null }, style = HyperButtonStyle.TONAL) {
+                    Text(str.close, fontSize = 12.sp)
+                }
+            }
+        }
     }
 
     // Cell Edit Dialog (with Smart Preview + FK Jump!)
@@ -865,105 +1006,117 @@ fun TableDataTab(
         var isNull by remember(rowIdx, colIdx) { mutableStateOf(currentVal == null) }
         val preview = remember(textValue) { DataImporter.smartPreview(textValue) }
 
-        AlertDialog(
+        HyperMorphDialog(
+            visible = true,
             onDismissRequest = { editingCell = null },
-            containerColor = IdeColors.Surface,
-            title = { Text("Изменить: $colName", fontFamily = FontFamily.Monospace, fontSize = 15.sp) },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.verticalScroll(rememberScrollState())
-                ) {
-                    colMeta?.foreignKeyRef?.let { fkRef ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "🔗 FK → $fkRef",
-                                color = IdeColors.Success,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (!currentVal.isNullOrBlank()) {
-                                TextButton(
-                                    onClick = {
-                                        editingCell = null
-                                        viewModel.jumpToForeignKey(fkRef, currentVal)
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 6.dp)
-                                ) {
-                                    Text("${str.jumpToFk} →", fontSize = 11.sp)
-                                }
-                            }
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = isNull, onCheckedChange = { isNull = it })
-                        Text("NULL", fontSize = 13.sp)
-                        Spacer(Modifier.weight(1f))
-                        TextButton(
-                            onClick = {
-                                editingCell = null
-                                inspectingRowIndex = rowIdx
-                            }
-                        ) { Text("Вся строка", fontSize = 12.sp) }
-                    }
-                    OutlinedTextField(
-                        value = textValue,
-                        onValueChange = {
-                            textValue = it
-                            isNull = false
-                        },
-                        enabled = !isNull,
-                        label = { Text("Значение") },
-                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
-                        maxLines = 8,
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text("Изменить: $colName", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                colMeta?.foreignKeyRef?.let { fkRef ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
-                    )
-                    preview.subtitleHint?.let { hint ->
-                        Text(hint, color = IdeColors.Success, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                    preview.formattedText?.let { pretty ->
-                        Surface(
-                            color = IdeColors.Background,
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, IdeColors.Border, RoundedCornerShape(6.dp))
-                        ) {
-                            Column(modifier = Modifier.padding(8.dp)) {
-                                Text(
-                                    "Форматированный ${preview.badge ?: ""}",
-                                    color = IdeColors.Primary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = pretty,
-                                    color = IdeColors.OnSurface,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp
-                                )
+                    ) {
+                        Text(
+                            text = "🔗 FK → $fkRef",
+                            color = IdeColors.Success,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!currentVal.isNullOrBlank()) {
+                            HyperButton(
+                                onClick = {
+                                    editingCell = null
+                                    viewModel.jumpToForeignKey(fkRef, currentVal)
+                                },
+                                style = HyperButtonStyle.TONAL,
+                                accentColor = IdeColors.Success,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("${str.jumpToFk} →", fontSize = 11.sp)
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                Button(
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = isNull, onCheckedChange = { isNull = it })
+                    Text("NULL", fontSize = 13.sp, color = IdeColors.OnSurface)
+                    Spacer(Modifier.weight(1f))
+                    HyperButton(
+                        onClick = {
+                            editingCell = null
+                            inspectingRowIndex = rowIdx
+                        },
+                        style = HyperButtonStyle.TONAL,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                    ) { Text("Вся строка", fontSize = 11.sp) }
+                }
+                OutlinedTextField(
+                    value = textValue,
+                    onValueChange = {
+                        textValue = it
+                        isNull = false
+                    },
+                    enabled = !isNull,
+                    label = { Text("Значение") },
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                preview.subtitleHint?.let { hint ->
+                    Text(hint, color = IdeColors.Success, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+                preview.formattedText?.let { pretty ->
+                    Surface(
+                        color = IdeColors.Background,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text(
+                                "Форматированный ${preview.badge ?: ""}",
+                                color = IdeColors.Primary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = pretty,
+                                color = IdeColors.OnSurface,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                HyperButton(onClick = { editingCell = null }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     onClick = {
                         viewModel.updateCell(rowIdx, colIdx, if (isNull) null else textValue)
                         editingCell = null
-                    }
-                ) { Text("Сохранить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingCell = null }) { Text("Отмена") }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
     // Row Inspector (Vertical multi-field editor + Smart JSON / HTML / Unix Timestamp hints!)
@@ -977,167 +1130,178 @@ fun TableDataTab(
                     data.columns.forEachIndexed { idx, col -> put(col, row.getOrNull(idx)) }
                 }
             }
-            AlertDialog(
+            HyperMorphDialog(
+                visible = true,
                 onDismissRequest = { inspectingRowIndex = null },
-                containerColor = IdeColors.Surface,
-                title = {
-                    Text(
-                        "${str.rowInspectorTitle} #${tab.pageOffset + rowIdx + 1}",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp
-                    )
-                },
-                text = {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 430.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
+                screenProtection = state.settings.screenProtection
+            ) {
+                Text(
+                    "${str.rowInspectorTitle} #${tab.pageOffset + rowIdx + 1}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = IdeColors.OnSurface
+                )
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 430.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HyperButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(DataExporter.formatSingleRowAsJson(data.columns, row)))
+                                viewModel.showBanner(if (isRu) "Строка скопирована как JSON" else "Row copied as JSON")
+                            },
+                            style = HyperButtonStyle.OUTLINED,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
+                        ) { Text("JSON", fontSize = 11.sp) }
+                        HyperButton(
+                            onClick = {
+                                clipboard.setText(
+                                    AnnotatedString(DataExporter.formatSingleRowAsInsert(table.name, data.columns, row, dbType))
+                                )
+                                viewModel.showBanner(if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied")
+                            },
+                            style = HyperButtonStyle.OUTLINED,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
+                        ) { Text("SQL", fontSize = 11.sp) }
+                        if (isEditable) {
+                            HyperButton(
                                 onClick = {
-                                    clipboard.setText(AnnotatedString(DataExporter.formatSingleRowAsJson(data.columns, row)))
-                                    viewModel.showBanner(if (isRu) "Строка скопирована как JSON" else "Row copied as JSON")
-                                },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 6.dp)
-                            ) { Text("JSON", fontSize = 11.sp) }
-                            OutlinedButton(
-                                onClick = {
-                                    clipboard.setText(
-                                        AnnotatedString(DataExporter.formatSingleRowAsInsert(table.name, data.columns, row, dbType))
-                                    )
-                                    viewModel.showBanner(if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied")
-                                },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 6.dp)
-                            ) { Text("SQL", fontSize = 11.sp) }
-                            if (isEditable) {
-                                FilledTonalButton(
-                                    onClick = {
-                                        val pkNames = tab.columns.filter { it.isPrimaryKey }.map { it.name }.toSet()
-                                        val prefill = linkedMapOf<String, String?>()
-                                        data.columns.forEachIndexed { idx, col ->
-                                            if (col !in pkNames) {
-                                                prefill[col] = row.getOrNull(idx)
-                                            }
+                                    val pkNames = tab.columns.filter { it.isPrimaryKey }.map { it.name }.toSet()
+                                    val prefill = linkedMapOf<String, String?>()
+                                    data.columns.forEachIndexed { idx, col ->
+                                        if (col !in pkNames) {
+                                            prefill[col] = row.getOrNull(idx)
                                         }
-                                        insertPrefill = prefill
-                                        inspectingRowIndex = null
-                                        showInsertDialog = true
-                                    },
-                                    modifier = Modifier.weight(1.2f),
-                                    contentPadding = PaddingValues(horizontal = 6.dp)
-                                ) { Text(str.duplicateRow, fontSize = 11.sp) }
-                            }
+                                    }
+                                    insertPrefill = prefill
+                                    inspectingRowIndex = null
+                                    showInsertDialog = true
+                                },
+                                style = HyperButtonStyle.TONAL,
+                                active = true,
+                                modifier = Modifier.weight(1.2f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
+                            ) { Text(str.duplicateRow, fontSize = 11.sp) }
                         }
-                        data.columns.forEach { col ->
-                            val currentVal = fieldValues[col]
-                            val isFieldNull = currentVal == null
-                            val colMeta = tab.columns.firstOrNull { it.name.equals(col, ignoreCase = true) }
-                            val smart = remember(currentVal) { DataImporter.smartPreview(currentVal) }
-                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    OutlinedTextField(
-                                        value = currentVal ?: "",
-                                        onValueChange = { fieldValues[col] = it },
-                                        enabled = !isFieldNull,
-                                        readOnly = !isEditable,
-                                        label = {
-                                            val suffix = buildString {
-                                                if (isFieldNull) append(" (NULL)")
-                                                if (smart.badge != null) append(" [${smart.badge}]")
-                                            }
-                                            Text("$col$suffix")
-                                        },
-                                        textStyle = LocalTextStyle.current.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 12.sp
-                                        ),
-                                        maxLines = 5,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (isEditable) {
-                                        FilterChip(
-                                            selected = isFieldNull,
-                                            onClick = {
-                                                fieldValues[col] = if (isFieldNull) "" else null
-                                            },
-                                            label = { Text(str.setNull, fontSize = 10.sp) }
-                                        )
-                                    }
-                                }
-                                colMeta?.foreignKeyRef?.let { fkRef ->
-                                    if (!currentVal.isNullOrBlank()) {
-                                        TextButton(
-                                            onClick = {
-                                                inspectingRowIndex = null
-                                                viewModel.jumpToForeignKey(fkRef, currentVal)
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                                        ) {
-                                            Text("🔗 ${str.jumpToFk} $fkRef = $currentVal →", color = IdeColors.Success, fontSize = 11.sp)
+                    }
+                    data.columns.forEach { col ->
+                        val currentVal = fieldValues[col]
+                        val isFieldNull = currentVal == null
+                        val colMeta = tab.columns.firstOrNull { it.name.equals(col, ignoreCase = true) }
+                        val smart = remember(currentVal) { DataImporter.smartPreview(currentVal) }
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = currentVal ?: "",
+                                    onValueChange = { fieldValues[col] = it },
+                                    enabled = !isFieldNull,
+                                    readOnly = !isEditable,
+                                    label = {
+                                        val suffix = buildString {
+                                            if (isFieldNull) append(" (NULL)")
+                                            if (smart.badge != null) append(" [${smart.badge}]")
                                         }
-                                    }
-                                }
-                                smart.subtitleHint?.let { hint ->
-                                    Text(hint, color = IdeColors.Success, fontSize = 11.sp)
-                                }
-                                smart.formattedText?.let { pretty ->
-                                    Text(
-                                        text = pretty.take(400),
-                                        color = IdeColors.OnSurfaceMuted,
+                                        Text("$col$suffix")
+                                    },
+                                    textStyle = LocalTextStyle.current.copy(
                                         fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(IdeColors.Background)
-                                            .padding(6.dp)
+                                        fontSize = 12.sp
+                                    ),
+                                    maxLines = 5,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isEditable) {
+                                    HyperChip(
+                                        selected = isFieldNull,
+                                        onClick = {
+                                            fieldValues[col] = if (isFieldNull) "" else null
+                                        },
+                                        label = str.setNull,
+                                        fontSizeSp = 10f
                                     )
                                 }
+                            }
+                            colMeta?.foreignKeyRef?.let { fkRef ->
+                                if (!currentVal.isNullOrBlank()) {
+                                    TextButton(
+                                        onClick = {
+                                            inspectingRowIndex = null
+                                            viewModel.jumpToForeignKey(fkRef, currentVal)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("🔗 ${str.jumpToFk} $fkRef = $currentVal →", color = IdeColors.Success, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                            smart.subtitleHint?.let { hint ->
+                                Text(hint, color = IdeColors.Success, fontSize = 11.sp)
+                            }
+                            smart.formattedText?.let { pretty ->
+                                Text(
+                                    text = pretty.take(400),
+                                    color = IdeColors.OnSurfaceMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(IdeColors.Background)
+                                        .padding(6.dp)
+                                )
                             }
                         }
                     }
-                },
-                confirmButton = {
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     if (isEditable) {
-                        Button(
+                        HyperButton(
+                            onClick = {
+                                inspectingRowIndex = null
+                                deletingRowIndex = rowIdx
+                            },
+                            style = HyperButtonStyle.TONAL,
+                            active = true,
+                            accentColor = IdeColors.Error
+                        ) { Text(str.delete, fontSize = 12.sp) }
+                        Spacer(Modifier.weight(1f))
+                    }
+                    HyperButton(onClick = { inspectingRowIndex = null }, style = HyperButtonStyle.TONAL) {
+                        Text(if (isEditable) str.cancel else str.close, fontSize = 12.sp)
+                    }
+                    if (isEditable) {
+                        HyperButton(
                             onClick = {
                                 viewModel.updateRowMultipleColumns(rowIdx, fieldValues.toMap())
                                 inspectingRowIndex = null
-                            }
-                        ) { Text(str.save) }
-                    } else {
-                        TextButton(onClick = { inspectingRowIndex = null }) { Text(str.close) }
-                    }
-                },
-                dismissButton = {
-                    Row {
-                        if (isEditable) {
-                            TextButton(
-                                onClick = {
-                                    inspectingRowIndex = null
-                                    deletingRowIndex = rowIdx
-                                }
-                            ) { Text(str.delete, color = IdeColors.Error) }
-                        }
-                        TextButton(onClick = { inspectingRowIndex = null }) { Text(str.cancel) }
+                            },
+                            style = HyperButtonStyle.FILLED
+                        ) { Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
                     }
                 }
-            )
+            }
         }
     }
 
-    // Insert / Duplicate Row Dialog
-    if (showInsertDialog) {
-        val valuesMap = remember(tab.columns, insertPrefill) {
+    // Insert / Duplicate Row Dialog (morphing from "+" button)
+    run {
+        val valuesMap = remember(tab.columns, insertPrefill, showInsertDialog) {
             mutableStateMapOf<String, String?>().apply {
                 tab.columns.forEach { col ->
                     val pre = insertPrefill[col.name]
@@ -1145,140 +1309,161 @@ fun TableDataTab(
                 }
             }
         }
-        AlertDialog(
+        HyperMorphDialog(
+            visible = showInsertDialog,
+            anchor = addRowAnchor,
             onDismissRequest = { showInsertDialog = false },
-            containerColor = IdeColors.Surface,
-            title = { Text("${str.newRowTitle} ${table.name}", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        str.insertEmptyHint,
-                        color = IdeColors.OnSurfaceMuted,
-                        fontSize = 11.sp
-                    )
-                    tab.columns.forEach { col ->
-                        val cur = valuesMap[col.name]
-                        val isFieldNull = cur == null
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = cur ?: "",
-                                onValueChange = { valuesMap[col.name] = it },
-                                enabled = !isFieldNull,
-                                label = {
-                                    val nullSuffix = if (isFieldNull) " (NULL/DEF)" else ""
-                                    Text("${col.name} (${col.dataType})${if (col.isPrimaryKey) " PK" else ""}$nullSuffix")
-                                },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            FilterChip(
-                                selected = isFieldNull,
-                                onClick = {
-                                    valuesMap[col.name] = if (isFieldNull) "" else null
-                                },
-                                label = { Text(str.setNull, fontSize = 10.sp) }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.insertRow(valuesMap.toMap())
-                        showInsertDialog = false
-                    }
-                ) { Text(str.add) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showInsertDialog = false }) { Text(str.cancel) }
-            }
-        )
-    }
-
-    // Filter Presets Dialog
-    if (showPresetsDialog) {
-        val tablePresets = state.filterPresets.filter { it.tableName.equals(table.name, ignoreCase = true) }
-        var newPresetName by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showPresetsDialog = false },
-            containerColor = IdeColors.Surface,
-            title = { Text("${str.presets}: ${table.name}", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text("${str.newRowTitle} ${table.name}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    str.insertEmptyHint,
+                    color = IdeColors.OnSurfaceMuted,
+                    fontSize = 11.sp
+                )
+                tab.columns.forEach { col ->
+                    val cur = valuesMap[col.name]
+                    val isFieldNull = cur == null
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         OutlinedTextField(
-                            value = newPresetName,
-                            onValueChange = { newPresetName = it },
-                            label = { Text(str.savePreset, fontSize = 11.sp) },
+                            value = cur ?: "",
+                            onValueChange = { valuesMap[col.name] = it },
+                            enabled = !isFieldNull,
+                            label = {
+                                val nullSuffix = if (isFieldNull) " (NULL/DEF)" else ""
+                                Text("${col.name} (${col.dataType})${if (col.isPrimaryKey) " PK" else ""}$nullSuffix")
+                            },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
-                        Button(
-                            enabled = tab.searchText.isNotBlank() || tab.filterWhere.isNotBlank(),
+                        HyperChip(
+                            selected = isFieldNull,
                             onClick = {
-                                viewModel.saveCurrentFilterPreset(newPresetName)
-                                newPresetName = ""
+                                valuesMap[col.name] = if (isFieldNull) "" else null
                             },
-                            contentPadding = PaddingValues(horizontal = 10.dp)
-                        ) { Text(str.save, fontSize = 11.sp) }
+                            label = str.setNull,
+                            fontSizeSp = 10f
+                        )
                     }
-                    if (tablePresets.isEmpty()) {
-                        Text("Нет сохранённых пресетов для этой таблицы.", color = IdeColors.OnSurfaceMuted, fontSize = 12.sp)
-                    } else {
-                        tablePresets.forEach { preset ->
-                            Surface(
-                                color = IdeColors.Background,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        viewModel.applyFilterPreset(preset)
-                                        showPresetsDialog = false
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(preset.title, color = IdeColors.OnSurface, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                        val desc = buildString {
-                                            if (preset.searchText.isNotBlank()) append("Поиск: «${preset.searchText}» ")
-                                            if (preset.filterWhere.isNotBlank()) append("WHERE ${preset.filterWhere}")
-                                        }
-                                        Text(desc, color = IdeColors.OnSurfaceMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                                    }
-                                    IconButton(onClick = { viewModel.deleteFilterPreset(preset.id) }) {
-                                        Icon(Icons.Default.Delete, contentDescription = str.delete, tint = IdeColors.Error, modifier = Modifier.size(18.dp))
-                                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                HyperButton(onClick = { showInsertDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
+                    onClick = {
+                        viewModel.insertRow(valuesMap.toMap())
+                        showInsertDialog = false
+                    },
+                    style = HyperButtonStyle.FILLED,
+                    accentColor = IdeColors.Success
+                ) { Text(str.add, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        }
+    }
+
+    // Filter Presets Dialog (morphing from Presets chip)
+    run {
+        val tablePresets = state.filterPresets.filter { it.tableName.equals(table.name, ignoreCase = true) }
+        var newPresetName by remember(showPresetsDialog) { mutableStateOf("") }
+        HyperMorphDialog(
+            visible = showPresetsDialog,
+            anchor = presetsAnchor,
+            onDismissRequest = { showPresetsDialog = false },
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text("${str.presets}: ${table.name}", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = newPresetName,
+                        onValueChange = { newPresetName = it },
+                        label = { Text(str.savePreset, fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    HyperButton(
+                        enabled = tab.searchText.isNotBlank() || tab.filterWhere.isNotBlank(),
+                        onClick = {
+                            viewModel.saveCurrentFilterPreset(newPresetName)
+                            newPresetName = ""
+                        },
+                        style = HyperButtonStyle.FILLED,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) { Text(str.save, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
+                }
+                if (tablePresets.isEmpty()) {
+                    Text("Нет сохранённых пресетов для этой таблицы.", color = IdeColors.OnSurfaceMuted, fontSize = 12.sp)
+                } else {
+                    tablePresets.forEach { preset ->
+                        Surface(
+                            color = IdeColors.Background,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, IdeColors.Border, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    viewModel.applyFilterPreset(preset)
+                                    showPresetsDialog = false
                                 }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(preset.title, color = IdeColors.OnSurface, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    val desc = buildString {
+                                        if (preset.searchText.isNotBlank()) append("Поиск: «${preset.searchText}» ")
+                                        if (preset.filterWhere.isNotBlank()) append("WHERE ${preset.filterWhere}")
+                                    }
+                                    Text(desc, color = IdeColors.OnSurfaceMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                }
+                                HyperIconButton(
+                                    icon = Icons.Default.Delete,
+                                    contentDescription = str.delete,
+                                    onClick = { viewModel.deleteFilterPreset(preset.id) },
+                                    inactiveTint = IdeColors.Error,
+                                    activeColor = IdeColors.Error,
+                                    size = 30.dp,
+                                    iconSize = 16.dp
+                                )
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showPresetsDialog = false }) { Text(str.close) }
             }
-        )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                HyperButton(onClick = { showPresetsDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.close, fontSize = 12.sp)
+                }
+            }
+        }
     }
 
     // GUI ALTER TABLE: Add Column
@@ -1289,65 +1474,71 @@ fun TableDataTab(
         }
         var notNull by remember { mutableStateOf(false) }
         var defVal by remember { mutableStateOf("") }
-        AlertDialog(
+        HyperMorphDialog(
+            visible = true,
             onDismissRequest = { showAddColumnDialog = false },
-            containerColor = IdeColors.Surface,
-            title = { Text("ALTER TABLE: ${str.addColumn}", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = colName, onValueChange = { colName = it }, label = { Text("Имя колонки") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = colType, onValueChange = { colType = it }, label = { Text("Тип данных (TEXT, INT, VARCHAR(255))") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = defVal, onValueChange = { defVal = it }, label = { Text("DEFAULT (опционально)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = notNull, onCheckedChange = { notNull = it })
-                        Text("NOT NULL", fontSize = 13.sp)
-                    }
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text("ALTER TABLE: ${str.addColumn}", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = colName, onValueChange = { colName = it }, label = { Text("Имя колонки") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = colType, onValueChange = { colType = it }, label = { Text("Тип данных (TEXT, INT, VARCHAR(255))") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = defVal, onValueChange = { defVal = it }, label = { Text("DEFAULT (опционально)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = notNull, onCheckedChange = { notNull = it })
+                    Text("NOT NULL", fontSize = 13.sp, color = IdeColors.OnSurface)
                 }
-            },
-            confirmButton = {
-                Button(
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { showAddColumnDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     enabled = colName.isNotBlank() && colType.isNotBlank(),
                     onClick = {
                         viewModel.alterAddColumn(colName, colType, notNull, defVal)
                         showAddColumnDialog = false
-                    }
-                ) { Text(str.add) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAddColumnDialog = false }) { Text(str.cancel) }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.add, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
     // GUI ALTER TABLE: Rename Column
     renamingColumn?.let { col ->
         var newName by remember(col.name) { mutableStateOf(col.name) }
-        AlertDialog(
+        HyperMorphDialog(
+            visible = true,
             onDismissRequest = { renamingColumn = null },
-            containerColor = IdeColors.Surface,
-            title = { Text("${str.renameColumn}: ${col.name}", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
-            text = {
-                OutlinedTextField(
-                    value = newName,
-                    onValueChange = { newName = it },
-                    label = { Text("Новое имя колонки") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text("${str.renameColumn}: ${col.name}", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = newName,
+                onValueChange = { newName = it },
+                label = { Text("Новое имя колонки") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { renamingColumn = null }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     enabled = newName.isNotBlank() && newName != col.name,
                     onClick = {
                         viewModel.alterRenameColumn(col.name, newName)
                         renamingColumn = null
-                    }
-                ) { Text(str.save) }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingColumn = null }) { Text(str.cancel) }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
     // GUI ALTER TABLE: Drop Column (Triple confirmation!)
@@ -1365,58 +1556,67 @@ fun TableDataTab(
         )
     }
 
-    // Hide/Show Columns Dialog
-    if (showHideColsDialog) {
+    // Hide/Show Columns Dialog (morphing from Hide Columns icon)
+    run {
         val availableCols = tab.columns.map { it.name }.ifEmpty { tab.data?.columns.orEmpty() }
-        var draftHidden by remember(tab.id, tab.hiddenColumns) { mutableStateOf(tab.hiddenColumns) }
-        AlertDialog(
+        var draftHidden by remember(tab.id, tab.hiddenColumns, showHideColsDialog) { mutableStateOf(tab.hiddenColumns) }
+        HyperMorphDialog(
+            visible = showHideColsDialog,
+            anchor = hideColsAnchor,
             onDismissRequest = { showHideColsDialog = false },
-            containerColor = IdeColors.Surface,
-            title = { Text("Видимость колонок", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                        .verticalScroll(rememberScrollState())
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text("Видимость колонок", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                HyperButton(
+                    onClick = { draftHidden = emptySet() },
+                    style = HyperButtonStyle.TONAL,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                 ) {
-                    TextButton(onClick = { draftHidden = emptySet() }) {
-                        Text("Показать все колонки", fontSize = 12.sp)
-                    }
-                    availableCols.forEach { col ->
-                        val visible = col !in draftHidden
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    draftHidden = if (visible) draftHidden + col else draftHidden - col
-                                }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Checkbox(
-                                checked = visible,
-                                onCheckedChange = { show ->
-                                    draftHidden = if (show) draftHidden - col else draftHidden + col
-                                }
-                            )
-                            Text(col, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = IdeColors.OnSurface)
-                        }
+                    Text("Показать все колонки", fontSize = 11.sp)
+                }
+                Spacer(Modifier.height(6.dp))
+                availableCols.forEach { col ->
+                    val visible = col !in draftHidden
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                draftHidden = if (visible) draftHidden + col else draftHidden - col
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = visible,
+                            onCheckedChange = { show ->
+                                draftHidden = if (show) draftHidden - col else draftHidden + col
+                            }
+                        )
+                        Text(col, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = IdeColors.OnSurface)
                     }
                 }
-            },
-            confirmButton = {
-                Button(
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { showHideColsDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     onClick = {
                         viewModel.setHiddenColumns(draftHidden)
                         showHideColsDialog = false
-                    }
-                ) { Text("Применить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showHideColsDialog = false }) { Text("Отмена") }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.apply, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
     // 3-Step Delete Single Row Confirmation

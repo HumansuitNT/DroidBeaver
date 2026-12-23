@@ -1264,7 +1264,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val data = tab.data ?: return
         val indices = tab.selectedRowIndices.sortedDescending()
         if (indices.isEmpty()) return
-        val canSafeUndo = tab.undoSafety?.isSafeForDeleteUndo != false
 
         viewModelScope.launch {
             var deleted = 0
@@ -1277,32 +1276,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
                 if (res.isSuccess) {
                     deleted += res.getOrDefault(0)
-                    if (canSafeUndo) {
-                        val entry = AuditLogEntry(
-                            schema = tab.table.schema,
-                            tableName = tab.table.name,
-                            action = AuditActionType.DELETE,
-                            summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
-                            pkValues = pkValues,
-                            oldRowValues = fullRowMap
-                        )
-                        recordAudit(entry)
-                        lastEntryId = entry.id
-                    }
+                    val entry = AuditLogEntry(
+                        schema = tab.table.schema,
+                        tableName = tab.table.name,
+                        action = AuditActionType.DELETE,
+                        summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
+                        pkValues = pkValues,
+                        oldRowValues = fullRowMap
+                    )
+                    recordAudit(entry)
+                    lastEntryId = entry.id
                 }
             }
             updateTableTab(tab.id) { it.copy(selectedRowIndices = emptySet(), multiSelectMode = false) }
-            if (canSafeUndo && lastEntryId != null) {
-                showBanner(
-                    if (isRu()) "Удалено строк: $deleted" else "Deleted rows: $deleted",
-                    undoEntryId = lastEntryId
-                )
-            } else {
-                showBanner(
-                    if (isRu()) "Удалено строк: $deleted (откат недоступен для этой таблицы)"
-                    else "Deleted rows: $deleted (Undo disabled for this table)"
-                )
-            }
+            showBanner(
+                if (isRu()) "Удалено строк: $deleted" else "Deleted rows: $deleted",
+                undoEntryId = lastEntryId
+            )
             loadTableTabDataOnly(tab.id)
             loadSchemasAndTables()
         }
@@ -1338,32 +1328,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val pkValues = extractRowKey(tab.columns, data.columns, row)
-        val canSafeUndo = tab.undoSafety?.isSafeForUpdateUndo != false
 
         viewModelScope.launch {
             val res = activeSession.updateCell(tab.table.schema, tab.table.name, pkValues, targetCol, newValue)
             if (res.isSuccess) {
-                if (canSafeUndo) {
-                    val updatedPk = pkValues.toMutableMap().apply {
-                        if (containsKey(targetCol)) put(targetCol, newValue)
-                    }
-                    val entry = AuditLogEntry(
-                        schema = tab.table.schema,
-                        tableName = tab.table.name,
-                        action = AuditActionType.UPDATE,
-                        summary = "${tab.table.name}.$targetCol: ${oldValue ?: "NULL"} → ${newValue ?: "NULL"}",
-                        pkValues = updatedPk,
-                        oldRowValues = mapOf(targetCol to oldValue),
-                        newValues = mapOf(targetCol to newValue)
-                    )
-                    recordAudit(entry)
-                    showBanner(if (isRu()) "Обновлено" else "Updated", undoEntryId = entry.id)
-                } else {
-                    showBanner(
-                        if (isRu()) "Обновлено (откат отключён для этой таблицы)"
-                        else "Updated (Undo disabled for this table)"
-                    )
+                val updatedPk = pkValues.toMutableMap().apply {
+                    if (containsKey(targetCol)) put(targetCol, newValue)
                 }
+                val entry = AuditLogEntry(
+                    schema = tab.table.schema,
+                    tableName = tab.table.name,
+                    action = AuditActionType.UPDATE,
+                    summary = "${tab.table.name}.$targetCol: ${oldValue ?: "NULL"} → ${newValue ?: "NULL"}",
+                    pkValues = updatedPk,
+                    oldRowValues = mapOf(targetCol to oldValue),
+                    newValues = mapOf(targetCol to newValue)
+                )
+                recordAudit(entry)
+                showBanner(if (isRu()) "Обновлено" else "Updated", undoEntryId = entry.id)
                 loadTableTabDataOnly(tab.id)
             } else {
                 updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка обновления") }
@@ -1381,7 +1363,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val data = tab.data ?: return
         val row = data.rows.getOrNull(rowIndex) ?: return
         val currentPk = extractRowKey(tab.columns, data.columns, row).toMutableMap()
-        val canSafeUndo = tab.undoSafety?.isSafeForUpdateUndo != false
 
         viewModelScope.launch {
             val oldChanged = linkedMapOf<String, String?>()
@@ -1407,7 +1388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             var entryId: String? = null
-            if (oldChanged.isNotEmpty() && canSafeUndo) {
+            if (oldChanged.isNotEmpty()) {
                 val entry = AuditLogEntry(
                     schema = tab.table.schema,
                     tableName = tab.table.name,
@@ -1422,15 +1403,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (firstError != null) {
                 updateTableTab(tab.id) { it.copy(error = firstError) }
-            } else if (canSafeUndo && entryId != null) {
+            } else {
                 showBanner(
                     if (isRu()) "Сохранено изменений: ${oldChanged.size}" else "Saved changes: ${oldChanged.size}",
                     undoEntryId = entryId
-                )
-            } else {
-                showBanner(
-                    if (isRu()) "Сохранено изменений: ${oldChanged.size} (откат отключён)"
-                    else "Saved changes: ${oldChanged.size} (Undo disabled)"
                 )
             }
             loadTableTabDataOnly(tab.id)
@@ -1444,27 +1420,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val activeSession = session ?: return
         val tab = _uiState.value.activeTableTab ?: return
-        val nonNullValues = values.filterValues { it != null }
-        val canSafeUndo = tab.undoSafety?.isSafeForDeleteUndo != false && nonNullValues.isNotEmpty()
+        val undoValues = values.filterValues { it != null }.ifEmpty { values }
         viewModelScope.launch {
             val res = activeSession.insertRow(tab.table.schema, tab.table.name, values)
             if (res.isSuccess) {
-                if (canSafeUndo) {
+                val entryId = if (undoValues.isNotEmpty()) {
                     val entry = AuditLogEntry(
                         schema = tab.table.schema,
                         tableName = tab.table.name,
                         action = AuditActionType.INSERT,
                         summary = "Добавлена строка в ${tab.table.name}",
-                        newValues = nonNullValues
+                        newValues = undoValues
                     )
                     recordAudit(entry)
-                    showBanner(if (isRu()) "Строка добавлена" else "Row inserted", undoEntryId = entry.id)
+                    entry.id
                 } else {
-                    showBanner(
-                        if (isRu()) "Строка добавлена (откат отключён для этой таблицы)"
-                        else "Row inserted (Undo disabled for this table)"
-                    )
+                    null
                 }
+                showBanner(if (isRu()) "Строка добавлена" else "Row inserted", undoEntryId = entryId)
                 loadTableTabDataOnly(tab.id)
                 loadSchemasAndTables()
             } else {
@@ -1485,28 +1458,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val pkValues = extractRowKey(tab.columns, data.columns, row)
         val fullRowMap = linkedMapOf<String, String?>()
         data.columns.forEachIndexed { idx, col -> fullRowMap[col] = row.getOrNull(idx) }
-        val canSafeUndo = tab.undoSafety?.isSafeForDeleteUndo != false
 
         viewModelScope.launch {
             val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
             if (res.isSuccess) {
-                if (canSafeUndo) {
-                    val entry = AuditLogEntry(
-                        schema = tab.table.schema,
-                        tableName = tab.table.name,
-                        action = AuditActionType.DELETE,
-                        summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
-                        pkValues = pkValues,
-                        oldRowValues = fullRowMap
-                    )
-                    recordAudit(entry)
-                    showBanner(if (isRu()) "Строка удалена" else "Row deleted", undoEntryId = entry.id)
-                } else {
-                    showBanner(
-                        if (isRu()) "Строка удалена (откат отключён для этой таблицы)"
-                        else "Row deleted (Undo disabled for this table)"
-                    )
-                }
+                val entry = AuditLogEntry(
+                    schema = tab.table.schema,
+                    tableName = tab.table.name,
+                    action = AuditActionType.DELETE,
+                    summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
+                    pkValues = pkValues,
+                    oldRowValues = fullRowMap
+                )
+                recordAudit(entry)
+                showBanner(if (isRu()) "Строка удалена" else "Row deleted", undoEntryId = entry.id)
                 loadTableTabDataOnly(tab.id)
                 loadSchemasAndTables()
             } else {
@@ -1526,9 +1491,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (entry.reverted) return
 
         viewModelScope.launch {
+            val matchingTabs = _uiState.value.openTabs
+                .filterIsInstance<OpenWorkspaceTab.TableTab>()
+                .filter { it.table.name.equals(entry.tableName, ignoreCase = true) && it.table.schema == entry.schema }
+            val primaryMatchingTab = matchingTabs.firstOrNull()
+
             val res: Result<Int> = when (entry.action) {
                 AuditActionType.DELETE -> {
-                    activeSession.insertRow(entry.schema, entry.tableName, entry.oldRowValues)
+                    val firstRes = activeSession.insertRow(entry.schema, entry.tableName, entry.oldRowValues)
+                    if (firstRes.isSuccess) {
+                        firstRes
+                    } else {
+                        val cols = primaryMatchingTab?.columns?.takeIf { it.isNotEmpty() }
+                            ?: activeSession.getTableColumns(entry.schema, entry.tableName).getOrElse { emptyList() }
+                        val generatedNames = cols
+                            .filter { it.isGenerated }
+                            .map { it.name.lowercase(Locale.ROOT) }
+                            .toSet()
+                        val autoIncOrGenNames = cols
+                            .filter { it.isGenerated || it.isAutoIncrement }
+                            .map { it.name.lowercase(Locale.ROOT) }
+                            .toSet()
+
+                        var retryRes: Result<Int>? = null
+                        if (generatedNames.isNotEmpty()) {
+                            val withoutGenerated = entry.oldRowValues.filterKeys { it.lowercase(Locale.ROOT) !in generatedNames }
+                            if (withoutGenerated.isNotEmpty() && withoutGenerated.size < entry.oldRowValues.size) {
+                                val r = activeSession.insertRow(entry.schema, entry.tableName, withoutGenerated)
+                                if (r.isSuccess) retryRes = r
+                            }
+                        }
+                        if (retryRes == null && autoIncOrGenNames.isNotEmpty()) {
+                            val withoutAutoInc = entry.oldRowValues.filterKeys { it.lowercase(Locale.ROOT) !in autoIncOrGenNames }
+                            if (withoutAutoInc.isNotEmpty() && withoutAutoInc.size < entry.oldRowValues.size) {
+                                val r = activeSession.insertRow(entry.schema, entry.tableName, withoutAutoInc)
+                                if (r.isSuccess) retryRes = r
+                            }
+                        }
+                        if (retryRes == null &&
+                            primaryMatchingTab?.undoSafety?.hasGeneratedOrAutoIncrement == true &&
+                            autoIncOrGenNames.isEmpty()
+                        ) {
+                            val pkNames = cols
+                                .filter { it.isPrimaryKey }
+                                .map { it.name.lowercase(Locale.ROOT) }
+                                .toSet()
+                            val withoutPk = entry.oldRowValues.filterKeys { it.lowercase(Locale.ROOT) !in pkNames }
+                            if (withoutPk.isNotEmpty() && withoutPk.size < entry.oldRowValues.size) {
+                                val r = activeSession.insertRow(entry.schema, entry.tableName, withoutPk)
+                                if (r.isSuccess) retryRes = r
+                            }
+                        }
+                        retryRes ?: firstRes
+                    }
                 }
                 AuditActionType.UPDATE -> {
                     var okCount = 0
@@ -1555,16 +1570,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (res.isSuccess) {
+                val hasCascadeOrTriggers = primaryMatchingTab?.undoSafety?.hasCascadeDeleteOrTriggers == true
+                val successBanner = if (entry.action == AuditActionType.DELETE && hasCascadeOrTriggers) {
+                    if (isRu()) "Строка восстановлена (каскадные дочерние записи могут требовать проверки)"
+                    else "Row restored (cascaded child records may need verification)"
+                } else {
+                    if (isRu()) "Откат выполнен: ${entry.summary}" else "Reverted: ${entry.summary}"
+                }
                 _uiState.update { state ->
                     state.copy(
                         auditLog = state.auditLog.map { if (it.id == entryId) it.copy(reverted = true) else it },
-                        statusBanner = if (isRu()) "Откат выполнен: ${entry.summary}" else "Reverted: ${entry.summary}",
+                        statusBanner = successBanner,
                         bannerUndoEntryId = null
                     )
                 }
-                val matchingTabs = _uiState.value.openTabs
-                    .filterIsInstance<OpenWorkspaceTab.TableTab>()
-                    .filter { it.table.name.equals(entry.tableName, ignoreCase = true) && it.table.schema == entry.schema }
                 if (matchingTabs.isNotEmpty()) {
                     matchingTabs.forEach { loadTableTabDataOnly(it.id) }
                 } else {

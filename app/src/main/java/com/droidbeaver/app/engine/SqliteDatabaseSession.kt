@@ -135,6 +135,34 @@ class SqliteDatabaseSession(
                     }
                 }
 
+                val generatedCols = mutableSetOf<String>()
+                runCatching {
+                    database.rawQuery("PRAGMA table_xinfo(${quote(table)})", null).use { c ->
+                        val nameIdx = c.getColumnIndex("name")
+                        val hiddenIdx = c.getColumnIndex("hidden")
+                        if (nameIdx >= 0 && hiddenIdx >= 0) {
+                            while (c.moveToNext()) {
+                                val hidden = c.getInt(hiddenIdx)
+                                if (hidden == 2 || hidden == 3) {
+                                    generatedCols.add(c.getString(nameIdx))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var hasTableAutoInc = false
+                runCatching {
+                    database.rawQuery(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        arrayOf(table)
+                    ).use { c ->
+                        if (c.moveToFirst()) {
+                            hasTableAutoInc = c.getString(0).orEmpty().uppercase(Locale.ROOT).contains("AUTOINCREMENT")
+                        }
+                    }
+                }
+
                 val cols = mutableListOf<ColumnInfo>()
                 database.rawQuery("PRAGMA table_info(${quote(table)})", null).use { cursor ->
                     while (cursor.moveToNext()) {
@@ -143,6 +171,8 @@ class SqliteDatabaseSession(
                         val notNull = cursor.getInt(3) == 1
                         val defaultVal = cursor.getString(4)
                         val pk = cursor.getInt(5) > 0
+                        val isAutoInc = pk && hasTableAutoInc && type.uppercase(Locale.ROOT).contains("INT")
+                        val isGen = name in generatedCols
                         cols.add(
                             ColumnInfo(
                                 name = name,
@@ -150,7 +180,9 @@ class SqliteDatabaseSession(
                                 nullable = !notNull,
                                 isPrimaryKey = pk,
                                 defaultValue = defaultVal,
-                                foreignKeyRef = fkMap[name]
+                                foreignKeyRef = fkMap[name],
+                                isAutoIncrement = isAutoInc,
+                                isGenerated = isGen
                             )
                         )
                     }
@@ -262,7 +294,7 @@ class SqliteDatabaseSession(
                     ).use { c ->
                         if (c.moveToFirst() && c.getInt(0) > 0) {
                             hasTriggersOrCascade = true
-                            warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным.")
+                            warnings.add("Таблица содержит триггеры — откат (Undo) может быть неполным")
                         }
                     }
                 }
@@ -286,7 +318,7 @@ class SqliteDatabaseSession(
                                         fk.getString(onDelIdx).equals("CASCADE", ignoreCase = true)
                                     ) {
                                         hasTriggersOrCascade = true
-                                        warnings.add("Таблица «$other» ссылается через ON DELETE CASCADE.")
+                                        warnings.add("Таблица «$other» ссылается через ON DELETE CASCADE")
                                     }
                                 }
                             }
@@ -294,9 +326,9 @@ class SqliteDatabaseSession(
                     }
                 }
 
-                if (!hasPk) warnings.add("Отсутствует первичный ключ (PRIMARY KEY).")
-                if (hasBlob) warnings.add("Таблица содержит BLOB/бинарные колонки (не восстанавливаются при Undo).")
-                if (hasGeneratedOrAutoInc) warnings.add("Таблица содержит AUTOINCREMENT или GENERATED колонки.")
+                if (!hasPk) warnings.add("Отсутствует первичный ключ (PRIMARY KEY)")
+                if (hasBlob) warnings.add("Таблица содержит BLOB/бинарные колонки (не восстанавливаются при Undo)")
+                if (hasGeneratedOrAutoInc) warnings.add("Таблица содержит AUTOINCREMENT или GENERATED колонки")
 
                 TableUndoSafety(
                     hasPrimaryKey = hasPk,

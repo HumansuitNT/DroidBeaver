@@ -47,9 +47,18 @@ import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.components.HyperButton
+import com.droidbeaver.app.ui.components.HyperButtonStyle
+import com.droidbeaver.app.ui.components.HyperChip
+import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.HyperMorphDialog
 import com.droidbeaver.app.ui.components.SecureDialogWindow
 import com.droidbeaver.app.ui.components.SshHostKeyPromptDialog
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
+import com.droidbeaver.app.ui.components.HyperAnchorBounds
+import com.droidbeaver.app.ui.components.hyperAnchor
+import com.droidbeaver.app.ui.components.hyperTactile
+import com.droidbeaver.app.ui.components.rememberHyperAnchor
 import com.droidbeaver.app.ui.theme.IdeColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,6 +72,10 @@ fun ConnectionsScreen(
     var showEditor by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<ConnectionConfig?>(null) }
     var showSecurityDialog by remember { mutableStateOf(false) }
+
+    val fabAnchor = rememberHyperAnchor()
+    val securityAnchor = rememberHyperAnchor()
+    var editorAnchor by remember { mutableStateOf<HyperAnchorBounds?>(null) }
 
     Scaffold(
         containerColor = IdeColors.Background,
@@ -101,18 +114,24 @@ fun ConnectionsScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { showSecurityDialog = true }) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(end = 8.dp)
+                    ) {
+                        HyperIconButton(
+                            icon = Icons.Default.Lock,
                             contentDescription = str.securityLockTitle,
-                            tint = if (state.settings.lockEnabled) IdeColors.Success else IdeColors.OnSurfaceMuted
+                            onClick = { showSecurityDialog = true },
+                            active = state.settings.lockEnabled || showSecurityDialog,
+                            activeColor = IdeColors.Success,
+                            inactiveTint = IdeColors.OnSurfaceMuted,
+                            modifier = Modifier.hyperAnchor(securityAnchor)
                         )
-                    }
-                    IconButton(onClick = { viewModel.openSettings() }) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
+                        HyperIconButton(
+                            icon = Icons.Default.Settings,
                             contentDescription = str.settings,
-                            tint = IdeColors.OnSurface
+                            onClick = { viewModel.openSettings() }
                         )
                     }
                 }
@@ -122,12 +141,17 @@ fun ConnectionsScreen(
             ExtendedFloatingActionButton(
                 onClick = {
                     editingConfig = null
+                    editorAnchor = fabAnchor
                     showEditor = true
                 },
+                shape = RoundedCornerShape(18.dp),
                 containerColor = IdeColors.Primary,
                 contentColor = Color.White,
+                modifier = Modifier
+                    .hyperAnchor(fabAnchor)
+                    .hyperTactile(pressedScale = 0.93f, maxTiltDeg = 7.5f, glowColor = Color.White),
                 icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                text = { Text(str.newConnection) }
+                text = { Text(str.newConnection, fontWeight = FontWeight.SemiBold) }
             )
         }
     ) { padding ->
@@ -149,7 +173,7 @@ fun ConnectionsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(12.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(12.dp))
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
@@ -161,8 +185,13 @@ fun ConnectionsScreen(
                             fontSize = 13.sp,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = { viewModel.clearBanner() }) {
-                            Text(str.ok)
+                        HyperButton(
+                            onClick = { viewModel.clearBanner() },
+                            style = HyperButtonStyle.TONAL,
+                            accentColor = IdeColors.Error,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(str.ok, fontSize = 12.sp)
                         }
                     }
                 }
@@ -196,11 +225,14 @@ fun ConnectionsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(state.connections, key = { it.id }) { conn ->
+                        val cardAnchor = rememberHyperAnchor()
                         ConnectionCard(
                             config = conn,
+                            anchor = cardAnchor,
                             onConnect = { viewModel.connect(conn) },
                             onEdit = {
                                 editingConfig = conn
+                                editorAnchor = cardAnchor
                                 showEditor = true
                             },
                             onDelete = { deleteCandidate = conn }
@@ -211,18 +243,18 @@ fun ConnectionsScreen(
         }
     }
 
-    if (showEditor) {
-        ConnectionEditorDialog(
-            initial = editingConfig,
-            screenProtection = state.settings.screenProtection,
-            viewModel = viewModel,
-            onDismiss = { showEditor = false },
-            onSave = { saved ->
-                viewModel.saveConnection(saved)
-                showEditor = false
-            }
-        )
-    }
+    ConnectionEditorDialog(
+        visible = showEditor,
+        anchor = editorAnchor,
+        initial = editingConfig,
+        screenProtection = state.settings.screenProtection,
+        viewModel = viewModel,
+        onDismiss = { showEditor = false },
+        onSave = { saved ->
+            viewModel.saveConnection(saved)
+            showEditor = false
+        }
+    )
 
     deleteCandidate?.let { candidate ->
         TripleConfirmDeleteDialog(
@@ -237,50 +269,57 @@ fun ConnectionsScreen(
         )
     }
 
-    if (showSecurityDialog) {
-        var lockEnabled by remember { mutableStateOf(state.settings.lockEnabled) }
-        var pinCode by remember { mutableStateOf(state.settings.pinCode) }
-        AlertDialog(
-            onDismissRequest = { showSecurityDialog = false },
-            containerColor = IdeColors.Surface,
-            title = {
-                SecureDialogWindow(state.settings.screenProtection)
-                Text(str.securityLockTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(str.requireUnlockOnStart, modifier = Modifier.weight(1f), fontSize = 13.sp)
-                        Switch(checked = lockEnabled, onCheckedChange = { lockEnabled = it })
-                    }
-                    OutlinedTextField(
-                        value = pinCode,
-                        onValueChange = { pinCode = it.filter { ch -> ch.isDigit() }.take(8) },
-                        label = { Text(str.backupPinLabel) },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text(
-                        str.biometricsHint,
-                        color = IdeColors.OnSurfaceMuted,
-                        fontSize = 11.sp
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.updateAppLock(lockEnabled, pinCode)
-                        showSecurityDialog = false
-                    }
-                ) { Text(str.save) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSecurityDialog = false }) { Text(str.cancel) }
+    var lockEnabled by remember(showSecurityDialog) { mutableStateOf(state.settings.lockEnabled) }
+    var pinCode by remember(showSecurityDialog) { mutableStateOf(state.settings.pinCode) }
+    HyperMorphDialog(
+        visible = showSecurityDialog,
+        anchor = securityAnchor,
+        onDismissRequest = { showSecurityDialog = false },
+        screenProtection = state.settings.screenProtection
+    ) {
+        Text(str.securityLockTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+        Spacer(Modifier.height(12.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(str.requireUnlockOnStart, modifier = Modifier.weight(1f), fontSize = 13.sp, color = IdeColors.OnSurface)
+                Switch(checked = lockEnabled, onCheckedChange = { lockEnabled = it })
             }
-        )
+            OutlinedTextField(
+                value = pinCode,
+                onValueChange = { pinCode = it.filter { ch -> ch.isDigit() }.take(8) },
+                label = { Text(str.backupPinLabel) },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                str.biometricsHint,
+                color = IdeColors.OnSurfaceMuted,
+                fontSize = 11.sp
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+        ) {
+            HyperButton(
+                onClick = { showSecurityDialog = false },
+                style = HyperButtonStyle.TONAL
+            ) {
+                Text(str.cancel, fontSize = 12.sp)
+            }
+            HyperButton(
+                onClick = {
+                    viewModel.updateAppLock(lockEnabled, pinCode)
+                    showSecurityDialog = false
+                },
+                style = HyperButtonStyle.FILLED
+            ) {
+                Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
     }
 
     state.pendingSshHostKeyPrompt?.let { prompt ->
@@ -296,6 +335,7 @@ fun ConnectionsScreen(
 @Composable
 private fun ConnectionCard(
     config: ConnectionConfig,
+    anchor: HyperAnchorBounds,
     onConnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
@@ -307,10 +347,19 @@ private fun ConnectionCard(
     }
     Surface(
         color = IdeColors.Surface,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(if (config.envTag != EnvironmentTag.NONE) 1.5.dp else 1.dp, cardBorder, RoundedCornerShape(12.dp))
+            .hyperAnchor(anchor)
+            .hyperTactile(
+                pressedScale = 0.97f,
+                maxTiltDeg = 5.5f,
+                maxShiftDp = 2.dp,
+                glowColor = Color(config.type.accentColor),
+                glowAlpha = 0.12f
+            )
+            .border(if (config.envTag != EnvironmentTag.NONE) 1.5.dp else 1.dp, cardBorder, RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onConnect)
     ) {
         Column {
@@ -326,76 +375,95 @@ private fun ConnectionCard(
                 modifier = Modifier.padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-            Box(
-                modifier = Modifier
-                    .size(width = 56.dp, height = 40.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(config.type.accentColor).copy(alpha = 0.2f))
-                    .border(1.dp, Color(config.type.accentColor).copy(alpha = 0.6f), RoundedCornerShape(8.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = config.type.shortLabel,
-                    color = Color(config.type.accentColor),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
-                )
-            }
-
-            Spacer(Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 56.dp, height = 40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(config.type.accentColor).copy(alpha = 0.2f))
+                        .border(1.dp, Color(config.type.accentColor).copy(alpha = 0.6f), RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(
-                        text = config.name,
-                        color = IdeColors.OnSurface,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        text = config.type.shortLabel,
+                        color = Color(config.type.accentColor),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
                     )
-                    if (config.envTag != EnvironmentTag.NONE) {
-                        Text(
-                            text = config.envTag.label,
-                            color = Color.White,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(Color(config.envTag.colorHex))
-                                .padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                    }
-                    if (config.readOnly) {
-                        Text(
-                            text = "RO",
-                            color = IdeColors.Warning,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
                 }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = config.subtitle(),
-                    color = IdeColors.OnSurfaceMuted,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
 
-            IconButton(onClick = onEdit) {
-                Icon(Icons.Default.Edit, contentDescription = "Изменить", tint = IdeColors.OnSurfaceMuted)
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = IdeColors.OnSurfaceMuted)
-            }
-            IconButton(onClick = onConnect) {
-                Icon(Icons.Default.PlayArrow, contentDescription = "Подключиться", tint = IdeColors.Success)
-            }
+                Spacer(Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = config.name,
+                            color = IdeColors.OnSurface,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (config.envTag != EnvironmentTag.NONE) {
+                            Text(
+                                text = config.envTag.label,
+                                color = Color.White,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(config.envTag.colorHex))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                        if (config.readOnly) {
+                            Text(
+                                text = "RO",
+                                color = IdeColors.Warning,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = config.subtitle(),
+                        color = IdeColors.OnSurfaceMuted,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HyperIconButton(
+                        icon = Icons.Default.Edit,
+                        contentDescription = "Изменить",
+                        onClick = onEdit,
+                        inactiveTint = IdeColors.OnSurfaceMuted,
+                        size = 34.dp,
+                        iconSize = 17.dp
+                    )
+                    HyperIconButton(
+                        icon = Icons.Default.Delete,
+                        contentDescription = "Удалить",
+                        onClick = onDelete,
+                        inactiveTint = IdeColors.OnSurfaceMuted,
+                        activeColor = IdeColors.Error,
+                        size = 34.dp,
+                        iconSize = 17.dp
+                    )
+                    HyperIconButton(
+                        icon = Icons.Default.PlayArrow,
+                        contentDescription = "Подключиться",
+                        onClick = onConnect,
+                        active = true,
+                        activeColor = IdeColors.Success,
+                        size = 34.dp,
+                        iconSize = 19.dp
+                    )
+                }
             }
         }
     }
@@ -403,6 +471,8 @@ private fun ConnectionCard(
 
 @Composable
 private fun ConnectionEditorDialog(
+    visible: Boolean,
+    anchor: HyperAnchorBounds?,
     initial: ConnectionConfig?,
     screenProtection: Boolean,
     viewModel: MainViewModel,
@@ -410,29 +480,29 @@ private fun ConnectionEditorDialog(
     onSave: (ConnectionConfig) -> Unit
 ) {
     val str = L10n
-    var type by remember { mutableStateOf(initial?.type ?: DatabaseType.MYSQL) }
-    var name by remember { mutableStateOf(initial?.name ?: "") }
-    var host by remember { mutableStateOf(initial?.host ?: "127.0.0.1") }
-    var port by remember { mutableStateOf((initial?.port ?: type.defaultPort).toString()) }
-    var database by remember { mutableStateOf(initial?.database ?: "") }
-    var username by remember { mutableStateOf(initial?.username ?: "") }
-    var password by remember { mutableStateOf(initial?.password ?: "") }
-    var filePath by remember { mutableStateOf(initial?.filePath ?: "") }
-    var useSsl by remember { mutableStateOf(initial?.useSsl ?: false) }
-    var readOnly by remember { mutableStateOf(initial?.readOnly ?: false) }
-    var envTag by remember { mutableStateOf(initial?.envTag ?: EnvironmentTag.NONE) }
+    var type by remember(initial?.id, visible) { mutableStateOf(initial?.type ?: DatabaseType.MYSQL) }
+    var name by remember(initial?.id, visible) { mutableStateOf(initial?.name ?: "") }
+    var host by remember(initial?.id, visible) { mutableStateOf(initial?.host ?: "127.0.0.1") }
+    var port by remember(initial?.id, visible) { mutableStateOf((initial?.port ?: (initial?.type ?: DatabaseType.MYSQL).defaultPort).toString()) }
+    var database by remember(initial?.id, visible) { mutableStateOf(initial?.database ?: "") }
+    var username by remember(initial?.id, visible) { mutableStateOf(initial?.username ?: "") }
+    var password by remember(initial?.id, visible) { mutableStateOf(initial?.password ?: "") }
+    var filePath by remember(initial?.id, visible) { mutableStateOf(initial?.filePath ?: "") }
+    var useSsl by remember(initial?.id, visible) { mutableStateOf(initial?.useSsl ?: false) }
+    var readOnly by remember(initial?.id, visible) { mutableStateOf(initial?.readOnly ?: false) }
+    var envTag by remember(initial?.id, visible) { mutableStateOf(initial?.envTag ?: EnvironmentTag.NONE) }
 
     // SSH Tunnel fields
-    var useSsh by remember { mutableStateOf(initial?.useSsh ?: false) }
-    var sshHost by remember { mutableStateOf(initial?.sshHost ?: "") }
-    var sshPort by remember { mutableStateOf((initial?.sshPort ?: 22).toString()) }
-    var sshUsername by remember { mutableStateOf(initial?.sshUsername ?: "root") }
-    var sshPassword by remember { mutableStateOf(initial?.sshPassword ?: "") }
-    var sshPrivateKey by remember { mutableStateOf(initial?.sshPrivateKey ?: "") }
+    var useSsh by remember(initial?.id, visible) { mutableStateOf(initial?.useSsh ?: false) }
+    var sshHost by remember(initial?.id, visible) { mutableStateOf(initial?.sshHost ?: "") }
+    var sshPort by remember(initial?.id, visible) { mutableStateOf((initial?.sshPort ?: 22).toString()) }
+    var sshUsername by remember(initial?.id, visible) { mutableStateOf(initial?.sshUsername ?: "root") }
+    var sshPassword by remember(initial?.id, visible) { mutableStateOf(initial?.sshPassword ?: "") }
+    var sshPrivateKey by remember(initial?.id, visible) { mutableStateOf(initial?.sshPrivateKey ?: "") }
 
-    var testing by remember { mutableStateOf(false) }
-    var testMessage by remember { mutableStateOf<String?>(null) }
-    var testSuccess by remember { mutableStateOf(false) }
+    var testing by remember(initial?.id, visible) { mutableStateOf(false) }
+    var testMessage by remember(initial?.id, visible) { mutableStateOf<String?>(null) }
+    var testSuccess by remember(initial?.id, visible) { mutableStateOf(false) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -479,356 +549,374 @@ private fun ConnectionEditorDialog(
         )
     }
 
-    AlertDialog(
+    HyperMorphDialog(
+        visible = visible,
+        anchor = anchor,
         onDismissRequest = onDismiss,
-        containerColor = IdeColors.Surface,
-        title = {
-            SecureDialogWindow(screenProtection)
-            Text(
-                text = if (initial == null) str.newConnection else str.editConnection,
-                fontWeight = FontWeight.Bold
-            )
-        },
-        text = {
-            val dialogScroll = rememberScrollState()
-            var uriInput by remember { mutableStateOf("") }
-            LaunchedEffect(testMessage, testing) {
-                if (testMessage != null || testing) {
-                    dialogScroll.animateScrollTo(dialogScroll.maxValue)
+        screenProtection = screenProtection
+    ) {
+        Text(
+            text = if (initial == null) str.newConnection else str.editConnection,
+            fontWeight = FontWeight.Bold,
+            fontSize = 17.sp,
+            color = IdeColors.OnSurface
+        )
+        Spacer(Modifier.height(10.dp))
+
+        val dialogScroll = rememberScrollState()
+        var uriInput by remember(initial?.id, visible) { mutableStateOf("") }
+        LaunchedEffect(testMessage, testing) {
+            if (testMessage != null || testing) {
+                dialogScroll.animateScrollTo(dialogScroll.maxValue)
+            }
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp)
+                .verticalScroll(dialogScroll),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Quick Connection URI Parser (from .env / Supabase / Railway / Render)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = uriInput,
+                    onValueChange = { uriInput = it },
+                    label = { Text(str.pasteUriHint, fontSize = 11.sp) },
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                    modifier = Modifier.weight(1f)
+                )
+                HyperButton(
+                    enabled = uriInput.isNotBlank(),
+                    style = HyperButtonStyle.TONAL,
+                    active = uriInput.isNotBlank(),
+                    onClick = {
+                        ConnectionUriParser.parse(uriInput).onSuccess { parsed ->
+                            type = parsed.type
+                            host = parsed.host
+                            port = parsed.port.toString()
+                            database = parsed.database
+                            username = parsed.username
+                            password = parsed.password
+                            useSsl = parsed.useSsl
+                            if (name.isBlank()) {
+                                name = "${parsed.type.displayName} (${parsed.database.ifBlank { parsed.host }})"
+                            }
+                            testSuccess = true
+                            testMessage = "URI успешно распознан (${parsed.type.displayName})"
+                            uriInput = ""
+                        }.onFailure { err ->
+                            testSuccess = false
+                            testMessage = err.localizedMessage
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text("URI", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            Column(
+
+            Text("Драйвер СУБД", fontSize = 12.sp, color = IdeColors.OnSurfaceMuted)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(dialogScroll),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Quick Connection URI Parser (from .env / Supabase / Railway / Render)
+                DatabaseType.entries.forEach { dbType ->
+                    HyperChip(
+                        selected = dbType == type,
+                        onClick = {
+                            type = dbType
+                            if (dbType.defaultPort > 0) port = dbType.defaultPort.toString()
+                            testMessage = null
+                        },
+                        label = dbType.shortLabel,
+                        activeColor = Color(dbType.accentColor)
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Название подключения") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Text("Метка окружения и защита", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                EnvironmentTag.entries.forEach { tag ->
+                    HyperChip(
+                        selected = envTag == tag,
+                        onClick = { envTag = tag },
+                        label = if (tag == EnvironmentTag.NONE) "Нет" else tag.label,
+                        activeColor = if (tag == EnvironmentTag.NONE) IdeColors.Primary else Color(tag.colorHex),
+                        fontSizeSp = 10.5f
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = readOnly, onCheckedChange = { readOnly = it })
+                Text("Режим «Только чтение» (Read-Only / Защита PROD)", fontSize = 12.sp, color = IdeColors.OnSurface)
+            }
+
+            if (type == DatabaseType.SQLITE) {
+                OutlinedTextField(
+                    value = filePath,
+                    onValueChange = { filePath = it },
+                    label = { Text("Путь к файлу .db / .sqlite") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
-                        value = uriInput,
-                        onValueChange = { uriInput = it },
-                        label = { Text(str.pasteUriHint, fontSize = 11.sp) },
-                        singleLine = true,
-                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilledTonalButton(
-                        enabled = uriInput.isNotBlank(),
-                        onClick = {
-                            ConnectionUriParser.parse(uriInput).onSuccess { parsed ->
-                                type = parsed.type
-                                host = parsed.host
-                                port = parsed.port.toString()
-                                database = parsed.database
-                                username = parsed.username
-                                password = parsed.password
-                                useSsl = parsed.useSsl
-                                if (name.isBlank()) {
-                                    name = "${parsed.type.displayName} (${parsed.database.ifBlank { parsed.host }})"
-                                }
-                                testSuccess = true
-                                testMessage = "URI успешно распознан (${parsed.type.displayName})"
-                                uriInput = ""
-                            }.onFailure { err ->
-                                testSuccess = false
-                                testMessage = err.localizedMessage
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    HyperButton(
+                        onClick = { filePicker.launch(arrayOf("*/*")) },
+                        style = HyperButtonStyle.OUTLINED,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp)
                     ) {
-                        Text("URI", fontSize = 12.sp)
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Выбрать файл", fontSize = 12.sp)
+                    }
+                    HyperButton(
+                        onClick = {
+                            val dbName = name.ifBlank { "my_database_${System.currentTimeMillis() % 1000}" }
+                            filePath = viewModel.createNewSqliteFile(dbName)
+                            if (name.isBlank()) name = dbName
+                            testSuccess = true
+                            testMessage = "Создана пустая БД SQLite"
+                        },
+                        style = HyperButtonStyle.OUTLINED,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        Text("Создать новую", fontSize = 12.sp)
                     }
                 }
-
-                Text("Драйвер СУБД", fontSize = 12.sp, color = IdeColors.OnSurfaceMuted)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                HyperButton(
+                    onClick = {
+                        filePath = viewModel.createDemoSqliteFile()
+                        if (name.isBlank()) name = "Demo Shop (SQLite)"
+                        testSuccess = true
+                        testMessage = "Подключена демо-база Demo Shop"
+                    },
+                    style = HyperButtonStyle.TONAL,
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    DatabaseType.entries.forEach { dbType ->
-                        FilterChip(
-                            selected = dbType == type,
-                            onClick = {
-                                type = dbType
-                                if (dbType.defaultPort > 0) port = dbType.defaultPort.toString()
-                                testMessage = null
-                            },
-                            label = { Text(dbType.shortLabel, fontSize = 11.sp) }
-                        )
-                    }
+                    Text("Использовать встроенную Demo Shop БД", fontSize = 12.sp)
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = host,
+                        onValueChange = { host = it },
+                        label = { Text("Хост / IP") },
+                        singleLine = true,
+                        modifier = Modifier.weight(2f)
+                    )
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Порт") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
                 }
 
                 OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Название подключения") },
+                    value = database,
+                    onValueChange = { database = it },
+                    label = { Text("База данных (необязательно)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Text("Метка окружения и защита", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Пользователь") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                var passwordVisible by remember { mutableStateOf(false) }
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Пароль (шифруется в Keystore)") },
+                    singleLine = true,
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (passwordVisible) "Скрыть" else "Показать"
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    EnvironmentTag.entries.forEach { tag ->
-                        FilterChip(
-                            selected = envTag == tag,
-                            onClick = { envTag = tag },
-                            label = { Text(if (tag == EnvironmentTag.NONE) "Нет" else tag.label, fontSize = 10.sp) }
-                        )
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = readOnly, onCheckedChange = { readOnly = it })
-                    Text("Режим «Только чтение» (Read-Only / Защита PROD)", fontSize = 12.sp)
+                    Checkbox(checked = useSsl, onCheckedChange = { useSsl = it })
+                    Text("SSL / TLS", fontSize = 13.sp, color = IdeColors.OnSurface)
+                    Spacer(Modifier.width(12.dp))
+                    Checkbox(checked = useSsh, onCheckedChange = { useSsh = it })
+                    Text("SSH-туннель", fontSize = 13.sp, color = IdeColors.OnSurface)
                 }
 
-                if (type == DatabaseType.SQLITE) {
-                    OutlinedTextField(
-                        value = filePath,
-                        onValueChange = { filePath = it },
-                        label = { Text("Путь к файлу .db / .sqlite") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { filePicker.launch(arrayOf("*/*")) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Выбрать файл", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val dbName = name.ifBlank { "my_database_${System.currentTimeMillis() % 1000}" }
-                                filePath = viewModel.createNewSqliteFile(dbName)
-                                if (name.isBlank()) name = dbName
-                                testSuccess = true
-                                testMessage = "Создана пустая БД SQLite"
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Создать новую", fontSize = 12.sp)
-                        }
-                    }
-                    TextButton(
-                        onClick = {
-                            filePath = viewModel.createDemoSqliteFile()
-                            if (name.isBlank()) name = "Demo Shop (SQLite)"
-                            testSuccess = true
-                            testMessage = "Подключена демо-база Demo Shop"
-                        }
-                    ) {
-                        Text("Использовать встроенную Demo Shop БД", fontSize = 12.sp)
-                    }
-                } else {
+                if (useSsh) {
+                    HorizontalDivider(color = IdeColors.Border)
+                    Text("Настройки SSH-туннеля", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IdeColors.Primary)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedTextField(
-                            value = host,
-                            onValueChange = { host = it },
-                            label = { Text("Хост / IP") },
+                            value = sshHost,
+                            onValueChange = { sshHost = it },
+                            label = { Text("SSH Хост") },
                             singleLine = true,
                             modifier = Modifier.weight(2f)
                         )
                         OutlinedTextField(
-                            value = port,
-                            onValueChange = { port = it.filter { ch -> ch.isDigit() } },
+                            value = sshPort,
+                            onValueChange = { sshPort = it.filter { ch -> ch.isDigit() } },
                             label = { Text("Порт") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f)
                         )
                     }
-
                     OutlinedTextField(
-                        value = database,
-                        onValueChange = { database = it },
-                        label = { Text("База данных (необязательно)") },
+                        value = sshUsername,
+                        onValueChange = { sshUsername = it },
+                        label = { Text("SSH Пользователь") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-
                     OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("Пользователь") },
+                        value = sshPassword,
+                        onValueChange = { sshPassword = it },
+                        label = { Text("SSH Пароль / Passphrase") },
                         singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth()
                     )
-
-                    var passwordVisible by remember { mutableStateOf(false) }
                     OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("Пароль (шифруется в Keystore)") },
-                        singleLine = true,
-                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                Icon(
-                                    imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = if (passwordVisible) "Скрыть" else "Показать"
-                                )
-                            }
-                        },
+                        value = sshPrivateKey,
+                        onValueChange = { sshPrivateKey = it },
+                        label = { Text("Приватный ключ PEM/OpenSSH (опционально)") },
+                        maxLines = 4,
+                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
                         modifier = Modifier.fillMaxWidth()
                     )
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Checkbox(checked = useSsl, onCheckedChange = { useSsl = it })
-                        Text("SSL / TLS", fontSize = 13.sp)
-                        Spacer(Modifier.width(12.dp))
-                        Checkbox(checked = useSsh, onCheckedChange = { useSsh = it })
-                        Text("SSH-туннель", fontSize = 13.sp)
-                    }
-
-                    if (useSsh) {
-                        HorizontalDivider(color = IdeColors.Border)
-                        Text("Настройки SSH-туннеля", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IdeColors.Primary)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = sshHost,
-                                onValueChange = { sshHost = it },
-                                label = { Text("SSH Хост") },
-                                singleLine = true,
-                                modifier = Modifier.weight(2f)
-                            )
-                            OutlinedTextField(
-                                value = sshPort,
-                                onValueChange = { sshPort = it.filter { ch -> ch.isDigit() } },
-                                label = { Text("Порт") },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        OutlinedTextField(
-                            value = sshUsername,
-                            onValueChange = { sshUsername = it },
-                            label = { Text("SSH Пользователь") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = sshPassword,
-                            onValueChange = { sshPassword = it },
-                            label = { Text("SSH Пароль / Passphrase") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = sshPrivateKey,
-                            onValueChange = { sshPrivateKey = it },
-                            label = { Text("Приватный ключ PEM/OpenSSH (опционально)") },
-                            maxLines = 4,
-                            textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
                 }
+            }
 
-                testMessage?.let { msg ->
-                    val color = if (testSuccess) IdeColors.Success else IdeColors.Error
-                    Surface(
-                        color = color.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                    ) {
-                        Text(
-                            text = msg,
-                            color = color,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
+            testMessage?.let { msg ->
+                val color = if (testSuccess) IdeColors.Success else IdeColors.Error
+                Surface(
+                    color = color.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
                 ) {
-                    OutlinedButton(
-                        enabled = !testing,
-                        onClick = {
-                            if (type != DatabaseType.SQLITE && host.isBlank()) {
-                                testSuccess = false
-                                testMessage = "Укажите хост / IP сервера"
-                                return@OutlinedButton
-                            }
-                            testing = true
-                            testMessage = "Подключение к ${if (type == DatabaseType.SQLITE) filePath.substringAfterLast('/') else "$host:$port"}..."
-                            testSuccess = true
-                            viewModel.testConnection(buildConfig()) { res ->
-                                testing = false
-                                res.onSuccess { version ->
-                                    testSuccess = true
-                                    testMessage = "✓ Успешно: $version"
-                                }.onFailure { err ->
-                                    testSuccess = false
-                                    val msg = err.localizedMessage ?: "Ошибка подключения"
-                                    val cause = err.cause?.localizedMessage
-                                    val extra = if (!cause.isNullOrBlank() && cause != msg) "\nПричина: $cause" else ""
-                                    testMessage = "✕ ${err::class.java.simpleName}: $msg$extra"
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (testing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(str.testing)
-                        } else {
-                            Text(str.testConnection)
-                        }
-                    }
+                    Text(
+                        text = msg,
+                        color = color,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(10.dp)
+                    )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(buildConfig()) },
-                enabled = (type != DatabaseType.SQLITE || filePath.isNotBlank())
+
+            HyperButton(
+                enabled = !testing,
+                style = HyperButtonStyle.OUTLINED,
+                active = testing,
+                onClick = {
+                    if (type != DatabaseType.SQLITE && host.isBlank()) {
+                        testSuccess = false
+                        testMessage = "Укажите хост / IP сервера"
+                        return@HyperButton
+                    }
+                    testing = true
+                    testMessage = "Подключение к ${if (type == DatabaseType.SQLITE) filePath.substringAfterLast('/') else "$host:$port"}..."
+                    testSuccess = true
+                    viewModel.testConnection(buildConfig()) { res ->
+                        testing = false
+                        res.onSuccess { version ->
+                            testSuccess = true
+                            testMessage = "✓ Успешно: $version"
+                        }.onFailure { err ->
+                            testSuccess = false
+                            val msg = err.localizedMessage ?: "Ошибка подключения"
+                            val cause = err.cause?.localizedMessage
+                            val extra = if (!cause.isNullOrBlank() && cause != msg) "\nПричина: $cause" else ""
+                            testMessage = "✕ ${err::class.java.simpleName}: $msg$extra"
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Сохранить")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Отмена")
+                if (testing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(str.testing, fontSize = 12.sp)
+                } else {
+                    Text(str.testConnection, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
             }
         }
-    )
+
+        Spacer(Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+        ) {
+            HyperButton(
+                onClick = onDismiss,
+                style = HyperButtonStyle.TONAL
+            ) {
+                Text(str.cancel, fontSize = 12.sp)
+            }
+            HyperButton(
+                onClick = { onSave(buildConfig()) },
+                enabled = (type != DatabaseType.SQLITE || filePath.isNotBlank()),
+                style = HyperButtonStyle.FILLED
+            ) {
+                Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
 }

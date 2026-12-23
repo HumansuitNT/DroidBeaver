@@ -4,6 +4,9 @@ import android.graphics.Paint
 import android.text.TextPaint
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -63,7 +66,16 @@ import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.SqlHighlighter
+import com.droidbeaver.app.ui.components.HyperButton
+import com.droidbeaver.app.ui.components.HyperButtonStyle
+import com.droidbeaver.app.ui.components.HyperChip
+import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.HyperMorphDialog
+import com.droidbeaver.app.ui.components.HyperMorphSheet
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
+import com.droidbeaver.app.ui.components.hyperAnchor
+import com.droidbeaver.app.ui.components.hyperTactile
+import com.droidbeaver.app.ui.components.rememberHyperAnchor
 import com.droidbeaver.app.ui.theme.IdeColors
 import com.droidbeaver.app.ui.theme.LocalIdePalette
 import java.util.Locale
@@ -89,8 +101,8 @@ fun SqlEditorTab(
                 .background(IdeColors.Background),
             contentAlignment = Alignment.Center
         ) {
-            Button(onClick = { viewModel.addNewSqlTab() }) {
-                Text(str.openNewSqlTab)
+            HyperButton(onClick = { viewModel.addNewSqlTab() }) {
+                Text(str.openNewSqlTab, fontWeight = FontWeight.SemiBold)
             }
         }
         return
@@ -98,6 +110,14 @@ fun SqlEditorTab(
 
     var tfv by remember(sqlTab.id) { mutableStateOf(TextFieldValue(sqlTab.sqlText)) }
     var editorExpanded by remember(sqlTab.id) { mutableStateOf(false) }
+    val animatedEditorHeight by animateDpAsState(
+        targetValue = if (editorExpanded) 300.dp else 160.dp,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "sqlEditorHeight"
+    )
 
     LaunchedEffect(sqlTab.sqlText) {
         if (tfv.text != sqlTab.sqlText) {
@@ -121,6 +141,10 @@ fun SqlEditorTab(
     var deletingScript by remember { mutableStateOf<SavedScript?>(null) }
     var inspectingCell by remember { mutableStateOf<Pair<String, String?>?>(null) }
     val clipboard = LocalClipboardManager.current
+
+    val saveScriptAnchor = rememberHyperAnchor()
+    val savedScriptsAnchor = rememberHyperAnchor()
+    val historyAnchor = rememberHyperAnchor()
 
     val sqlDumpPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -159,93 +183,115 @@ fun SqlEditorTab(
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (sqlTab.isRunning) {
-                Button(
+                HyperButton(
                     onClick = { viewModel.cancelSql() },
-                    colors = ButtonDefaults.buttonColors(containerColor = IdeColors.Error),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    style = HyperButtonStyle.FILLED,
+                    active = true,
+                    accentColor = IdeColors.Error,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
                 ) {
                     Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(str.stop, fontSize = 12.sp)
+                    Text(str.stop, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             } else {
-                Button(
+                HyperButton(
                     onClick = { triggerRun(selectedText.ifEmpty { tfv.text }) },
                     enabled = tfv.text.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = IdeColors.Success),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    style = HyperButtonStyle.FILLED,
+                    accentColor = IdeColors.Success,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (selectedText.isNotEmpty()) str.runSelected else str.run, fontSize = 12.sp)
+                    Text(if (selectedText.isNotEmpty()) str.runSelected else str.run, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
                 if (selectedText.isEmpty()) {
-                    FilledTonalButton(
+                    HyperButton(
                         onClick = {
                             val stmt = viewModel.findStatementAtCursor(tfv.text, tfv.selection.start)
                             if (!stmt.isNullOrBlank()) triggerRun(stmt)
                         },
                         enabled = tfv.text.isNotBlank(),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        style = HyperButtonStyle.TONAL,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
                     ) {
                         Icon(Icons.Default.PlayCircleOutline, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(str.runAtCursor, fontSize = 11.sp)
+                        Text(str.runAtCursor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
 
-            IconButton(
+            HyperIconButton(
+                icon = if (editorExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (editorExpanded) str.collapseEditor else str.expandEditor,
                 onClick = { editorExpanded = !editorExpanded },
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(
-                    imageVector = if (editorExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (editorExpanded) str.collapseEditor else str.expandEditor,
-                    tint = IdeColors.OnSurface
-                )
-            }
-            IconButton(
+                active = editorExpanded,
+                size = 34.dp,
+                iconSize = 19.dp
+            )
+            HyperIconButton(
+                icon = Icons.Default.Speed,
+                contentDescription = "EXPLAIN",
                 onClick = { viewModel.explainSql(selectedText.ifEmpty { tfv.text }) },
                 enabled = !sqlTab.isRunning && tfv.text.isNotBlank(),
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(Icons.Default.Speed, contentDescription = "EXPLAIN", tint = IdeColors.Primary)
-            }
-            IconButton(
+                inactiveTint = IdeColors.Primary,
+                activeColor = IdeColors.Primary,
+                size = 34.dp,
+                iconSize = 18.dp
+            )
+            HyperIconButton(
+                icon = Icons.Default.AutoFixHigh,
+                contentDescription = "Format SQL",
                 onClick = { viewModel.beautifySql() },
                 enabled = tfv.text.isNotBlank(),
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(Icons.Default.AutoFixHigh, contentDescription = "Format SQL", tint = IdeColors.SqlFunction)
-            }
+                inactiveTint = IdeColors.SqlFunction,
+                activeColor = IdeColors.SqlFunction,
+                size = 34.dp,
+                iconSize = 18.dp
+            )
             if (!state.isReadOnly) {
-                IconButton(
+                HyperIconButton(
+                    icon = Icons.Default.FileUpload,
+                    contentDescription = "Import .sql",
                     onClick = { sqlDumpPicker.launch(arrayOf("*/*")) },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(Icons.Default.FileUpload, contentDescription = "Import .sql", tint = IdeColors.Warning)
-                }
+                    inactiveTint = IdeColors.Warning,
+                    activeColor = IdeColors.Warning,
+                    size = 34.dp,
+                    iconSize = 18.dp
+                )
             }
 
             val activeRes = sqlTab.activeResult
             if (activeRes != null && activeRes.isTabular && activeRes.columns.size >= 2 && activeRes.rows.isNotEmpty()) {
-                IconButton(
+                HyperIconButton(
+                    icon = Icons.Default.BarChart,
+                    contentDescription = str.chart,
                     onClick = { showChartDialog = true },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(Icons.Default.BarChart, contentDescription = str.chart, tint = IdeColors.Success)
-                }
+                    active = showChartDialog,
+                    activeColor = IdeColors.Success,
+                    inactiveTint = IdeColors.Success,
+                    size = 34.dp,
+                    iconSize = 18.dp
+                )
             }
 
             if (activeRes != null && activeRes.isTabular) {
                 Box {
-                    IconButton(onClick = { showExportMenu = true }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.FileDownload, contentDescription = "Export", tint = IdeColors.Primary)
-                    }
+                    HyperIconButton(
+                        icon = Icons.Default.FileDownload,
+                        contentDescription = "Export",
+                        onClick = { showExportMenu = true },
+                        active = showExportMenu,
+                        activeColor = IdeColors.Primary,
+                        inactiveTint = IdeColors.Primary,
+                        size = 34.dp,
+                        iconSize = 18.dp
+                    )
                     DropdownMenu(expanded = showExportMenu, onDismissRequest = { showExportMenu = false }) {
                         ExportFormat.entries.forEach { fmt ->
                             DropdownMenuItem(
@@ -260,28 +306,47 @@ fun SqlEditorTab(
                 }
             }
 
-            IconButton(
+            HyperIconButton(
+                icon = Icons.Default.BookmarkAdd,
+                contentDescription = str.saveSqlScriptTitle,
                 onClick = { showSaveScriptDialog = true },
                 enabled = tfv.text.isNotBlank(),
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(Icons.Default.BookmarkAdd, contentDescription = str.saveSqlScriptTitle, tint = IdeColors.Warning)
-            }
-            IconButton(onClick = { showSavedScripts = true }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Bookmark, contentDescription = str.savedScripts, tint = IdeColors.OnSurface)
-            }
-            IconButton(onClick = { showHistory = true }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.History, contentDescription = str.history, tint = IdeColors.OnSurface)
-            }
-            IconButton(
+                active = showSaveScriptDialog,
+                activeColor = IdeColors.Warning,
+                inactiveTint = IdeColors.Warning,
+                size = 34.dp,
+                iconSize = 18.dp,
+                modifier = Modifier.hyperAnchor(saveScriptAnchor)
+            )
+            HyperIconButton(
+                icon = Icons.Default.Bookmark,
+                contentDescription = str.savedScripts,
+                onClick = { showSavedScripts = true },
+                active = showSavedScripts,
+                size = 34.dp,
+                iconSize = 18.dp,
+                modifier = Modifier.hyperAnchor(savedScriptsAnchor)
+            )
+            HyperIconButton(
+                icon = Icons.Default.History,
+                contentDescription = str.history,
+                onClick = { showHistory = true },
+                active = showHistory,
+                size = 34.dp,
+                iconSize = 18.dp,
+                modifier = Modifier.hyperAnchor(historyAnchor)
+            )
+            HyperIconButton(
+                icon = Icons.Default.ClearAll,
+                contentDescription = str.clear,
                 onClick = {
                     tfv = TextFieldValue("")
                     viewModel.updateSqlText("")
                 },
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(Icons.Default.ClearAll, contentDescription = str.clear, tint = IdeColors.OnSurfaceMuted)
-            }
+                inactiveTint = IdeColors.OnSurfaceMuted,
+                size = 34.dp,
+                iconSize = 18.dp
+            )
         }
 
         // Cursor-aware Unicode Autocomplete bar
@@ -297,19 +362,21 @@ fun SqlEditorTab(
                 suggestions.forEach { suggestion ->
                     Surface(
                         color = IdeColors.Primary,
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.clickable {
-                            val start = tfv.selection.start.coerceIn(0, tfv.text.length)
-                            val end = tfv.selection.end.coerceIn(start, tfv.text.length)
-                            val prefix = tfv.text.substring(0, start)
-                            val suffix = tfv.text.substring(end)
-                            val token = SqlHighlighter.extractTrailingToken(prefix)
-                            val insertText = if (suggestion.endsWith("(")) suggestion else "$suggestion "
-                            val newBefore = prefix.dropLast(token.length) + insertText
-                            val updated = newBefore + suffix
-                            tfv = TextFieldValue(updated, TextRange(newBefore.length))
-                            viewModel.updateSqlText(updated)
-                        }
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .hyperTactile(pressedScale = 0.92f, maxTiltDeg = 7f)
+                            .clickable {
+                                val start = tfv.selection.start.coerceIn(0, tfv.text.length)
+                                val end = tfv.selection.end.coerceIn(start, tfv.text.length)
+                                val prefix = tfv.text.substring(0, start)
+                                val suffix = tfv.text.substring(end)
+                                val token = SqlHighlighter.extractTrailingToken(prefix)
+                                val insertText = if (suggestion.endsWith("(")) suggestion else "$suggestion "
+                                val newBefore = prefix.dropLast(token.length) + insertText
+                                val updated = newBefore + suffix
+                                tfv = TextFieldValue(updated, TextRange(newBefore.length))
+                                viewModel.updateSqlText(updated)
+                            }
                     ) {
                         Text(
                             text = suggestion,
@@ -336,9 +403,10 @@ fun SqlEditorTab(
             QUICK_SNIPPETS.forEach { snippet ->
                 Surface(
                     color = IdeColors.Surface,
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
-                        .border(1.dp, IdeColors.Border, RoundedCornerShape(6.dp))
+                        .hyperTactile(pressedScale = 0.92f, maxTiltDeg = 7f)
+                        .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
                         .clickable {
                             val selMin = tfv.selection.min.coerceIn(0, tfv.text.length)
                             val selMax = tfv.selection.max.coerceIn(selMin, tfv.text.length)
@@ -368,11 +436,11 @@ fun SqlEditorTab(
             }
         }
 
-        // SQL Code Editor pane
+        // SQL Code Editor pane with smooth spring height animation
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (editorExpanded) 300.dp else 160.dp)
+                .height(animatedEditorHeight)
                 .background(IdeColors.EditorBg)
                 .border(0.5.dp, IdeColors.Border)
                 .verticalScroll(rememberScrollState())
@@ -415,7 +483,7 @@ fun SqlEditorTab(
                     .fillMaxWidth()
                     .background(IdeColors.SurfaceVariant)
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 sqlTab.results.forEachIndexed { idx, res ->
@@ -424,10 +492,11 @@ fun SqlEditorTab(
                     } else {
                         res.rows.size.toString()
                     }
-                    FilterChip(
+                    HyperChip(
                         selected = idx == sqlTab.selectedResultIndex,
                         onClick = { viewModel.selectSqlResultTab(idx) },
-                        label = { Text("${res.title} ($countLabel)", fontSize = 11.sp) }
+                        label = "${res.title} ($countLabel)",
+                        fontSizeSp = 11f
                     )
                 }
             }
@@ -445,7 +514,7 @@ fun SqlEditorTab(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(10.dp)
-                        .border(1.dp, IdeColors.Error.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                        .border(1.dp, IdeColors.Error.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
                 ) {
                     Text(
                         text = "SQL Error:\n$err",
@@ -555,127 +624,148 @@ fun SqlEditorTab(
     // Smart Cell Inspector (JSON / HTML / Timestamp)
     inspectingCell?.let { (colName, cellVal) ->
         val smart = remember(cellVal) { DataImporter.smartPreview(cellVal) }
-        AlertDialog(
+        HyperMorphDialog(
+            visible = true,
             onDismissRequest = { inspectingCell = null },
-            containerColor = IdeColors.Surface,
-            title = {
-                val badge = smart.badge?.let { " [$it]" } ?: ""
-                Text("$colName$badge", fontFamily = FontFamily.Monospace, fontSize = 14.sp)
-            },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    smart.subtitleHint?.let {
-                        Text(it, color = IdeColors.Success, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                    Text(
-                        text = smart.formattedText ?: cellVal ?: "NULL",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = if (cellVal == null) IdeColors.NullText else IdeColors.OnSurface
-                    )
+            screenProtection = state.settings.screenProtection
+        ) {
+            val badge = smart.badge?.let { " [$it]" } ?: ""
+            Text("$colName$badge", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                smart.subtitleHint?.let {
+                    Text(it, color = IdeColors.Success, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
-            },
-            confirmButton = {
-                TextButton(
+                Text(
+                    text = smart.formattedText ?: cellVal ?: "NULL",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = if (cellVal == null) IdeColors.NullText else IdeColors.OnSurface
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { inspectingCell = null }, style = HyperButtonStyle.TONAL) {
+                    Text(str.close, fontSize = 12.sp)
+                }
+                HyperButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(smart.formattedText ?: cellVal ?: "NULL"))
                         inspectingCell = null
-                    }
-                ) { Text(str.copy) }
-            },
-            dismissButton = {
-                TextButton(onClick = { inspectingCell = null }) { Text(str.close) }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.copy, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
-    if (showSaveScriptDialog) {
-        var title by remember { mutableStateOf("") }
-        AlertDialog(
+    // Save Script Dialog morphing from Save Script icon
+    run {
+        var title by remember(showSaveScriptDialog) { mutableStateOf("") }
+        HyperMorphDialog(
+            visible = showSaveScriptDialog,
+            anchor = saveScriptAnchor,
             onDismissRequest = { showSaveScriptDialog = false },
-            containerColor = IdeColors.Surface,
-            title = { Text(str.saveSqlScriptTitle, fontWeight = FontWeight.Bold) },
-            text = {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text(str.scriptNameLabel) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
+            screenProtection = state.settings.screenProtection
+        ) {
+            Text(str.saveSqlScriptTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it },
+                label = { Text(str.scriptNameLabel) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { showSaveScriptDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     onClick = {
                         viewModel.saveScript(title, tfv.text)
                         showSaveScriptDialog = false
-                    }
-                ) { Text(str.save) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSaveScriptDialog = false }) { Text(str.cancel) }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
-    if (showSavedScripts) {
-        AlertDialog(
-            onDismissRequest = { showSavedScripts = false },
-            containerColor = IdeColors.Surface,
-            title = { Text("${str.savedScripts} (${state.savedScripts.size})", fontWeight = FontWeight.Bold) },
-            text = {
-                if (state.savedScripts.isEmpty()) {
-                    Text(str.noSavedScripts, color = IdeColors.OnSurfaceMuted)
-                } else {
-                    LazyColumn(
+    // Saved Scripts Half-Screen Expandable Morph Sheet
+    HyperMorphSheet(
+        visible = showSavedScripts,
+        onDismissRequest = { showSavedScripts = false },
+        title = "${str.savedScripts} (${state.savedScripts.size})",
+        anchor = savedScriptsAnchor,
+        heightFraction = 0.56f,
+        expandable = true,
+        screenProtection = state.settings.screenProtection
+    ) {
+        if (state.savedScripts.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(str.noSavedScripts, color = IdeColors.OnSurfaceMuted)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(state.savedScripts, key = { it.id }) { script ->
+                    Surface(
+                        color = IdeColors.Background,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 380.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(state.savedScripts, key = { it.id }) { script ->
-                            Surface(
-                                color = IdeColors.Background,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        viewModel.updateSqlText(script.sql)
-                                        showSavedScripts = false
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(script.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = IdeColors.OnSurface)
-                                        Text(
-                                            script.sql,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                            color = IdeColors.OnSurfaceMuted,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    IconButton(onClick = { deletingScript = script }) {
-                                        Icon(Icons.Default.Delete, contentDescription = str.delete, tint = IdeColors.Error)
-                                    }
-                                }
+                            .hyperTactile(pressedScale = 0.97f, maxTiltDeg = 4.5f)
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(12.dp))
+                            .clickable {
+                                viewModel.updateSqlText(script.sql)
+                                showSavedScripts = false
                             }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(script.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = IdeColors.OnSurface)
+                                Text(
+                                    script.sql,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = IdeColors.OnSurfaceMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            HyperIconButton(
+                                icon = Icons.Default.Delete,
+                                contentDescription = str.delete,
+                                onClick = { deletingScript = script },
+                                inactiveTint = IdeColors.Error,
+                                activeColor = IdeColors.Error,
+                                size = 32.dp,
+                                iconSize = 17.dp
+                            )
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSavedScripts = false }) { Text(str.close) }
             }
-        )
+        }
     }
 
     deletingScript?.let { script ->
@@ -691,59 +781,66 @@ fun SqlEditorTab(
         )
     }
 
-    if (showHistory) {
-        AlertDialog(
-            onDismissRequest = { showHistory = false },
-            containerColor = IdeColors.Surface,
-            title = { Text(str.history, fontWeight = FontWeight.Bold) },
-            text = {
-                val items = state.queryHistory
-                if (items.isEmpty()) {
-                    Text(str.historyEmpty, color = IdeColors.OnSurfaceMuted)
-                } else {
-                    LazyColumn(
+    // Query History Half-Screen Expandable Morph Sheet
+    HyperMorphSheet(
+        visible = showHistory,
+        onDismissRequest = { showHistory = false },
+        title = str.history,
+        anchor = historyAnchor,
+        heightFraction = 0.58f,
+        expandable = true,
+        screenProtection = state.settings.screenProtection
+    ) {
+        val items = state.queryHistory
+        if (items.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(str.historyEmpty, color = IdeColors.OnSurfaceMuted)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(items, key = { it.id }) { item ->
+                    Surface(
+                        color = IdeColors.Background,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 380.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(items, key = { it.id }) { item ->
-                            Surface(
-                                color = IdeColors.Background,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        viewModel.updateSqlText(item.sql)
-                                        showHistory = false
-                                    }
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(
-                                        text = item.sql,
-                                        color = IdeColors.OnSurface,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp,
-                                        maxLines = 3,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = "${item.summary} • ${item.executionTimeMs} ms",
-                                        color = if (item.success) IdeColors.Success else IdeColors.Error,
-                                        fontSize = 11.sp
-                                    )
-                                }
+                            .hyperTactile(pressedScale = 0.97f, maxTiltDeg = 4.5f)
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(12.dp))
+                            .clickable {
+                                viewModel.updateSqlText(item.sql)
+                                showHistory = false
                             }
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text(
+                                text = item.sql,
+                                color = IdeColors.OnSurface,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "${item.summary} • ${item.executionTimeMs} ms",
+                                color = if (item.success) IdeColors.Success else IdeColors.Error,
+                                fontSize = 11.sp
+                            )
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showHistory = false }) { Text(str.close) }
             }
-        )
+        }
     }
 }
 

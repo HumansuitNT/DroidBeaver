@@ -32,6 +32,9 @@ import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.components.HyperButton
+import com.droidbeaver.app.ui.components.HyperButtonStyle
+import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.theme.IdeColors
 import com.droidbeaver.app.ui.theme.LocalIdePalette
 
@@ -97,7 +100,8 @@ fun ErDiagramTab(
                 .fillMaxWidth()
                 .background(IdeColors.Surface)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
                 text = "${str.erDiagramPrefix}: ${state.erNodes.size} ${str.erTablesShort} • ${state.erRelations.size} ${str.erRelationsShort}",
@@ -105,18 +109,23 @@ fun ErDiagramTab(
                 fontSize = 13.sp,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(
+            HyperIconButton(
+                icon = Icons.Default.CenterFocusStrong,
+                contentDescription = str.erResetZoom,
                 onClick = {
                     scale = 0.9f
                     pan = Offset(40f, 40f)
                 },
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(Icons.Default.CenterFocusStrong, contentDescription = str.erResetZoom, tint = IdeColors.OnSurface)
-            }
-            IconButton(onClick = { viewModel.loadErDiagram() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Refresh, contentDescription = str.erRefresh, tint = IdeColors.OnSurface)
-            }
+                size = 34.dp,
+                iconSize = 18.dp
+            )
+            HyperIconButton(
+                icon = Icons.Default.Refresh,
+                contentDescription = str.erRefresh,
+                onClick = { viewModel.loadErDiagram() },
+                size = 34.dp,
+                iconSize = 18.dp
+            )
         }
 
         if (state.isLoadingEr) {
@@ -125,8 +134,11 @@ fun ErDiagramTab(
 
         if (state.erNodes.isEmpty() && !state.isLoadingEr) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Button(onClick = { viewModel.loadErDiagram() }) {
-                    Text(str.erBuildButton)
+                HyperButton(
+                    onClick = { viewModel.loadErDiagram() },
+                    style = HyperButtonStyle.FILLED
+                ) {
+                    Text(str.erBuildButton, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
                 }
             }
         } else {

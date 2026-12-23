@@ -24,6 +24,10 @@ import com.droidbeaver.app.model.ServerProcessInfo
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.components.HyperButton
+import com.droidbeaver.app.ui.components.HyperButtonStyle
+import com.droidbeaver.app.ui.components.HyperChip
+import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
 import kotlinx.coroutines.delay
@@ -57,10 +61,10 @@ fun ServerMonitorTab(
                 .fillMaxWidth()
                 .background(IdeColors.Surface)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Icon(Icons.Default.Memory, contentDescription = null, tint = IdeColors.Primary, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
             Text(
                 text = str.serverMonitorTitle,
                 color = IdeColors.OnSurface,
@@ -69,7 +73,7 @@ fun ServerMonitorTab(
                 modifier = Modifier.weight(1f)
             )
             // Live Auto-Refresh cycle chip (Off -> 5s -> 10s -> 30s)
-            FilterChip(
+            HyperChip(
                 selected = state.monitorAutoRefreshSec > 0,
                 onClick = {
                     val next = when (state.monitorAutoRefreshSec) {
@@ -80,16 +84,17 @@ fun ServerMonitorTab(
                     }
                     viewModel.setMonitorAutoRefresh(next)
                 },
-                label = {
-                    Text(
-                        if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s",
-                        fontSize = 10.sp
-                    )
-                }
+                label = if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s",
+                activeColor = IdeColors.Success,
+                fontSizeSp = 10.5f
             )
-            IconButton(onClick = { viewModel.loadServerMonitor() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Refresh, contentDescription = str.refresh, tint = IdeColors.OnSurface)
-            }
+            HyperIconButton(
+                icon = Icons.Default.Refresh,
+                contentDescription = str.refresh,
+                onClick = { viewModel.loadServerMonitor() },
+                size = 34.dp,
+                iconSize = 18.dp
+            )
         }
 
         if (state.isLoadingMonitor) {
@@ -99,8 +104,11 @@ fun ServerMonitorTab(
         val monitor = state.serverMonitor
         if (monitor == null && !state.isLoadingMonitor) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Button(onClick = { viewModel.loadServerMonitor() }) {
-                    Text(str.loadServerStatus)
+                HyperButton(
+                    onClick = { viewModel.loadServerMonitor() },
+                    style = HyperButtonStyle.FILLED
+                ) {
+                    Text(str.loadServerStatus, fontWeight = FontWeight.SemiBold)
                 }
             }
         } else if (monitor != null) {
@@ -112,10 +120,10 @@ fun ServerMonitorTab(
                 item {
                     Surface(
                         color = IdeColors.Surface,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(1.dp, IdeColors.Border, RoundedCornerShape(10.dp))
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(14.dp))
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(monitor.serverInfo, color = IdeColors.OnSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -149,10 +157,10 @@ fun ServerMonitorTab(
                     itemsIndexed(monitor.processes, key = { idx, proc -> "P_${idx}_${proc.id}" }) { _, proc ->
                         Surface(
                             color = IdeColors.Surface,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
+                                .border(1.dp, IdeColors.Border, RoundedCornerShape(12.dp))
                         ) {
                             Row(
                                 modifier = Modifier.padding(10.dp),
@@ -181,12 +189,15 @@ fun ServerMonitorTab(
                                     }
                                 }
                                 if (!state.isReadOnly && proc.id.isNotBlank()) {
-                                    FilledTonalIconButton(
+                                    HyperIconButton(
+                                        icon = Icons.Default.Close,
+                                        contentDescription = "KILL",
                                         onClick = { killCandidate = proc },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(Icons.Default.Close, contentDescription = "KILL", tint = IdeColors.Error, modifier = Modifier.size(16.dp))
-                                    }
+                                        active = true,
+                                        activeColor = IdeColors.Error,
+                                        size = 32.dp,
+                                        iconSize = 16.dp
+                                    )
                                 }
                             }
                         }

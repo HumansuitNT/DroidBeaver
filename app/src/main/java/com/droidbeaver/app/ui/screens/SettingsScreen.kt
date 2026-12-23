@@ -49,7 +49,15 @@ import com.droidbeaver.app.model.ThemeMode
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
-import com.droidbeaver.app.ui.components.SecureDialogWindow
+import com.droidbeaver.app.ui.components.HyperButton
+import com.droidbeaver.app.ui.components.HyperButtonStyle
+import com.droidbeaver.app.ui.components.HyperChip
+import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.HyperMorphDialog
+import com.droidbeaver.app.ui.components.HyperMorphSheet
+import com.droidbeaver.app.ui.components.hyperAnchor
+import com.droidbeaver.app.ui.components.hyperTactile
+import com.droidbeaver.app.ui.components.rememberHyperAnchor
 import com.droidbeaver.app.ui.theme.IdeColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -69,6 +77,10 @@ fun SettingsScreen(
     var showPinDialog by remember { mutableStateOf(false) }
     var showKnownHostsDialog by remember { mutableStateOf(false) }
 
+    val pinAnchor = rememberHyperAnchor()
+    val knownHostsAnchor = rememberHyperAnchor()
+    val exportBackupAnchor = rememberHyperAnchor()
+
     val backupPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -86,8 +98,13 @@ fun SettingsScreen(
                     titleContentColor = IdeColors.OnSurface
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = str.back)
+                    Box(modifier = Modifier.padding(start = 6.dp)) {
+                        HyperIconButton(
+                            icon = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = str.back,
+                            onClick = onClose,
+                            size = 36.dp
+                        )
                     }
                 },
                 title = {
@@ -116,10 +133,10 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     ThemeMode.entries.forEach { mode ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.themeMode == mode,
                             onClick = { viewModel.updateSettings { it.copy(themeMode = mode) } },
-                            label = { Text(if (isRu) mode.labelRu else mode.labelEn, fontSize = 11.sp) }
+                            label = if (isRu) mode.labelRu else mode.labelEn
                         )
                     }
                 }
@@ -131,7 +148,8 @@ fun SettingsScreen(
                         val swatchDesc = if (isRu) preset.labelRu else preset.labelEn
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(34.dp)
+                                .hyperTactile(pressedScale = 0.88f, maxTiltDeg = 10f, glowColor = Color(preset.hex))
                                 .semantics { contentDescription = swatchDesc }
                                 .clip(CircleShape)
                                 .background(Color(preset.hex))
@@ -148,10 +166,11 @@ fun SettingsScreen(
                 SettingLabel(if (isRu) "Язык интерфейса" else "Language")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppLanguage.entries.forEach { lang ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.language == lang,
                             onClick = { viewModel.updateSettings { it.copy(language = lang) } },
-                            label = { Text(lang.label, fontSize = 12.sp) }
+                            label = lang.label,
+                            fontSizeSp = 12f
                         )
                     }
                 }
@@ -162,10 +181,10 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(10, 11, 12, 14, 16).forEach { sp ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.tableFontSizeSp == sp,
                             onClick = { viewModel.updateSettings { it.copy(tableFontSizeSp = sp) } },
-                            label = { Text("${sp}sp", fontSize = 11.sp) }
+                            label = "${sp}sp"
                         )
                     }
                 }
@@ -176,10 +195,10 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(11, 12, 13, 15, 17).forEach { sp ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.sqlFontSizeSp == sp,
                             onClick = { viewModel.updateSettings { it.copy(sqlFontSizeSp = sp) } },
-                            label = { Text("${sp}sp", fontSize = 11.sp) }
+                            label = "${sp}sp"
                         )
                     }
                 }
@@ -190,10 +209,10 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     RowDensity.entries.forEach { d ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.rowDensity == d,
                             onClick = { viewModel.updateSettings { it.copy(rowDensity = d) } },
-                            label = { Text(if (isRu) d.labelRu else d.labelEn, fontSize = 11.sp) }
+                            label = if (isRu) d.labelRu else d.labelEn
                         )
                     }
                 }
@@ -214,10 +233,10 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(50, 100, 250, 500, 1000).forEach { sz ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.defaultPageSize == sz,
                             onClick = { viewModel.updateSettings { it.copy(defaultPageSize = sz) } },
-                            label = { Text("$sz", fontSize = 11.sp) }
+                            label = "$sz"
                         )
                     }
                 }
@@ -225,10 +244,10 @@ fun SettingsScreen(
                 SettingLabel(if (isRu) "Отображение NULL" else "NULL Display")
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("NULL" to "NULL", "∅" to "∅", "" to (if (isRu) "(пусто)" else "(empty)")).forEach { (valStr, label) ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.nullDisplayText == valStr,
                             onClick = { viewModel.updateSettings { it.copy(nullDisplayText = valStr) } },
-                            label = { Text(label, fontSize = 11.sp) }
+                            label = label
                         )
                     }
                 }
@@ -239,10 +258,10 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     DeleteConfirmMode.entries.forEach { mode ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.deleteConfirmMode == mode,
                             onClick = { viewModel.updateSettings { it.copy(deleteConfirmMode = mode) } },
-                            label = { Text(if (isRu) mode.labelRu else mode.labelEn, fontSize = 11.sp) }
+                            label = if (isRu) mode.labelRu else mode.labelEn
                         )
                     }
                 }
@@ -253,10 +272,10 @@ fun SettingsScreen(
                 SettingLabel(if (isRu) "Таймаут подключения: ${s.connectTimeoutSec} сек" else "Connect Timeout: ${s.connectTimeoutSec}s")
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(5, 10, 20, 30).forEach { sec ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.connectTimeoutSec == sec,
                             onClick = { viewModel.updateSettings { it.copy(connectTimeoutSec = sec) } },
-                            label = { Text("${sec}с", fontSize = 11.sp) }
+                            label = "${sec}с"
                         )
                     }
                 }
@@ -264,10 +283,10 @@ fun SettingsScreen(
                 SettingLabel(if (isRu) "Таймаут SQL-запроса: ${s.queryTimeoutSec} сек" else "Query Timeout: ${s.queryTimeoutSec}s")
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(15, 45, 90, 180).forEach { sec ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.queryTimeoutSec == sec,
                             onClick = { viewModel.updateSettings { it.copy(queryTimeoutSec = sec) } },
-                            label = { Text("${sec}с", fontSize = 11.sp) }
+                            label = "${sec}с"
                         )
                     }
                 }
@@ -275,10 +294,10 @@ fun SettingsScreen(
                 SettingLabel(if (isRu) "Макс. строк в результате SQL" else "SQL Max Rows")
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(500, 1000, 5000).forEach { maxR ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.sqlMaxRows == maxR,
                             onClick = { viewModel.updateSettings { it.copy(sqlMaxRows = maxR) } },
-                            label = { Text("$maxR", fontSize = 11.sp) }
+                            label = "$maxR"
                         )
                     }
                 }
@@ -296,17 +315,23 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     listOf(50, 100, 500).forEach { lim ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.historyLimit == lim,
                             onClick = { viewModel.updateSettings { it.copy(historyLimit = lim) } },
-                            label = { Text("$lim", fontSize = 11.sp) }
+                            label = "$lim"
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    TextButton(onClick = { viewModel.clearQueryHistory() }) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp), tint = IdeColors.Error)
+                    HyperButton(
+                        onClick = { viewModel.clearQueryHistory() },
+                        style = HyperButtonStyle.TONAL,
+                        accentColor = IdeColors.Error,
+                        active = true,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(str.clear, color = IdeColors.Error, fontSize = 12.sp)
+                        Text(str.clear, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -319,8 +344,15 @@ fun SettingsScreen(
                     checked = s.lockEnabled,
                     onCheckedChange = { v -> viewModel.updateSettings { it.copy(lockEnabled = v) } }
                 )
-                OutlinedButton(onClick = { showPinDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isRu) "Настроить резервный PIN-код" else "Configure Backup PIN", fontSize = 12.sp)
+                HyperButton(
+                    onClick = { showPinDialog = true },
+                    style = HyperButtonStyle.OUTLINED,
+                    active = s.pinCode.isNotEmpty(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .hyperAnchor(pinAnchor)
+                ) {
+                    Text(if (isRu) "Настроить резервный PIN-код" else "Configure Backup PIN", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
 
                 SwitchRow(
@@ -341,22 +373,26 @@ fun SettingsScreen(
                         300 to (if (isRu) "5 мин" else "5 min"),
                         -1 to (if (isRu) "Выкл" else "Off")
                     ).forEach { (sec, label) ->
-                        FilterChip(
+                        HyperChip(
                             selected = s.autoLockSeconds == sec,
                             onClick = { viewModel.updateSettings { it.copy(autoLockSeconds = sec) } },
-                            label = { Text(label, fontSize = 11.sp) }
+                            label = label
                         )
                     }
                 }
 
                 HorizontalDivider(color = IdeColors.Border)
-                OutlinedButton(
+                HyperButton(
                     onClick = { showKnownHostsDialog = true },
-                    modifier = Modifier.fillMaxWidth()
+                    style = HyperButtonStyle.OUTLINED,
+                    active = state.knownHosts.isNotEmpty(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .hyperAnchor(knownHostsAnchor)
                 ) {
                     Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("${str.knownSshHostsTitle} (${state.knownHosts.size})", fontSize = 12.sp)
+                    Text("${str.knownSshHostsTitle} (${state.knownHosts.size})", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
 
                 HorizontalDivider(color = IdeColors.Border)
@@ -366,16 +402,20 @@ fun SettingsScreen(
                     fontSize = 11.sp
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
+                    HyperButton(
                         onClick = { showExportBackupDialog = true },
-                        modifier = Modifier.weight(1f)
+                        style = HyperButtonStyle.OUTLINED,
+                        modifier = Modifier
+                            .weight(1f)
+                            .hyperAnchor(exportBackupAnchor)
                     ) {
                         Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(if (isRu) "Экспорт" else "Export", fontSize = 12.sp)
                     }
-                    OutlinedButton(
+                    HyperButton(
                         onClick = { backupPicker.launch(arrayOf("*/*")) },
+                        style = HyperButtonStyle.OUTLINED,
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -401,9 +441,10 @@ fun SettingsScreen(
                         onCheckedChange = { v -> viewModel.updateSettings { it.copy(autoCheckUpdates = v) } }
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
+                        HyperButton(
                             onClick = { viewModel.checkForUpdates(manual = true) },
                             enabled = !state.isCheckingUpdate,
+                            style = HyperButtonStyle.FILLED,
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -411,17 +452,19 @@ fun SettingsScreen(
                             Text(
                                 if (state.isCheckingUpdate) (if (isRu) "Проверка..." else "Checking...")
                                 else (if (isRu) "Проверить обновления" else "Check Updates"),
-                                fontSize = 12.sp
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
-                        OutlinedButton(
+                        HyperButton(
                             onClick = {
                                 runCatching {
                                     context.startActivity(
                                         Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/${AppUpdater.REPO_OWNER}/${AppUpdater.REPO_NAME}"))
                                     )
                                 }
-                            }
+                            },
+                            style = HyperButtonStyle.OUTLINED
                         ) {
                             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
@@ -437,7 +480,7 @@ fun SettingsScreen(
                         }
                         Surface(
                             color = color.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
@@ -470,8 +513,12 @@ fun SettingsScreen(
                     containerColor = IdeColors.SurfaceVariant,
                     contentColor = IdeColors.OnSurface,
                     action = {
-                        TextButton(onClick = { viewModel.clearBanner() }) {
-                            Text(str.ok, color = IdeColors.Primary)
+                        HyperButton(
+                            onClick = { viewModel.clearBanner() },
+                            style = HyperButtonStyle.TONAL,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(str.ok, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 ) {
@@ -481,181 +528,186 @@ fun SettingsScreen(
         }
     }
 
-    if (showKnownHostsDialog) {
-        AlertDialog(
-            onDismissRequest = { showKnownHostsDialog = false },
-            containerColor = IdeColors.Surface,
-            title = {
-                SecureDialogWindow(s.screenProtection)
-                Text("${str.knownSshHostsTitle} (${state.knownHosts.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            },
-            text = {
-                if (state.knownHosts.isEmpty()) {
-                    Text(str.noKnownSshHosts, color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
-                } else {
-                    Column(
+    // Known SSH Hosts Half-Screen Expandable Morph Sheet
+    HyperMorphSheet(
+        visible = showKnownHostsDialog,
+        onDismissRequest = { showKnownHostsDialog = false },
+        title = "${str.knownSshHostsTitle} (${state.knownHosts.size})",
+        anchor = knownHostsAnchor,
+        heightFraction = 0.56f,
+        expandable = true,
+        screenProtection = s.screenProtection
+    ) {
+        if (state.knownHosts.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(str.noKnownSshHosts, color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                state.knownHosts.forEach { entry ->
+                    Surface(
+                        color = IdeColors.Background,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 380.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .border(1.dp, IdeColors.Border, RoundedCornerShape(12.dp))
                     ) {
-                        state.knownHosts.forEach { entry ->
-                            Surface(
-                                color = IdeColors.Background,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "${entry.host}:${entry.port}",
-                                            color = IdeColors.OnSurface,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 12.sp
-                                        )
-                                        Text(
-                                            text = entry.keyType,
-                                            color = IdeColors.OnSurfaceMuted,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 10.sp
-                                        )
-                                        Text(
-                                            text = entry.fingerprint,
-                                            color = IdeColors.Primary,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 10.sp
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { viewModel.removeKnownHost(entry.host, entry.port) },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Delete,
-                                            contentDescription = str.removeKnownHost,
-                                            tint = IdeColors.Error,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${entry.host}:${entry.port}",
+                                    color = IdeColors.OnSurface,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = entry.keyType,
+                                    color = IdeColors.OnSurfaceMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp
+                                )
+                                Text(
+                                    text = entry.fingerprint,
+                                    color = IdeColors.Primary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp
+                                )
                             }
+                            HyperIconButton(
+                                icon = Icons.Default.Delete,
+                                contentDescription = str.removeKnownHost,
+                                onClick = { viewModel.removeKnownHost(entry.host, entry.port) },
+                                inactiveTint = IdeColors.Error,
+                                activeColor = IdeColors.Error,
+                                size = 32.dp,
+                                iconSize = 17.dp
+                            )
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showKnownHostsDialog = false }) { Text(str.close) }
             }
-        )
+        }
     }
 
-    if (showPinDialog) {
-        var pinDraft by remember { mutableStateOf(s.pinCode) }
-        AlertDialog(
+    // PIN Dialog morphing from Configure PIN button
+    run {
+        var pinDraft by remember(showPinDialog) { mutableStateOf(s.pinCode) }
+        HyperMorphDialog(
+            visible = showPinDialog,
+            anchor = pinAnchor,
             onDismissRequest = { showPinDialog = false },
-            containerColor = IdeColors.Surface,
-            title = {
-                SecureDialogWindow(s.screenProtection)
-                Text(if (isRu) "PIN-код приложения" else "App PIN Code", fontWeight = FontWeight.Bold)
-            },
-            text = {
-                OutlinedTextField(
-                    value = pinDraft,
-                    onValueChange = { pinDraft = it.filter { c -> c.isDigit() }.take(8) },
-                    label = { Text(if (isRu) "4–8 цифр" else "4-8 digits") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
+            screenProtection = s.screenProtection
+        ) {
+            Text(if (isRu) "PIN-код приложения" else "App PIN Code", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = pinDraft,
+                onValueChange = { pinDraft = it.filter { c -> c.isDigit() }.take(8) },
+                label = { Text(if (isRu) "4–8 цифр" else "4-8 digits") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { showPinDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     onClick = {
                         viewModel.updateAppLock(s.lockEnabled || pinDraft.isNotEmpty(), pinDraft)
                         showPinDialog = false
-                    }
-                ) { Text(str.save) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPinDialog = false }) { Text(str.cancel) }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
-    if (showExportBackupDialog) {
-        var masterPass by remember { mutableStateOf("") }
-        AlertDialog(
+    // Export Backup Dialog morphing from Export button
+    run {
+        var masterPass by remember(showExportBackupDialog) { mutableStateOf("") }
+        HyperMorphDialog(
+            visible = showExportBackupDialog,
+            anchor = exportBackupAnchor,
             onDismissRequest = { showExportBackupDialog = false },
-            containerColor = IdeColors.Surface,
-            title = {
-                SecureDialogWindow(s.screenProtection)
-                Text(if (isRu) "Мастер-пароль для бэкапа" else "Backup Master Password", fontWeight = FontWeight.Bold)
-            },
-            text = {
-                OutlinedTextField(
-                    value = masterPass,
-                    onValueChange = { masterPass = it },
-                    label = { Text(if (isRu) "Пароль (мин. 4 символа)" else "Password (min 4 chars)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
+            screenProtection = s.screenProtection
+        ) {
+            Text(if (isRu) "Мастер-пароль для бэкапа" else "Backup Master Password", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = masterPass,
+                onValueChange = { masterPass = it },
+                label = { Text(if (isRu) "Пароль (мин. 4 символа)" else "Password (min 4 chars)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { showExportBackupDialog = false }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     enabled = masterPass.length >= 4,
                     onClick = {
                         viewModel.exportEncryptedBackup(masterPass)
                         showExportBackupDialog = false
-                    }
-                ) { Text(if (isRu) "Экспортировать" else "Export") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showExportBackupDialog = false }) { Text(str.cancel) }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(if (isRu) "Экспортировать" else "Export", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 
     pendingImportBackupUri?.let { uri ->
-        var masterPass by remember { mutableStateOf("") }
-        AlertDialog(
+        var masterPass by remember(uri) { mutableStateOf("") }
+        HyperMorphDialog(
+            visible = true,
             onDismissRequest = { pendingImportBackupUri = null },
-            containerColor = IdeColors.Surface,
-            title = {
-                SecureDialogWindow(s.screenProtection)
-                Text(if (isRu) "Расшифровка бэкапа" else "Decrypt Backup", fontWeight = FontWeight.Bold)
-            },
-            text = {
-                OutlinedTextField(
-                    value = masterPass,
-                    onValueChange = { masterPass = it },
-                    label = { Text(if (isRu) "Введите мастер-пароль" else "Enter master password") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
+            screenProtection = s.screenProtection
+        ) {
+            Text(if (isRu) "Расшифровка бэкапа" else "Decrypt Backup", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = masterPass,
+                onValueChange = { masterPass = it },
+                label = { Text(if (isRu) "Введите мастер-пароль" else "Enter master password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { pendingImportBackupUri = null }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
                     enabled = masterPass.isNotEmpty(),
                     onClick = {
                         viewModel.importEncryptedBackup(uri, masterPass)
                         pendingImportBackupUri = null
-                    }
-                ) { Text(if (isRu) "Восстановить" else "Restore") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingImportBackupUri = null }) { Text(str.cancel) }
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) { Text(if (isRu) "Восстановить" else "Restore", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
-        )
+        }
     }
 }
 
@@ -663,10 +715,10 @@ fun SettingsScreen(
 private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
     Surface(
         color = IdeColors.Surface,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, IdeColors.Border, RoundedCornerShape(12.dp))
+            .border(1.dp, IdeColors.Border, RoundedCornerShape(16.dp))
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

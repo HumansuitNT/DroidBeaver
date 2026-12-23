@@ -9,8 +9,10 @@ import org.junit.Test
 class UndoSafetyTest {
 
     @Test
-    fun defaultTableUndoSafetyIsSafeForDeleteAndUpdate() {
+    fun defaultTableUndoSafetyIsEnabledWithNoWarnings() {
         val safety = TableUndoSafety()
+        assertTrue(safety.isUndoEnabled)
+        assertFalse(safety.hasWarnings)
         assertTrue(safety.hasPrimaryKey)
         assertFalse(safety.hasCascadeDeleteOrTriggers)
         assertFalse(safety.hasGeneratedOrAutoIncrement)
@@ -21,45 +23,53 @@ class UndoSafetyTest {
     }
 
     @Test
-    fun missingPrimaryKeyBlocksBothDeleteAndUpdateUndo() {
+    fun missingPrimaryKeyKeepsUndoEnabledWithInformationalWarning() {
         val safety = TableUndoSafety(
             hasPrimaryKey = false,
-            warnings = listOf("Отсутствует первичный ключ (PRIMARY KEY).")
+            warnings = listOf("Отсутствует первичный ключ (PRIMARY KEY)")
         )
+        assertTrue(safety.isUndoEnabled)
+        assertTrue(safety.hasWarnings)
         assertFalse(safety.isSafeForDeleteUndo)
         assertFalse(safety.isSafeForUpdateUndo)
         assertEquals(1, safety.warnings.size)
     }
 
     @Test
-    fun cascadeOrTriggersBlocksDeleteUndoOnly() {
+    fun cascadeOrTriggersKeepsUndoEnabledAndTracksCaveat() {
         val safety = TableUndoSafety(
             hasPrimaryKey = true,
             hasCascadeDeleteOrTriggers = true,
-            warnings = listOf("Таблица содержит триггеры — откат (Undo) может быть неполным.")
+            warnings = listOf("Таблица содержит триггеры — откат (Undo) может быть неполным")
         )
+        assertTrue(safety.isUndoEnabled)
+        assertTrue(safety.hasWarnings)
         assertFalse(safety.isSafeForDeleteUndo)
         assertTrue(safety.isSafeForUpdateUndo)
     }
 
     @Test
-    fun blobColumnsBlockBothDeleteAndUpdateUndo() {
+    fun blobColumnsKeepUndoEnabledAndTrackCaveat() {
         val safety = TableUndoSafety(
             hasPrimaryKey = true,
             hasBlobColumns = true,
-            warnings = listOf("Таблица содержит BLOB/бинарные колонки (не восстанавливаются при Undo).")
+            warnings = listOf("Таблица содержит BLOB/бинарные колонки (не восстанавливаются при Undo)")
         )
+        assertTrue(safety.isUndoEnabled)
+        assertTrue(safety.hasWarnings)
         assertFalse(safety.isSafeForDeleteUndo)
         assertFalse(safety.isSafeForUpdateUndo)
     }
 
     @Test
-    fun generatedOrIdentityColumnBlocksReverseInsertDeleteUndo() {
+    fun generatedOrIdentityColumnKeepsUndoEnabledAndTracksCaveat() {
         val safety = TableUndoSafety(
             hasPrimaryKey = true,
             hasGeneratedOrAutoIncrement = true,
-            warnings = listOf("Таблица содержит GENERATED / IDENTITY / AUTO_INCREMENT колонки.")
+            warnings = listOf("Таблица содержит GENERATED / IDENTITY / AUTO_INCREMENT колонки")
         )
+        assertTrue(safety.isUndoEnabled)
+        assertTrue(safety.hasWarnings)
         assertTrue(safety.hasGeneratedOrAutoIncrement)
         assertFalse(safety.isSafeForDeleteUndo)
         assertTrue(safety.isSafeForUpdateUndo)
@@ -67,7 +77,7 @@ class UndoSafetyTest {
     }
 
     @Test
-    fun combinedHazardsBlockUndoAndPreserveAllFlags() {
+    fun combinedHazardsKeepUndoEnabledAndPreserveAllFlags() {
         val safety = TableUndoSafety(
             hasPrimaryKey = false,
             hasCascadeDeleteOrTriggers = true,
@@ -75,6 +85,8 @@ class UndoSafetyTest {
             hasBlobColumns = true,
             warnings = listOf("no pk", "cascade", "generated", "blob")
         )
+        assertTrue(safety.isUndoEnabled)
+        assertTrue(safety.hasWarnings)
         assertFalse(safety.hasPrimaryKey)
         assertTrue(safety.hasCascadeDeleteOrTriggers)
         assertTrue(safety.hasGeneratedOrAutoIncrement)

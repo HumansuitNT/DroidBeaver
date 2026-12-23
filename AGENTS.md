@@ -63,13 +63,10 @@ CI workflow: `.github/workflows/auto-release.yml` builds `:app:assembleGithubRel
   - `splitSqlStatements` is a state-machine lexer supporting `'...'` (`''` and `\'`), `"..."`, `` `...` ``, `--`, `#`, `/* ... */`, PostgreSQL dollar quotes (`$$...$$`, `$tag$...$tag$`), and skipping trailing comment-only chunks.
   - `isWriteSql` and `SqlHighlighter.isDestructiveSql` strip comments and string literals first so `SELECT 'DROP TABLE x'` never false-positives.
   - `MainViewModel.executeSql` stops on the first statement error (`for` + `break`, never `return@forEachIndexed`) and runs per-tab `sqlJobs`.
-- **Undo Safety (`TableUndoSafety` in `DatabaseModels.kt`, `JdbcDatabaseSession`, `SqliteDatabaseSession`)**:
-  - Before enabling reverse-SQL Undo on a table, `getTableUndoSafety` inspects:
-    1. Primary key presence (`hasPrimaryKey`)
-    2. `ON DELETE CASCADE` incoming FKs or triggers (`hasCascadeDeleteOrTriggers`)
-    3. `GENERATED` / `IDENTITY` / `AUTO_INCREMENT` columns (`hasGeneratedOrAutoIncrement`)
-    4. `BLOB` / binary columns (`hasBlobColumns`)
-  - When unsafe, `TableDataTab` shows an explicit warning banner and disables unsafe reverse-SQL Undo in favor of DB transactions.
+- **Undo & Table Safety (`TableUndoSafety` in `DatabaseModels.kt`, `MainViewModel`, `JdbcDatabaseSession`, `SqliteDatabaseSession`)**:
+  - Undo is **always enabled** (`isUndoEnabled = true`) for all tables, including tables with `ON DELETE CASCADE`, triggers, or `GENERATED`/`AUTO_INCREMENT`/`IDENTITY` columns.
+  - On `DELETE` undo, `MainViewModel.undoAuditEntry` first tries full `insertRow` (preserving explicit PKs) and automatically falls back to excluding `isGenerated` / `isAutoIncrement` columns if rejected by the DB.
+  - `TableDataTab` surfaces any table caveats via a compact, unobtrusive expandable `ⓘ` info chip rather than blocking Undo.
 
 ## 6. Key File Map
 - `app/src/main/java/com/droidbeaver/app/MainActivity.kt` — Activity entry, `FLAG_SECURE`, edge-to-edge bar contrast, Keystore reset & Update dialogs.
@@ -77,5 +74,5 @@ CI workflow: `.github/workflows/auto-release.yml` builds `:app:assembleGithubRel
 - `app/src/main/java/com/droidbeaver/app/data/` — `SecureVault`, `ConnectionStorage`, `BackupManager`, `ConnectionUriParser`, `DataExporter`, `DataImporter`.
 - `app/src/github/.../AppUpdater.kt` & `app/src/play/.../AppUpdater.kt` — Flavor-specific updater / stub.
 - `app/src/main/java/com/droidbeaver/app/engine/` — `DatabaseSession`, `JdbcDatabaseSession`, `SqliteDatabaseSession`, `RedisDatabaseSession`, `SshTunnelManager`, `SessionFactory`, `DemoDatabaseSeeder`.
-- `app/src/main/java/com/droidbeaver/app/ui/` — `MainViewModel`, `L10n`, `SqlHighlighter`, `theme/Theme.kt`, `components/SecurityComponents.kt`, `components/TripleDeleteDialog.kt`, `screens/*.kt`.
+- `app/src/main/java/com/droidbeaver/app/ui/` — `MainViewModel`, `L10n`, `SqlHighlighter`, `theme/Theme.kt`, `components/HyperOsMotion.kt` (HyperOS 4 tactile 3D press-tilt, bounce & container morph dialogs/sheets), `components/SecurityComponents.kt`, `components/TripleDeleteDialog.kt`, `screens/*.kt`.
 - `app/src/test/java/com/droidbeaver/app/` — Unit tests (`SqlLexerAndImporterTest`, `SqlHighlighterTest`, `UriAndExporterTest`, `UndoSafetyTest`).

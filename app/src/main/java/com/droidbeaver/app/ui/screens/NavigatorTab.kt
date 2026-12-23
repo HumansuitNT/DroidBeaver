@@ -37,6 +37,9 @@ import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.TableSubTab
+import com.droidbeaver.app.ui.components.HyperChip
+import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.theme.IdeColors
 
 @Composable
@@ -58,8 +61,9 @@ fun NavigatorTab(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(IdeColors.Surface)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -68,29 +72,44 @@ fun NavigatorTab(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 state.schemas.forEach { schema ->
-                    FilterChip(
+                    HyperChip(
                         selected = schema == state.selectedSchema,
                         onClick = { viewModel.selectSchema(schema) },
-                        label = { Text(schema, fontSize = 12.sp, fontFamily = FontFamily.Monospace) }
+                        label = schema,
+                        fontSizeSp = 12f
                     )
                 }
             }
             if (state.tables.size >= 2) {
-                IconButton(onClick = { showDiffDialog = true }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.AutoMirrored.Filled.CompareArrows, contentDescription = "Schema Diff", tint = IdeColors.Primary)
-                }
+                HyperIconButton(
+                    icon = Icons.AutoMirrored.Filled.CompareArrows,
+                    contentDescription = "Schema Diff",
+                    onClick = { showDiffDialog = true },
+                    active = showDiffDialog,
+                    activeColor = IdeColors.Primary,
+                    inactiveTint = IdeColors.Primary,
+                    size = 34.dp,
+                    iconSize = 18.dp
+                )
             }
             if (!state.isReadOnly) {
-                FilledTonalIconButton(
+                HyperIconButton(
+                    icon = Icons.Default.Add,
+                    contentDescription = str.add,
                     onClick = { showCreateTableDialog = true },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = str.add, modifier = Modifier.size(18.dp))
-                }
+                    active = true,
+                    activeColor = IdeColors.Success,
+                    size = 34.dp,
+                    iconSize = 18.dp
+                )
             }
-            IconButton(onClick = { viewModel.loadSchemasAndTables() }) {
-                Icon(Icons.Default.Refresh, contentDescription = str.refresh, tint = IdeColors.OnSurface)
-            }
+            HyperIconButton(
+                icon = Icons.Default.Refresh,
+                contentDescription = str.refresh,
+                onClick = { viewModel.loadSchemasAndTables() },
+                size = 34.dp,
+                iconSize = 18.dp
+            )
         }
 
         // Search filter
@@ -489,15 +508,23 @@ private fun TableListCard(
     val borderColor = if (isSelected) IdeColors.Primary else IdeColors.Border
     Surface(
         color = IdeColors.Surface,
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .hyperTactile(
+                pressedScale = 0.97f,
+                maxTiltDeg = 5f,
+                maxShiftDp = 1.5.dp,
+                glowColor = if (table.type == TableType.VIEW) IdeColors.SqlFunction else IdeColors.Primary,
+                glowAlpha = 0.11f
+            )
+            .border(if (isSelected) 1.25.dp else 1.dp, borderColor, RoundedCornerShape(14.dp))
             .clickable(onClick = onOpenData)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
                 imageVector = if (table.type == TableType.VIEW) Icons.Default.Visibility else Icons.Default.TableChart,
@@ -505,7 +532,7 @@ private fun TableListCard(
                 tint = if (table.type == TableType.VIEW) IdeColors.SqlFunction else IdeColors.Primary,
                 modifier = Modifier.size(20.dp)
             )
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(4.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = table.name,
@@ -525,22 +552,23 @@ private fun TableListCard(
                 }
             }
 
-            IconButton(onClick = onOpenStructure, modifier = Modifier.size(34.dp)) {
-                Icon(
-                    Icons.Default.Info,
-                    contentDescription = "Структура",
-                    tint = IdeColors.OnSurfaceMuted,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-            IconButton(onClick = onOpenSql, modifier = Modifier.size(34.dp)) {
-                Icon(
-                    Icons.Default.Code,
-                    contentDescription = "SELECT в SQL",
-                    tint = IdeColors.Success,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
+            HyperIconButton(
+                icon = Icons.Default.Info,
+                contentDescription = "Структура",
+                onClick = onOpenStructure,
+                inactiveTint = IdeColors.OnSurfaceMuted,
+                size = 32.dp,
+                iconSize = 17.dp
+            )
+            HyperIconButton(
+                icon = Icons.Default.Code,
+                contentDescription = "SELECT в SQL",
+                onClick = onOpenSql,
+                active = true,
+                activeColor = IdeColors.Success,
+                size = 32.dp,
+                iconSize = 17.dp
+            )
         }
     }
 }

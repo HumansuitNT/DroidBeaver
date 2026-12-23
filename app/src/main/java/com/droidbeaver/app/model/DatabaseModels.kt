@@ -109,7 +109,9 @@ data class ColumnInfo(
     val nullable: Boolean,
     val isPrimaryKey: Boolean,
     val defaultValue: String? = null,
-    val foreignKeyRef: String? = null
+    val foreignKeyRef: String? = null,
+    val isAutoIncrement: Boolean = false,
+    val isGenerated: Boolean = false
 )
 
 data class IndexInfo(
@@ -206,6 +208,12 @@ data class TableUndoSafety(
     val hasBlobColumns: Boolean = false,
     val warnings: List<String> = emptyList()
 ) {
+    val hasWarnings: Boolean
+        get() = warnings.isNotEmpty()
+
+    val isUndoEnabled: Boolean
+        get() = true
+
     val isSafeForDeleteUndo: Boolean
         get() = hasPrimaryKey && !hasCascadeDeleteOrTriggers && !hasGeneratedOrAutoIncrement && !hasBlobColumns
 
