@@ -672,19 +672,15 @@ fun Modifier.hyperAnchor(anchor: HyperAnchorBounds): Modifier =
     }
 
 /**
- * Shared registry for full-screen morph transitions (DB cards -> Workspace, Settings button -> Settings).
+ * Kept for API compatibility with screen anchor call sites.
  */
 object HyperScreenMorph {
     var lastSourceBounds by mutableStateOf<Rect?>(null)
     var lastSourceColor by mutableStateOf<Color?>(null)
 }
 
-private fun lerpFloat(start: Float, end: Float, fraction: Float): Float =
-    start + (end - start) * fraction
-
 /**
- * Morphs a full-screen destination directly from [HyperScreenMorph.lastSourceBounds]'s exact
- * button/card rectangle into full screen with zero squishing or layout splitting.
+ * Lightweight GPU-only screen reveal wrapper (no layout re-measurement).
  */
 @Composable
 fun HyperScreenMorphReveal(
@@ -692,93 +688,18 @@ fun HyperScreenMorphReveal(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
-    val density = LocalDensity.current
-    val sourceRect = remember(transitionKey) { HyperScreenMorph.lastSourceBounds }
-    val sourceColor = remember(transitionKey) { HyperScreenMorph.lastSourceColor }
-    var rootBounds by remember { mutableStateOf<Rect?>(null) }
-    var entered by remember(transitionKey) { mutableStateOf(false) }
-
-    LaunchedEffect(transitionKey) {
-        entered = false
-        entered = true
-    }
-
-    val progress by animateFloatAsState(
-        targetValue = if (entered) 1f else 0f,
-        animationSpec = spring(
-            dampingRatio = 0.85f,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "screenMorphProgress"
-    )
-
-    val p = progress.coerceIn(0f, 1f)
-    val rb = rootBounds
-
     Box(
         modifier = modifier
             .fillMaxSize()
-            .onGloballyPositioned { coords ->
-                if (coords.isAttached) {
-                    val b = coords.boundsInWindow()
-                    if (b.width > 0f && b.height > 0f) rootBounds = b
-                }
-            }
+            .background(IdeColors.Background)
     ) {
-        if (sourceRect != null && rb != null && p < 0.995f) {
-            val curLeft = lerpFloat(sourceRect.left - rb.left, 0f, p)
-            val curTop = lerpFloat(sourceRect.top - rb.top, 0f, p)
-            val curW = lerpFloat(sourceRect.width, rb.width, p).coerceAtLeast(1f)
-            val curH = lerpFloat(sourceRect.height, rb.height, p).coerceAtLeast(1f)
-            val cornerDp = (18f * (1f - p)).coerceAtLeast(0f).dp
-            val contentAlpha = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
-            val scrimAlpha = (0.36f * p).coerceIn(0f, 0.36f)
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = scrimAlpha))
-            )
-
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(curLeft.roundToInt(), curTop.roundToInt()) }
-                    .size(
-                        width = with(density) { curW.toDp() },
-                        height = with(density) { curH.toDp() }
-                    )
-                    .clip(RoundedCornerShape(cornerDp))
-                    .background(IdeColors.Background)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = contentAlpha }
-                ) {
-                    content()
-                }
-                if (sourceColor != null && p < 0.35f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(sourceColor.copy(alpha = (1f - p / 0.35f).coerceIn(0f, 1f) * 0.45f))
-                    )
-                }
-            }
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(IdeColors.Background)
-            ) {
-                content()
-            }
-        }
+        content()
     }
 }
 
 /**
- * HyperOS 4 container-morph dialog that flows pixel-for-pixel out of [anchor]'s exact button rectangle.
+ * Silky 120fps GPU-only dialog animation:
+ * Opens with a clean spring scale + gentle lift + fade, and plays the exact reverse animation on close.
  */
 @Composable
 fun HyperMorphDialog(
@@ -798,7 +719,7 @@ fun HyperMorphDialog(
             animateIn = true
         } else if (renderDialog) {
             animateIn = false
-            delay(220L)
+            delay(180L)
             renderDialog = false
         }
     }
@@ -815,130 +736,86 @@ fun HyperMorphDialog(
         SecureDialogWindow(screenProtection)
 
         val density = LocalDensity.current
-        var rootBounds by remember { mutableStateOf<Rect?>(null) }
-        var targetBounds by remember { mutableStateOf<Rect?>(null) }
+        val liftPx = with(density) { 26.dp.toPx() }
         var entered by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { entered = true }
         val active = animateIn && entered
 
-        val progress by animateFloatAsState(
+        val scale by animateFloatAsState(
+            targetValue = if (active) 1f else 0.90f,
+            animationSpec = if (active) {
+                spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium)
+            } else {
+                tween(durationMillis = 170)
+            },
+            label = "dialogScale"
+        )
+        val offsetY by animateFloatAsState(
+            targetValue = if (active) 0f else liftPx,
+            animationSpec = if (active) {
+                spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium)
+            } else {
+                tween(durationMillis = 170)
+            },
+            label = "dialogLift"
+        )
+        val contentAlpha by animateFloatAsState(
             targetValue = if (active) 1f else 0f,
-            animationSpec = spring(
-                dampingRatio = 0.84f,
-                stiffness = Spring.StiffnessMediumLow
-            ),
-            label = "morphDialogProgress"
+            animationSpec = tween(durationMillis = if (active) 160 else 150),
+            label = "dialogAlpha"
         )
         val scrimAlpha by animateFloatAsState(
-            targetValue = if (active) 0.56f else 0f,
-            animationSpec = tween(durationMillis = if (active) 200 else 160),
-            label = "morphDialogScrim"
+            targetValue = if (active) 0.54f else 0f,
+            animationSpec = tween(durationMillis = if (active) 180 else 160),
+            label = "dialogScrim"
         )
-
-        val p = progress.coerceIn(0f, 1f)
-        val anchorRect = anchor?.boundsInRoot
-        val rb = rootBounds
-        val tb = targetBounds
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { coords ->
-                    if (coords.isAttached) {
-                        val b = coords.boundsInWindow()
-                        if (b.width > 0f && b.height > 0f) rootBounds = b
-                    }
-                }
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismissRequest
                 )
+                .systemBarsPadding()
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 20.dp),
+            contentAlignment = Alignment.Center
         ) {
-            // Invisible measurement slot to get exact centered dialog bounds
-            Box(
+            Surface(
+                color = IdeColors.Surface,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f)),
+                shadowElevation = 18.dp,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .systemBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = 16.dp, vertical = 20.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = maxWidth)
-                        .onGloballyPositioned { coords ->
-                            if (coords.isAttached) {
-                                val b = coords.boundsInWindow()
-                                if (b.width > 0f && b.height > 0f) targetBounds = b
-                            }
-                        }
-                        .graphicsLayer { alpha = if (anchorRect != null && rb != null && tb != null && p < 0.995f) 0f else if (anchorRect == null) p else 1f }
-                ) {
-                    Surface(
-                        color = IdeColors.Surface,
-                        shape = RoundedCornerShape(22.dp),
-                        border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f)),
-                        shadowElevation = 18.dp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {}
-                            )
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            content = content
-                        )
+                    .fillMaxWidth()
+                    .widthIn(max = maxWidth)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationY = offsetY
+                        alpha = contentAlpha
                     }
-                }
-            }
-
-            // Active morphing container interpolating exact pixel rect from anchor -> target
-            if (anchorRect != null && rb != null && tb != null && p < 0.995f) {
-                val curLeft = lerpFloat(anchorRect.left - rb.left, tb.left - rb.left, p)
-                val curTop = lerpFloat(anchorRect.top - rb.top, tb.top - rb.top, p)
-                val curW = lerpFloat(anchorRect.width, tb.width, p).coerceAtLeast(1f)
-                val curH = lerpFloat(anchorRect.height, tb.height, p).coerceAtLeast(1f)
-                val cornerDp = lerpFloat(14f, 22f, p).dp
-                val shellAlpha = (p / 0.12f).coerceIn(0f, 1f)
-                val innerAlpha = ((p - 0.18f) / 0.82f).coerceIn(0f, 1f)
-
-                Surface(
-                    color = IdeColors.Surface,
-                    shape = RoundedCornerShape(cornerDp),
-                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.85f * shellAlpha)),
-                    shadowElevation = (18f * p).dp,
-                    modifier = Modifier
-                        .offset { IntOffset(curLeft.roundToInt(), curTop.roundToInt()) }
-                        .size(
-                            width = with(density) { curW.toDp() },
-                            height = with(density) { curH.toDp() }
-                        )
-                        .graphicsLayer {
-                            alpha = shellAlpha
-                            shape = RoundedCornerShape(cornerDp)
-                            clip = true
-                        }
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(18.dp)
-                            .graphicsLayer { alpha = innerAlpha },
-                        content = content
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
                     )
-                }
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    content = content
+                )
             }
         }
     }
 }
 
 /**
- * HyperOS 4 expandable half-screen / full-screen morph sheet flowing pixel-for-pixel from [anchor]'s rectangle.
+ * Silky 120fps GPU-only bottom sheet animation:
+ * Slides smoothly up on open and reverses smoothly back down on close.
  */
 @Composable
 fun HyperMorphSheet(
@@ -963,7 +840,7 @@ fun HyperMorphSheet(
             animateIn = true
         } else if (renderSheet) {
             animateIn = false
-            delay(220L)
+            delay(200L)
             renderSheet = false
         }
     }
@@ -980,8 +857,7 @@ fun HyperMorphSheet(
         SecureDialogWindow(screenProtection)
 
         val density = LocalDensity.current
-        var rootBounds by remember { mutableStateOf<Rect?>(null) }
-        var targetBounds by remember { mutableStateOf<Rect?>(null) }
+        val slideDistancePx = with(density) { 420.dp.toPx() }
         var entered by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { entered = true }
         val active = animateIn && entered
@@ -990,189 +866,134 @@ fun HyperMorphSheet(
         val animatedHeightFraction by animateFloatAsState(
             targetValue = targetFraction,
             animationSpec = spring(
-                dampingRatio = 0.78f,
-                stiffness = Spring.StiffnessMediumLow
-            ),
-            label = "morphSheetHeight"
-        )
-        val progress by animateFloatAsState(
-            targetValue = if (active) 1f else 0f,
-            animationSpec = spring(
                 dampingRatio = 0.84f,
-                stiffness = Spring.StiffnessMediumLow
+                stiffness = Spring.StiffnessMedium
             ),
-            label = "morphSheetProgress"
+            label = "sheetHeight"
+        )
+        val slideY by animateFloatAsState(
+            targetValue = if (active) 0f else slideDistancePx,
+            animationSpec = if (active) {
+                spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMedium)
+            } else {
+                tween(durationMillis = 190)
+            },
+            label = "sheetSlideY"
+        )
+        val sheetAlpha by animateFloatAsState(
+            targetValue = if (active) 1f else 0f,
+            animationSpec = tween(durationMillis = if (active) 140 else 170),
+            label = "sheetAlpha"
         )
         val scrimAlpha by animateFloatAsState(
-            targetValue = if (active) 0.54f else 0f,
-            animationSpec = tween(durationMillis = if (active) 200 else 160),
-            label = "morphSheetScrim"
+            targetValue = if (active) 0.52f else 0f,
+            animationSpec = tween(durationMillis = if (active) 190 else 170),
+            label = "sheetScrim"
         )
-
-        val p = progress.coerceIn(0f, 1f)
-        val anchorRect = anchor?.boundsInRoot
-        val rb = rootBounds
-        val tb = targetBounds
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { coords ->
-                    if (coords.isAttached) {
-                        val b = coords.boundsInWindow()
-                        if (b.width > 0f && b.height > 0f) rootBounds = b
-                    }
-                }
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismissRequest
                 )
+                .statusBarsPadding(),
+            contentAlignment = Alignment.BottomCenter
         ) {
-            val isMorphing = anchorRect != null && rb != null && tb != null && p < 0.995f
-            val fallbackSlideY = if (anchorRect == null) (1f - p) * 260f else 0f
-
-            // Target bottom-sheet layout (also measures exact targetBounds)
-            Box(
+            Surface(
+                color = IdeColors.Surface,
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.75f)),
+                shadowElevation = 22.dp,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding(),
-                contentAlignment = Alignment.BottomCenter
+                    .fillMaxWidth()
+                    .fillMaxHeight(animatedHeightFraction)
+                    .graphicsLayer {
+                        translationY = slideY
+                        alpha = sheetAlpha
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
             ) {
-                Surface(
-                    color = IdeColors.Surface,
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.75f)),
-                    shadowElevation = 22.dp,
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .fillMaxHeight(animatedHeightFraction)
-                        .onGloballyPositioned { coords ->
-                            if (coords.isAttached) {
-                                val b = coords.boundsInWindow()
-                                if (b.width > 0f && b.height > 0f) targetBounds = b
-                            }
-                        }
-                        .graphicsLayer {
-                            translationY = fallbackSlideY
-                            alpha = if (isMorphing) 0f else if (anchorRect == null) p else 1f
-                        }
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {}
-                        )
+                        .fillMaxSize()
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    Column(
+                    Box(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .navigationBarsPadding()
-                            .imePadding()
-                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                            .fillMaxWidth()
+                            .clickable(
+                                enabled = expandable,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { expandedFull = !expandedFull }
+                            .padding(vertical = 4.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(
-                                    enabled = expandable,
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) { expandedFull = !expandedFull }
-                                .padding(vertical = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(42.dp)
-                                    .height(4.dp)
-                                    .clip(CircleShape)
-                                    .background(IdeColors.OnSurfaceMuted.copy(alpha = 0.45f))
-                            )
+                                .width(42.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(IdeColors.OnSurfaceMuted.copy(alpha = 0.45f))
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = title,
+                            color = IdeColors.OnSurface,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (headerExtra != null) {
+                            headerExtra()
                         }
-
-                        Spacer(Modifier.height(6.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = title,
-                                color = IdeColors.OnSurface,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (headerExtra != null) {
-                                headerExtra()
-                            }
-                            if (expandable) {
-                                HyperIconButton(
-                                    icon = if (expandedFull) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
-                                    contentDescription = null,
-                                    onClick = { expandedFull = !expandedFull },
-                                    active = expandedFull,
-                                    size = 32.dp,
-                                    iconSize = 18.dp
-                                )
-                            }
+                        if (expandable) {
                             HyperIconButton(
-                                icon = Icons.Default.Close,
+                                icon = if (expandedFull) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
                                 contentDescription = null,
-                                onClick = onDismissRequest,
+                                onClick = { expandedFull = !expandedFull },
+                                active = expandedFull,
                                 size = 32.dp,
                                 iconSize = 18.dp
                             )
                         }
-
-                        Spacer(Modifier.height(10.dp))
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f),
-                            content = content
+                        HyperIconButton(
+                            icon = Icons.Default.Close,
+                            contentDescription = null,
+                            onClick = onDismissRequest,
+                            size = 32.dp,
+                            iconSize = 18.dp
                         )
                     }
-                }
-            }
 
-            // Morphing shell expanding directly out of the tapped button's exact rectangle
-            if (isMorphing && anchorRect != null && rb != null && tb != null) {
-                val curLeft = lerpFloat(anchorRect.left - rb.left, tb.left - rb.left, p)
-                val curTop = lerpFloat(anchorRect.top - rb.top, tb.top - rb.top, p)
-                val curW = lerpFloat(anchorRect.width, tb.width, p).coerceAtLeast(1f)
-                val curH = lerpFloat(anchorRect.height, tb.height, p).coerceAtLeast(1f)
-                val sheetShape = RoundedCornerShape(
-                    topStart = lerpFloat(14f, 24f, p).dp,
-                    topEnd = lerpFloat(14f, 24f, p).dp,
-                    bottomStart = lerpFloat(14f, 0f, p).dp,
-                    bottomEnd = lerpFloat(14f, 0f, p).dp
-                )
-                val shellAlpha = (p / 0.12f).coerceIn(0f, 1f)
+                    Spacer(Modifier.height(10.dp))
 
-                Surface(
-                    color = IdeColors.Surface,
-                    shape = sheetShape,
-                    border = BorderStroke(1.dp, IdeColors.Border.copy(alpha = 0.75f * shellAlpha)),
-                    shadowElevation = (20f * p).dp,
-                    modifier = Modifier
-                        .offset { IntOffset(curLeft.roundToInt(), curTop.roundToInt()) }
-                        .size(
-                            width = with(density) { curW.toDp() },
-                            height = with(density) { curH.toDp() }
-                        )
-                        .graphicsLayer {
-                            alpha = shellAlpha
-                            shape = sheetShape
-                            clip = true
-                        }
-                ) {
-                    Box(modifier = Modifier.fillMaxSize())
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        content = content
+                    )
                 }
             }
         }

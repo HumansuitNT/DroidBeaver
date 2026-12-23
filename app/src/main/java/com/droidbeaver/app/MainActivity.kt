@@ -6,6 +6,16 @@ import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,7 +23,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import com.droidbeaver.app.ui.components.HyperScreenMorphReveal
 import com.droidbeaver.app.ui.components.hyperPointerTracker
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -84,30 +93,66 @@ class MainActivity : FragmentActivity() {
             ) {
                 val str = L10n
 
+                val screenRoute = when {
+                    state.isAppLocked -> 0
+                    state.showSettingsScreen -> 3
+                    state.activeConnection == null -> 1
+                    else -> 2
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .hyperPointerTracker()
                 ) {
-                    when {
-                        state.isAppLocked -> LockScreen(
-                            expectedPin = state.settings.pinCode,
-                            onUnlocked = { vm.unlockApp() }
-                        )
-                        state.showSettingsScreen -> HyperScreenMorphReveal(
-                            transitionKey = "settings"
-                        ) {
-                            SettingsScreen(
+                    AnimatedContent(
+                        targetState = screenRoute,
+                        transitionSpec = {
+                            val isForward = targetState > initialState
+                            if (isForward) {
+                                (fadeIn(tween(210, easing = FastOutSlowInEasing)) +
+                                    scaleIn(
+                                        initialScale = 0.94f,
+                                        animationSpec = tween(230, easing = FastOutSlowInEasing)
+                                    ) +
+                                    slideInVertically(tween(230, easing = FastOutSlowInEasing)) { it / 28 })
+                                    .togetherWith(
+                                        fadeOut(tween(150)) +
+                                            scaleOut(
+                                                targetScale = 0.97f,
+                                                animationSpec = tween(180, easing = FastOutSlowInEasing)
+                                            )
+                                    )
+                            } else {
+                                (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
+                                    scaleIn(
+                                        initialScale = 0.97f,
+                                        animationSpec = tween(210, easing = FastOutSlowInEasing)
+                                    ))
+                                    .togetherWith(
+                                        fadeOut(tween(170, easing = FastOutSlowInEasing)) +
+                                            scaleOut(
+                                                targetScale = 0.94f,
+                                                animationSpec = tween(200, easing = FastOutSlowInEasing)
+                                            ) +
+                                            slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { it / 28 }
+                                    )
+                            }
+                        },
+                        label = "rootScreenTransition"
+                    ) { route ->
+                        when (route) {
+                            0 -> LockScreen(
+                                expectedPin = state.settings.pinCode,
+                                onUnlocked = { vm.unlockApp() }
+                            )
+                            3 -> SettingsScreen(
                                 state = state,
                                 viewModel = vm,
                                 onClose = { vm.closeSettings() }
                             )
-                        }
-                        state.activeConnection == null -> ConnectionsScreen(state = state, viewModel = vm)
-                        else -> HyperScreenMorphReveal(
-                            transitionKey = state.activeConnection?.id
-                        ) {
-                            WorkspaceScreen(state = state, viewModel = vm)
+                            1 -> ConnectionsScreen(state = state, viewModel = vm)
+                            else -> WorkspaceScreen(state = state, viewModel = vm)
                         }
                     }
                 }
