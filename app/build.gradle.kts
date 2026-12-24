@@ -57,16 +57,18 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
             val releaseKs = file("droidbeaver-release.jks")
-            signingConfig = if (releaseKs.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            val isCi = System.getenv("CI")?.equals("true", ignoreCase = true) == true
+            signingConfig = when {
+                releaseKs.exists() -> signingConfigs.getByName("release")
+                isCi -> null // Fail closed in CI via taskGraph check below; never fall back to debug key
+                else -> signingConfigs.getByName("debug")
             }
         }
     }
@@ -95,7 +97,25 @@ android {
                 "META-INF/LICENSE.txt",
                 "META-INF/NOTICE",
                 "META-INF/NOTICE.txt",
-                "META-INF/services/java.sql.Driver"
+                "META-INF/services/java.sql.Driver",
+                "META-INF/versions/*/OSGI-INF/MANIFEST.MF",
+                "META-INF/versions/**/OSGI-INF/**"
+            )
+        }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val isCi = System.getenv("CI")?.equals("true", ignoreCase = true) == true
+    if (isCi && !file("droidbeaver-release.jks").exists()) {
+        val hasReleaseTask = allTasks.any { task ->
+            task.project == project &&
+                task.name.contains("Release", ignoreCase = true) &&
+                !task.name.contains("UnitTest", ignoreCase = true)
+        }
+        if (hasReleaseTask) {
+            throw org.gradle.api.GradleException(
+                "CI release build requires app/droidbeaver-release.jks; refusing to build unsigned or debug-signed release."
             )
         }
     }
@@ -117,12 +137,12 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     // JDBC drivers for PostgreSQL, MySQL/MariaDB (utf8mb4 + caching_sha2_password), and MS SQL Server
-    implementation("org.postgresql:postgresql:42.7.5")
-    implementation("org.mariadb.jdbc:mariadb-java-client:3.5.1")
+    implementation("org.postgresql:postgresql:42.7.15")
+    implementation("org.mariadb.jdbc:mariadb-java-client:3.5.11")
     implementation("net.sourceforge.jtds:jtds:1.3.1")
 
     // SSH Tunneling (pure Java, Android-compatible)
-    implementation("com.github.mwiede:jsch:0.2.26")
+    implementation("com.github.mwiede:jsch:2.28.9")
 
     // Biometric authentication (Fingerprint / FaceID)
     implementation("androidx.biometric:biometric:1.1.0")

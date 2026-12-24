@@ -20,7 +20,7 @@ data class SmartCellPreview(
 object DataImporter {
 
     private val WRITE_SQL_REGEX = Regex(
-        "\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|CALL|EXEC|EXECUTE|COPY|ATTACH|DETACH|PRAGMA|VACUUM|ANALYZE|DO|SET|LOAD|GRANT|REVOKE)\\b",
+        "\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|CALL|EXEC|EXECUTE|COPY|ATTACH|DETACH|PRAGMA|VACUUM|ANALYZE|DO|SET|LOAD|GRANT|REVOKE|RENAME|FLUSH|KILL|SHUTDOWN|OPTIMIZE|REPAIR|RESET|OUTFILE|DUMPFILE|REFRESH|REINDEX|CLUSTER|LOCK|COMMENT|DISCARD|DBCC|BACKUP|RESTORE|BULK|USE)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -29,17 +29,75 @@ object DataImporter {
         "INCR", "INCRBY", "INCRBYFLOAT", "DECR", "DECRBY",
         "DEL", "UNLINK", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST",
         "RENAME", "RENAMENX", "COPY", "MOVE", "RESTORE",
+        "GETDEL", "GETSET", "GETEX", "HGETDEL",
         "HSET", "HMSET", "HSETNX", "HDEL", "HINCRBY", "HINCRBYFLOAT",
-        "LPUSH", "RPUSH", "LPOP", "RPOP", "LSET", "LREM", "LTRIM", "LINSERT", "LMOVE", "RPOPLPUSH",
+        "LPUSH", "RPUSH", "LPOP", "RPOP", "BLPOP", "BRPOP", "LSET", "LREM", "LTRIM",
+        "LINSERT", "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP",
         "SADD", "SREM", "SPOP", "SMOVE", "SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE",
-        "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX",
+        "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "BZPOPMIN", "BZPOPMAX",
+        "ZMPOP", "BZMPOP", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZRANGESTORE",
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX",
-        "XADD", "XDEL", "XTRIM", "XGROUP", "XACK",
+        "XADD", "XDEL", "XTRIM", "XGROUP", "XACK", "XCLAIM", "XAUTOCLAIM",
         "FLUSHDB", "FLUSHALL", "SWAPDB", "CONFIG", "SHUTDOWN",
         "SAVE", "BGSAVE", "BGREWRITEAOF", "SLAVEOF", "REPLICAOF", "MIGRATE",
         "EVAL", "EVALSHA", "SCRIPT", "FUNCTION", "FCALL", "ACL", "CLIENT",
-        "PUBLISH", "GEOADD", "PFADD", "PFMERGE", "SETBIT", "BITOP", "BITFIELD"
+        "MULTI", "EXEC", "DEBUG", "MODULE", "FAILOVER",
+        "PUBLISH", "GEOADD", "GEOSEARCHSTORE", "PFADD", "PFMERGE", "SETBIT", "BITOP", "BITFIELD"
     )
+
+    private val HOST_LABEL_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?$")
+    private val IPV6_BODY_REGEX = Regex("^[0-9a-fA-F:.]{2,45}$")
+    private val VALID_SQL_COLUMN_TYPE_REGEX = Regex(
+        """^[A-Za-z][A-Za-z0-9_]*(?:\s+[A-Za-z][A-Za-z0-9_]*){0,4}(?:\(\s*(?:\d+(?:\s*,\s*\d+)?|MAX)\s*\))?(?:\s+(?:UNSIGNED|SIGNED|ZEROFILL|WITH\s+TIME\s+ZONE|WITHOUT\s+TIME\s+ZONE))?(?:\[\s*\])*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val FORBIDDEN_SQL_TYPE_TOKENS = setOf(
+        "SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE",
+        "UNION", "EXEC", "EXECUTE", "GRANT", "REVOKE", "FROM", "WHERE", "INTO",
+        "VALUES", "SET", "OR", "AND", "NOT", "NULL", "PRIMARY", "KEY", "FOREIGN",
+        "REFERENCES", "CHECK", "DEFAULT", "CONSTRAINT", "TABLE", "DATABASE", "SCHEMA"
+    )
+
+    fun isValidHost(host: String): Boolean {
+        val trimmed = host.trim()
+        if (trimmed.isEmpty() || trimmed.length > 253) return false
+        for (ch in trimmed) {
+            if (ch <= '\u0020' || ch == '\u007F' || ch.isWhitespace()) return false
+            if (ch in "?&;/\\@#'\"`%<>{}|^=,") return false
+        }
+        // Bracketed IPv6 literal e.g. [::1]
+        if (trimmed.startsWith("[") || trimmed.endsWith("]")) {
+            if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return false
+            val inner = trimmed.substring(1, trimmed.length - 1)
+            return inner.count { it == ':' } >= 2 && IPV6_BODY_REGEX.matches(inner)
+        }
+        // Unbracketed IPv6 literal (must contain at least two colons to reject host:port smuggling)
+        if (trimmed.contains(':')) {
+            return trimmed.count { it == ':' } >= 2 && IPV6_BODY_REGEX.matches(trimmed)
+        }
+        // IPv4 literal check
+        val labels = trimmed.split('.')
+        if (labels.size == 4 && labels.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
+            return labels.all { part ->
+                part.length <= 3 && (part.toIntOrNull()?.let { it in 0..255 } == true)
+            }
+        }
+        // Hostname / DNS labels
+        if (trimmed.startsWith('.') || trimmed.endsWith('.')) return false
+        return labels.all { it.isNotEmpty() && HOST_LABEL_REGEX.matches(it) }
+    }
+
+    fun isValidSqlColumnType(type: String): Boolean {
+        val trimmed = type.trim()
+        if (trimmed.isEmpty() || trimmed.length > 80) return false
+        if (trimmed.any { it == ';' || it == '\'' || it == '"' || it == '`' || it == '\\' || it == '\n' || it == '\r' || it == '\t' || it == '#' || it == '$' || it == '=' }) {
+            return false
+        }
+        if (trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains("*/")) return false
+        if (!VALID_SQL_COLUMN_TYPE_REGEX.matches(trimmed)) return false
+        val tokens = trimmed.split(Regex("[^A-Za-z0-9_]+")).filter { it.isNotEmpty() }
+        return tokens.none { it.uppercase(Locale.ROOT) in FORBIDDEN_SQL_TYPE_TOKENS }
+    }
 
     /**
      * Decodes raw text bytes with BOM detection (UTF-8, UTF-16LE, UTF-16BE) and

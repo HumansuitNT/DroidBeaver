@@ -143,8 +143,13 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
 
     fun loadHistory(): List<QueryHistoryItem> {
         val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+        val json = SecureVault.decrypt(raw)
+        if (!SecureVault.isEncrypted(raw) && json.isNotBlank()) {
+            runCatching { prefs.edit().putString(KEY_HISTORY, SecureVault.encrypt(json)).apply() }
+        }
         val out = mutableListOf<QueryHistoryItem>()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return out
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             out.add(
@@ -178,7 +183,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                 }
             )
         }
-        prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
+        prefs.edit().putString(KEY_HISTORY, SecureVault.encrypt(arr.toString())).apply()
         return updated
     }
 
@@ -188,8 +193,13 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
 
     fun loadSavedScripts(): List<SavedScript> {
         val raw = prefs.getString(KEY_SCRIPTS, null) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+        val json = SecureVault.decrypt(raw)
+        if (!SecureVault.isEncrypted(raw) && json.isNotBlank()) {
+            runCatching { prefs.edit().putString(KEY_SCRIPTS, SecureVault.encrypt(json)).apply() }
+        }
         val out = mutableListOf<SavedScript>()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return out
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             out.add(
@@ -216,7 +226,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                 }
             )
         }
-        prefs.edit().putString(KEY_SCRIPTS, arr.toString()).apply()
+        prefs.edit().putString(KEY_SCRIPTS, SecureVault.encrypt(arr.toString())).apply()
     }
 
     fun loadFilterPresets(): List<SavedFilterPreset> {
@@ -261,11 +271,110 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         prefs.edit().putString(KEY_FILTER_PRESETS, arr.toString()).apply()
     }
 
+    fun hasPin(): Boolean {
+        val stored = prefs.getString(KEY_PIN_CODE, "").orEmpty()
+        if (stored.isBlank()) return false
+        if (PinSecurityHelper.isPinHash(stored)) return true
+        val legacyPlain = SecureVault.decrypt(stored)
+        if (legacyPlain.isEmpty()) return false
+        val chars = legacyPlain.toCharArray()
+        try {
+            savePinHash(chars)
+        } finally {
+            chars.fill('\u0000')
+        }
+        return true
+    }
+
+    fun savePinHash(pin: CharArray) {
+        if (pin.isEmpty()) {
+            clearPin()
+            return
+        }
+        val hash = PinSecurityHelper.hashPin(pin)
+        prefs.edit().putString(KEY_PIN_CODE, hash).commit()
+        resetPinFailures()
+    }
+
+    fun clearPin() {
+        prefs.edit().remove(KEY_PIN_CODE).commit()
+        resetPinFailures()
+    }
+
+    fun verifyPin(pin: CharArray): Boolean {
+        val stored = prefs.getString(KEY_PIN_CODE, "").orEmpty()
+        if (stored.isBlank()) return false
+        if (PinSecurityHelper.isPinHash(stored)) {
+            return PinSecurityHelper.verifyPinHash(pin, stored)
+        }
+        val legacyPlain = SecureVault.decrypt(stored)
+        if (legacyPlain.isEmpty()) return false
+        val legacyChars = legacyPlain.toCharArray()
+        val migratedHash = try {
+            PinSecurityHelper.hashPin(legacyChars)
+        } finally {
+            legacyChars.fill('\u0000')
+        }
+        prefs.edit().putString(KEY_PIN_CODE, migratedHash).commit()
+        return PinSecurityHelper.verifyPinHash(pin, migratedHash)
+    }
+
+    fun getPinFailedAttempts(): Int = prefs.getInt(KEY_PIN_FAILED_ATTEMPTS, 0).coerceAtLeast(0)
+
+    fun getPinLockoutRemainingMs(nowElapsedMs: Long, nowWallMs: Long): Long {
+        val durationMs = prefs.getLong(KEY_PIN_LOCKOUT_DURATION_MS, 0L)
+        if (durationMs <= 0L) return 0L
+        val untilElapsed = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED, 0L)
+        val setElapsed = prefs.getLong(KEY_PIN_LOCKOUT_SET_ELAPSED, 0L)
+        val untilWall = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_WALL, 0L)
+
+        val wallRemaining = (untilWall - nowWallMs).coerceIn(0L, durationMs)
+        return if (nowElapsedMs >= setElapsed) {
+            val elapsedRemaining = (untilElapsed - nowElapsedMs).coerceIn(0L, durationMs)
+            maxOf(elapsedRemaining, wallRemaining)
+        } else {
+            // Monotonic clock reset across reboot; rely on bounded wall-clock deadline
+            wallRemaining
+        }
+    }
+
+    fun recordPinFailure(nowElapsedMs: Long, nowWallMs: Long): Long {
+        val attempts = getPinFailedAttempts() + 1
+        val lockoutMs = when {
+            attempts < 5 -> 0L
+            attempts <= 7 -> 30_000L
+            attempts <= 9 -> 5 * 60_000L
+            else -> 15 * 60_000L
+        }
+        val editor = prefs.edit().putInt(KEY_PIN_FAILED_ATTEMPTS, attempts)
+        if (lockoutMs > 0L) {
+            editor
+                .putLong(KEY_PIN_LOCKOUT_SET_ELAPSED, nowElapsedMs)
+                .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED, nowElapsedMs + lockoutMs)
+                .putLong(KEY_PIN_LOCKOUT_UNTIL_WALL, nowWallMs + lockoutMs)
+                .putLong(KEY_PIN_LOCKOUT_DURATION_MS, lockoutMs)
+        }
+        editor.commit()
+        return lockoutMs
+    }
+
+    fun resetPinFailures() {
+        prefs.edit()
+            .remove(KEY_PIN_FAILED_ATTEMPTS)
+            .remove(KEY_PIN_LOCKOUT_SET_ELAPSED)
+            .remove(KEY_PIN_LOCKOUT_UNTIL_ELAPSED)
+            .remove(KEY_PIN_LOCKOUT_UNTIL_WALL)
+            .remove(KEY_PIN_LOCKOUT_DURATION_MS)
+            .commit()
+    }
+
     fun loadSettings(): AppSettings {
         val legacyDark = prefs.getBoolean("settings_dark_theme", true)
         val themeMode = runCatching {
             ThemeMode.valueOf(prefs.getString(KEY_THEME_MODE, if (legacyDark) "DARK" else "LIGHT") ?: "DARK")
         }.getOrDefault(ThemeMode.DARK)
+
+        val pinPresent = hasPin()
 
         return AppSettings(
             themeMode = themeMode,
@@ -292,15 +401,16 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             sqlAutocomplete = prefs.getBoolean(KEY_SQL_AUTOCOMPLETE, true),
             historyLimit = prefs.getInt(KEY_HISTORY_LIMIT, 100).coerceIn(20, 500),
             lockEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, false),
-            pinCode = SecureVault.decrypt(prefs.getString(KEY_PIN_CODE, "") ?: ""),
+            pinCode = "",
             autoLockSeconds = prefs.getInt(KEY_AUTO_LOCK_SEC, 60),
             autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATES, true),
-            screenProtection = prefs.getBoolean(KEY_SCREEN_PROTECTION, false)
+            screenProtection = prefs.getBoolean(KEY_SCREEN_PROTECTION, false),
+            hasPin = pinPresent
         )
     }
 
     fun saveSettings(s: AppSettings) {
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_THEME_MODE, s.themeMode.name)
             .putString(KEY_ACCENT, s.accentPreset.name)
             .putString(KEY_LANGUAGE, s.language.name)
@@ -317,11 +427,24 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             .putBoolean(KEY_SQL_AUTOCOMPLETE, s.sqlAutocomplete)
             .putInt(KEY_HISTORY_LIMIT, s.historyLimit)
             .putBoolean(KEY_LOCK_ENABLED, s.lockEnabled)
-            .putString(KEY_PIN_CODE, SecureVault.encrypt(s.pinCode))
             .putInt(KEY_AUTO_LOCK_SEC, s.autoLockSeconds)
             .putBoolean(KEY_AUTO_UPDATES, s.autoCheckUpdates)
             .putBoolean(KEY_SCREEN_PROTECTION, s.screenProtection)
-            .apply()
+
+        if (s.pinCode.isNotEmpty()) {
+            val stored = if (PinSecurityHelper.isPinHash(s.pinCode)) {
+                s.pinCode
+            } else {
+                val chars = s.pinCode.toCharArray()
+                try {
+                    PinSecurityHelper.hashPin(chars)
+                } finally {
+                    chars.fill('\u0000')
+                }
+            }
+            editor.putString(KEY_PIN_CODE, stored)
+        }
+        editor.apply()
     }
 
     override fun getKnownHostFingerprint(host: String, port: Int): String? {
@@ -417,12 +540,22 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         if (!dbDir.exists()) dbDir.mkdirs()
 
         var displayName = "imported_${System.currentTimeMillis()}.db"
+        var reportedSize = -1L
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) {
-                val found = cursor.getString(idx)
-                if (!found.isNullOrBlank()) displayName = found
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (cursor.moveToFirst()) {
+                if (nameIdx >= 0) {
+                    val found = cursor.getString(nameIdx)
+                    if (!found.isNullOrBlank()) displayName = found
+                }
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    reportedSize = cursor.getLong(sizeIdx)
+                }
             }
+        }
+        if (reportedSize > MAX_SQLITE_IMPORT_BYTES) {
+            throw IllegalArgumentException("Файл SQLite превышает максимальный размер 250 МБ")
         }
 
         val safeName = File(displayName).name
@@ -438,16 +571,34 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         val tempFile = File(dbDir, ".${target.name}.${System.nanoTime()}.tmp")
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
-                tempFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: error("Не удалось открыть выбранный файл")
+                // Validate 16-byte SQLite 3 magic header BEFORE writing the rest of the file
+                val expectedHeader = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+                val header = ByteArray(16)
+                var headerRead = 0
+                while (headerRead < 16) {
+                    val r = input.read(header, headerRead, 16 - headerRead)
+                    if (r == -1) break
+                    headerRead += r
+                }
+                if (headerRead < 16 || !header.contentEquals(expectedHeader)) {
+                    throw IllegalArgumentException("Выбранный файл не является корректной базой данных SQLite 3")
+                }
 
-            // Validate 16-byte SQLite 3 magic header before publishing
-            val header = ByteArray(16)
-            val readCount = tempFile.inputStream().use { it.read(header) }
-            val expectedHeader = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
-            if (readCount < 16 || !header.contentEquals(expectedHeader)) {
-                throw IllegalArgumentException("Выбранный файл не является корректной базой данных SQLite 3")
-            }
+                tempFile.outputStream().use { output ->
+                    output.write(header, 0, headerRead)
+                    var totalBytes = headerRead.toLong()
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        totalBytes += read
+                        if (totalBytes > MAX_SQLITE_IMPORT_BYTES) {
+                            throw IllegalArgumentException("Файл SQLite превышает максимальный размер 250 МБ")
+                        }
+                        output.write(buf, 0, read)
+                    }
+                }
+            } ?: error("Не удалось открыть выбранный файл")
 
             if (!tempFile.renameTo(target)) {
                 tempFile.copyTo(target, overwrite = false)
@@ -461,6 +612,8 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
     }
 
     companion object {
+        private const val MAX_SQLITE_IMPORT_BYTES = 250L * 1024L * 1024L
+
         private const val KEY_INITIALIZED = "initialized_demo"
         private const val KEY_CONNECTIONS = "connections_json"
         private const val KEY_HISTORY = "history_json"
@@ -484,6 +637,11 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         private const val KEY_HISTORY_LIMIT = "settings_history_limit"
         private const val KEY_LOCK_ENABLED = "settings_lock_enabled"
         private const val KEY_PIN_CODE = "settings_pin_code"
+        private const val KEY_PIN_FAILED_ATTEMPTS = "pin_failed_attempts"
+        private const val KEY_PIN_LOCKOUT_SET_ELAPSED = "pin_lockout_set_elapsed"
+        private const val KEY_PIN_LOCKOUT_UNTIL_ELAPSED = "pin_lockout_until_elapsed"
+        private const val KEY_PIN_LOCKOUT_UNTIL_WALL = "pin_lockout_until_wall"
+        private const val KEY_PIN_LOCKOUT_DURATION_MS = "pin_lockout_duration_ms"
         private const val KEY_AUTO_LOCK_SEC = "settings_auto_lock_sec"
         private const val KEY_AUTO_UPDATES = "settings_auto_updates"
         private const val KEY_SCREEN_PROTECTION = "settings_screen_protection"

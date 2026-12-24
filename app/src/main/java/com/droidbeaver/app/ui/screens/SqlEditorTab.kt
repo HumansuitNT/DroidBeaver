@@ -48,7 +48,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -141,7 +141,7 @@ fun SqlEditorTab(
     var pendingDestructiveSql by remember { mutableStateOf<String?>(null) }
     var deletingScript by remember { mutableStateOf<SavedScript?>(null) }
     var inspectingCell by remember { mutableStateOf<Pair<String, String?>?>(null) }
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
 
     val saveScriptAnchor = rememberHyperAnchor()
     val savedScriptsAnchor = rememberHyperAnchor()
@@ -164,7 +164,7 @@ fun SqlEditorTab(
 
     fun triggerRun(query: String) {
         if (query.isBlank()) return
-        if (SqlHighlighter.isDestructiveSql(query)) {
+        if (SqlHighlighter.isDestructiveSql(query, state.activeConnection?.type)) {
             pendingDestructiveSql = query
         } else {
             viewModel.executeSql(query)
@@ -677,7 +677,12 @@ fun SqlEditorTab(
                 }
                 HyperButton(
                     onClick = {
-                        clipboard.setText(AnnotatedString(smart.formattedText ?: cellVal ?: "NULL"))
+                        com.droidbeaver.app.ui.copyToClipboard(
+                            context = context,
+                            label = "SQL Cell",
+                            text = smart.formattedText ?: cellVal ?: "NULL",
+                            sensitive = state.settings.screenProtection || state.settings.lockEnabled
+                        )
                         inspectingCell = null
                     },
                     style = HyperButtonStyle.FILLED

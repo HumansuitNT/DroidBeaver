@@ -2,6 +2,7 @@ package com.droidbeaver.app.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,7 +13,10 @@ import com.droidbeaver.app.data.ConnectionStorage
 import com.droidbeaver.app.data.DataExporter
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.data.ExportFormat
+import com.droidbeaver.app.data.PinSecurityHelper
 import com.droidbeaver.app.data.SecureVault
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import com.droidbeaver.app.engine.DatabaseSession
 import com.droidbeaver.app.engine.DemoDatabaseSeeder
 import com.droidbeaver.app.engine.RedisDatabaseSession
@@ -127,6 +131,8 @@ data class AppUiState(
     val settings: AppSettings = AppSettings(),
     val showSettingsScreen: Boolean = false,
     val isAppLocked: Boolean = false,
+    val pinFailedAttempts: Int = 0,
+    val pinLockoutRemainingSec: Int = 0,
     val vaultKeyResetWarning: Boolean = false,
     val availableUpdate: AppUpdateInfo? = null,
     val updateDownloadProgress: Int? = null,
@@ -207,6 +213,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshSavedData()
+        viewModelScope.launch(Dispatchers.IO) {
+            DataExporter.cleanupStaleCacheFiles(getApplication())
+        }
         if (BuildConfig.SELF_UPDATE_ENABLED && _uiState.value.settings.autoCheckUpdates) {
             checkForUpdates(manual = false)
         }
@@ -214,18 +223,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun isRu(): Boolean = _uiState.value.settings.language == AppLanguage.RU
 
+    private fun remainingMsToSec(ms: Long): Int =
+        if (ms <= 0L) 0 else ((ms + 999L) / 1000L).toInt()
+
     private fun refreshSavedData() {
-        var loadedSettings = storage.loadSettings()
+        val loadedSettings = storage.loadSettings()
         val loadedConns = storage.loadConnections()
         val loadedHosts = storage.getAllKnownHosts()
-        if (SecureVault.keyResetDetected && loadedSettings.lockEnabled && loadedSettings.pinCode.isBlank()) {
-            loadedSettings = loadedSettings.copy(lockEnabled = false)
-            storage.saveSettings(loadedSettings)
-        }
+        val failedAttempts = storage.getPinFailedAttempts()
+        val lockoutRemainingSec = remainingMsToSec(
+            storage.getPinLockoutRemainingMs(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        )
         _uiState.update {
             it.copy(
                 settings = loadedSettings,
                 isAppLocked = loadedSettings.lockEnabled,
+                pinFailedAttempts = failedAttempts,
+                pinLockoutRemainingSec = lockoutRemainingSec,
                 vaultKeyResetWarning = SecureVault.keyResetDetected,
                 connections = loadedConns,
                 knownHosts = loadedHosts,
@@ -252,18 +266,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppBackgrounded() {
-        backgroundTimestamp = System.currentTimeMillis()
+        if (!_uiState.value.isAppLocked && backgroundTimestamp == 0L) {
+            backgroundTimestamp = SystemClock.elapsedRealtime()
+        }
     }
 
-    fun onAppResumed() {
+    fun onAppForegrounded() {
         val s = _uiState.value.settings
         if (s.lockEnabled && s.autoLockSeconds >= 0 && backgroundTimestamp > 0L) {
-            val elapsedSec = (System.currentTimeMillis() - backgroundTimestamp) / 1000L
-            if (elapsedSec >= s.autoLockSeconds) {
-                _uiState.update { it.copy(isAppLocked = true) }
+            val elapsedMs = SystemClock.elapsedRealtime() - backgroundTimestamp
+            if (elapsedMs < 0L || elapsedMs / 1000L >= s.autoLockSeconds) {
+                val lockoutRemainingSec = remainingMsToSec(
+                    storage.getPinLockoutRemainingMs(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+                )
+                _uiState.update {
+                    it.copy(
+                        isAppLocked = true,
+                        pinFailedAttempts = storage.getPinFailedAttempts(),
+                        pinLockoutRemainingSec = lockoutRemainingSec
+                    )
+                }
             }
         }
         backgroundTimestamp = 0L
+    }
+
+    fun onAppResumed() {
+        onAppForegrounded()
     }
 
     fun openSettings() {
@@ -275,7 +304,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_uiState.value.settings)
+        val next = transform(_uiState.value.settings).copy(pinCode = "")
         storage.saveSettings(next)
         session?.applyRuntimeSettings(next.connectTimeoutSec, next.queryTimeoutSec, next.sqlMaxRows)
         _uiState.update { it.copy(settings = next) }
@@ -300,20 +329,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res.isSuccess) {
                 showBanner(if (isRu()) "Зашифрованный бэкап готов к сохранению" else "Encrypted backup ready to share")
             } else {
-                showBanner(if (isRu()) "Ошибка бэкапа: ${res.exceptionOrNull()?.localizedMessage}" else "Backup error: ${res.exceptionOrNull()?.localizedMessage}")
+                val errMsg = PinSecurityHelper.redactSecrets(res.exceptionOrNull()?.localizedMessage.orEmpty())
+                showBanner(if (isRu()) "Ошибка бэкапа: $errMsg" else "Backup error: $errMsg")
             }
         }
     }
 
     fun importEncryptedBackup(uri: Uri, masterPassword: String) {
         viewModelScope.launch {
-            val contentRes = withContext(Dispatchers.IO) { readUriTextWithName(uri) }
+            val contentRes = withContext(Dispatchers.IO) {
+                readUriTextWithName(uri, maxBytes = 10L * 1024L * 1024L)
+            }
             if (contentRes.isFailure) {
-                showBanner(if (isRu()) "Не удалось прочитать файл бэкапа" else "Failed to read backup file")
+                val errMsg = PinSecurityHelper.redactSecrets(contentRes.exceptionOrNull()?.localizedMessage.orEmpty())
+                showBanner(
+                    if (isRu()) "Не удалось прочитать файл бэкапа${if (errMsg.isNotBlank()) ": $errMsg" else ""}"
+                    else "Failed to read backup file${if (errMsg.isNotBlank()) ": $errMsg" else ""}"
+                )
                 return@launch
             }
             val dec = withContext(Dispatchers.Default) {
-                BackupManager.decryptBackup(contentRes.getOrThrow().second, masterPassword)
+                BackupManager.decryptBackup(contentRes.getOrThrow().second, masterPassword, getApplication())
             }
             dec.onSuccess { (conns, scripts) ->
                 val summary = BackupManager.mergeBackup(
@@ -338,9 +374,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 showBanner(bannerMsg)
             }.onFailure { err ->
+                val errMsg = PinSecurityHelper.redactSecrets(err.localizedMessage.orEmpty())
                 showBanner(
-                    if (isRu()) "Неверный мастер-пароль или файл: ${err.localizedMessage}"
-                    else "Invalid master password or file: ${err.localizedMessage}"
+                    if (isRu()) "Неверный мастер-пароль или файл: $errMsg"
+                    else "Invalid master password or file: $errMsg"
                 )
             }
         }
@@ -420,15 +457,166 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unlockApp() {
+        backgroundTimestamp = 0L
         _uiState.update { it.copy(isAppLocked = false) }
     }
 
-    fun updateAppLock(enabled: Boolean, pin: String) {
-        updateSettings { it.copy(lockEnabled = enabled, pinCode = pin) }
+    fun verifyPinAttempt(pin: CharArray): Boolean {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        val remainingMs = storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
+        if (remainingMs > 0L) {
+            _uiState.update {
+                it.copy(
+                    pinFailedAttempts = storage.getPinFailedAttempts(),
+                    pinLockoutRemainingSec = remainingMsToSec(remainingMs)
+                )
+            }
+            return false
+        }
+        val ok = storage.verifyPin(pin)
+        if (ok) {
+            storage.resetPinFailures()
+            backgroundTimestamp = 0L
+            _uiState.update {
+                it.copy(
+                    isAppLocked = false,
+                    pinFailedAttempts = 0,
+                    pinLockoutRemainingSec = 0
+                )
+            }
+            return true
+        } else {
+            val lockoutMs = storage.recordPinFailure(nowElapsed, nowWall)
+            val effectiveRemainingMs = maxOf(
+                lockoutMs,
+                storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
+            )
+            _uiState.update {
+                it.copy(
+                    pinFailedAttempts = storage.getPinFailedAttempts(),
+                    pinLockoutRemainingSec = remainingMsToSec(effectiveRemainingMs)
+                )
+            }
+            return false
+        }
+    }
+
+    fun refreshPinLockoutRemaining() {
+        val remainingMs = storage.getPinLockoutRemainingMs(
+            SystemClock.elapsedRealtime(),
+            System.currentTimeMillis()
+        )
+        _uiState.update {
+            it.copy(
+                pinFailedAttempts = storage.getPinFailedAttempts(),
+                pinLockoutRemainingSec = remainingMsToSec(remainingMs)
+            )
+        }
+    }
+
+    fun updatePinSecure(
+        currentPin: CharArray?,
+        newPin: CharArray?,
+        enableLock: Boolean? = null
+    ): Result<Unit> {
+        val hasExistingPin = storage.hasPin()
+        val requiresCurrentAuth = hasExistingPin && (newPin != null || enableLock == false)
+        if (requiresCurrentAuth) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val nowWall = System.currentTimeMillis()
+            val remainingMs = storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
+            if (remainingMs > 0L) {
+                val sec = remainingMsToSec(remainingMs)
+                _uiState.update {
+                    it.copy(
+                        pinFailedAttempts = storage.getPinFailedAttempts(),
+                        pinLockoutRemainingSec = sec
+                    )
+                }
+                return Result.failure(
+                    SecurityException(
+                        if (isRu()) "Слишком много попыток. Подождите ${sec}с"
+                        else "Too many attempts. Wait ${sec}s"
+                    )
+                )
+            }
+            if (currentPin == null || currentPin.isEmpty() || !storage.verifyPin(currentPin)) {
+                val lockoutMs = storage.recordPinFailure(nowElapsed, nowWall)
+                val effectiveRemainingMs = maxOf(
+                    lockoutMs,
+                    storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
+                )
+                _uiState.update {
+                    it.copy(
+                        pinFailedAttempts = storage.getPinFailedAttempts(),
+                        pinLockoutRemainingSec = remainingMsToSec(effectiveRemainingMs)
+                    )
+                }
+                return Result.failure(
+                    SecurityException(if (isRu()) "Неверный текущий PIN-код" else "Invalid current PIN")
+                )
+            }
+            storage.resetPinFailures()
+        }
+
+        if (newPin != null) {
+            if (newPin.isEmpty()) {
+                storage.clearPin()
+            } else {
+                if (newPin.size !in 6..8 || !newPin.all { it.isDigit() }) {
+                    return Result.failure(
+                        IllegalArgumentException(
+                            if (isRu()) "PIN-код должен содержать от 6 до 8 цифр"
+                            else "PIN must be 6 to 8 digits"
+                        )
+                    )
+                }
+                storage.savePinHash(newPin)
+            }
+        }
+
+        val updatedHasPin = storage.hasPin()
+        val targetLockEnabled = enableLock ?: _uiState.value.settings.lockEnabled
+        updateSettings { it.copy(lockEnabled = targetLockEnabled, hasPin = updatedHasPin, pinCode = "") }
+        _uiState.update { it.copy(pinFailedAttempts = 0, pinLockoutRemainingSec = 0) }
+        showBanner(
+            when {
+                newPin != null && newPin.isEmpty() ->
+                    if (isRu()) "Резервный PIN-код удалён" else "Backup PIN removed"
+                newPin != null ->
+                    if (isRu()) "PIN-код сохранён (PBKDF2)" else "PIN saved (PBKDF2)"
+                targetLockEnabled ->
+                    if (isRu()) "Защита при входе включена" else "App lock enabled"
+                else ->
+                    if (isRu()) "Защита при входе отключена" else "App lock disabled"
+            }
+        )
+        return Result.success(Unit)
+    }
+
+    fun toggleAppLock(
+        enabled: Boolean,
+        currentPin: CharArray? = null,
+        biometricsAvailable: Boolean = true
+    ): Result<Unit> {
+        if (!enabled && storage.hasPin()) {
+            return updatePinSecure(currentPin = currentPin, newPin = null, enableLock = false)
+        }
+        if (enabled && !storage.hasPin() && !biometricsAvailable) {
+            return Result.failure(
+                IllegalStateException(
+                    if (isRu()) "Сначала задайте PIN (от 6 цифр) или настройте биометрию"
+                    else "Set a PIN (6+ digits) or configure biometrics first"
+                )
+            )
+        }
+        updateSettings { it.copy(lockEnabled = enabled, hasPin = storage.hasPin(), pinCode = "") }
         showBanner(
             if (enabled) (if (isRu()) "Защита при входе включена" else "App lock enabled")
             else (if (isRu()) "Защита при входе отключена" else "App lock disabled")
         )
+        return Result.success(Unit)
     }
 
     fun toggleDarkTheme() {
@@ -455,12 +643,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showBanner(msg: String, undoEntryId: String? = null) {
+        val safeMsg = PinSecurityHelper.redactSecrets(msg)
         bannerDismissJob?.cancel()
-        _uiState.update { it.copy(statusBanner = msg, bannerUndoEntryId = undoEntryId) }
+        _uiState.update { it.copy(statusBanner = safeMsg, bannerUndoEntryId = undoEntryId) }
         bannerDismissJob = viewModelScope.launch {
             kotlinx.coroutines.delay(3500L)
             _uiState.update { state ->
-                if (state.statusBanner == msg) state.copy(statusBanner = null, bannerUndoEntryId = null) else state
+                if (state.statusBanner == safeMsg) state.copy(statusBanner = null, bannerUndoEntryId = null) else state
             }
         }
     }
@@ -559,7 +748,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pendingTestCallback = onResult
                 _uiState.update { it.copy(pendingSshHostKeyPrompt = toSshPrompt(sshEx, config, isTestOnly = true)) }
             } else {
-                onResult(res)
+                val safeRes = if (res.isFailure) {
+                    val raw = res.exceptionOrNull()?.localizedMessage ?: "Connection error"
+                    Result.failure(Exception(PinSecurityHelper.redactSecrets(raw)))
+                } else {
+                    res
+                }
+                onResult(safeRes)
             }
         }
     }
@@ -649,17 +844,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     return@launch
                 }
-                val detailed = buildString {
-                    if (ex != null) {
-                        append(ex::class.java.simpleName)
-                        val msg = ex.localizedMessage
-                        val causeMsg = ex.cause?.localizedMessage
-                        if (!msg.isNullOrBlank()) append(": ").append(msg)
-                        if (!causeMsg.isNullOrBlank() && causeMsg != msg) append("\nПричина: ").append(causeMsg)
-                    } else {
-                        append(if (isRu()) "Ошибка подключения" else "Connection error")
+                val detailed = PinSecurityHelper.redactSecrets(
+                    buildString {
+                        if (ex != null) {
+                            append(ex::class.java.simpleName)
+                            val msg = ex.localizedMessage
+                            val causeMsg = ex.cause?.localizedMessage
+                            if (!msg.isNullOrBlank()) append(": ").append(msg)
+                            if (!causeMsg.isNullOrBlank() && causeMsg != msg) append("\nПричина: ").append(causeMsg)
+                        } else {
+                            append(if (isRu()) "Ошибка подключения" else "Connection error")
+                        }
                     }
-                }
+                )
                 _uiState.update { it.copy(isConnecting = false, connectionError = detailed) }
             }
         }
@@ -676,10 +873,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastSqlTabId = null
         val closingSession = session
         session = null
-        if (closingSession != null) {
-            viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (closingSession != null) {
                 runCatching { closingSession.disconnect() }
             }
+            DataExporter.cleanupStaleCacheFiles(getApplication())
         }
         _uiState.update {
             it.copy(
@@ -1160,9 +1358,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val activeSession = session ?: return
         val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
-        val nn = if (notNull) " NOT NULL" else ""
-        val def = if (defaultValue.isNotBlank()) " DEFAULT $defaultValue" else ""
-        val sql = "ALTER TABLE ${qualifiedActiveTable(tab)} ADD COLUMN ${quoteIdent(name.trim())} ${dataType.trim()}$nn$def;"
+        val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.SQLITE
+        val sql = runCatching {
+            buildAlterAddColumnSql(
+                dbType = dbType,
+                schema = tab.table.schema,
+                tableName = tab.table.name,
+                columnName = name,
+                dataType = dataType,
+                notNull = notNull,
+                defaultValue = defaultValue
+            )
+        }.getOrElse { err ->
+            val msg = err.localizedMessage ?: "Некорректные параметры колонки"
+            updateTableTab(tab.id) { it.copy(error = msg) }
+            showBanner(msg)
+            return
+        }
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
             if (gen != sessionGeneration) return@launch
@@ -1171,7 +1383,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showBanner("Колонка «${name.trim()}» добавлена")
                 loadTableTabAll(tab.id)
             } else {
-                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка ALTER TABLE") }
+                val safeErr = PinSecurityHelper.redactSecrets(res.exceptionOrNull()?.localizedMessage ?: "Ошибка ALTER TABLE")
+                updateTableTab(tab.id) { it.copy(error = safeErr) }
             }
         }
     }
@@ -2080,6 +2293,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun undoAuditEntry(entryId: String) {
+        if (_uiState.value.isReadOnly) {
+            showBanner(
+                if (isRu()) "Режим «Только чтение» — откат изменений заблокирован"
+                else "Read-only mode — undo blocked"
+            )
+            return
+        }
         val activeSession = session ?: return
         val gen = sessionGeneration
         val entry = _uiState.value.auditLog.firstOrNull { it.id == entryId } ?: return
@@ -2365,7 +2585,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (gen != sessionGeneration) return@launch
             if (contentRes.isFailure) {
                 _uiState.update { it.copy(importProgress = null) }
-                showBanner("Ошибка чтения файла")
+                val err = contentRes.exceptionOrNull()?.localizedMessage
+                showBanner(if (!err.isNullOrBlank()) "Ошибка чтения файла: $err" else "Ошибка чтения файла")
                 return@launch
             }
             val (fileName, text) = contentRes.getOrThrow()
@@ -2429,7 +2650,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (gen != sessionGeneration) return@launch
             if (contentRes.isFailure) {
                 _uiState.update { it.copy(importProgress = null) }
-                showBanner("Ошибка чтения SQL-файла")
+                val err = contentRes.exceptionOrNull()?.localizedMessage
+                showBanner(if (!err.isNullOrBlank()) "Ошибка чтения SQL-файла: $err" else "Ошибка чтения SQL-файла")
                 return@launch
             }
             val (_, text) = contentRes.getOrThrow()
@@ -2455,7 +2677,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ok++
                 } else {
                     failedIndex = idx + 1
-                    failedMessage = r.exceptionOrNull()?.localizedMessage ?: "SQL error"
+                    failedMessage = PinSecurityHelper.redactSecrets(r.exceptionOrNull()?.localizedMessage ?: "SQL error")
                     break
                 }
             }
@@ -2478,15 +2700,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun readUriTextWithName(uri: Uri): Result<Pair<String, String>> = runCatching {
+    private fun readUriTextWithName(
+        uri: Uri,
+        maxBytes: Long = 25L * 1024L * 1024L
+    ): Result<Pair<String, String>> = runCatching {
         val resolver = getApplication<Application>().contentResolver
         var name = "file"
+        var reportedSize = -1L
         resolver.query(uri, null, null, null, null)?.use { c ->
-            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && c.moveToFirst()) name = c.getString(idx) ?: name
+            val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+            if (c.moveToFirst()) {
+                if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
+                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) reportedSize = c.getLong(sizeIdx)
+            }
         }
-        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: error("Не удалось открыть файл")
+        val maxMb = (maxBytes / (1024L * 1024L)).coerceAtLeast(1L)
+        if (reportedSize > maxBytes) {
+            throw IOException(
+                if (isRu()) "Файл превышает максимальный размер $maxMb МБ"
+                else "File exceeds maximum allowed size ($maxMb MB)"
+            )
+        }
+        val bytes = resolver.openInputStream(uri)?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IOException(
+                        if (isRu()) "Файл превышает максимальный размер $maxMb МБ"
+                        else "File exceeds maximum allowed size ($maxMb MB)"
+                    )
+                }
+                out.write(buf, 0, read)
+            }
+            out.toByteArray()
+        } ?: error(if (isRu()) "Не удалось открыть файл" else "Unable to open file")
         val text = DataImporter.decodeTextBytes(bytes)
         name to text
     }
@@ -2703,10 +2956,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             schemaChanged = true
                         }
                     } else {
+                        val rawErr = PinSecurityHelper.redactSecrets(
+                            res.exceptionOrNull()?.localizedMessage ?: if (isRu()) "Ошибка SQL" else "SQL Error"
+                        )
                         failedError = if (isRu()) {
-                            "Запрос #${idx + 1}: ${res.exceptionOrNull()?.localizedMessage ?: "Ошибка SQL"}"
+                            "Запрос #${idx + 1}: $rawErr"
                         } else {
-                            "Statement #${idx + 1}: ${res.exceptionOrNull()?.localizedMessage ?: "SQL Error"}"
+                            "Statement #${idx + 1}: $rawErr"
                         }
                         break
                     }
@@ -2728,13 +2984,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (gen != sessionGeneration) return@launch
 
             val totalMs = collectedResults.sumOf { it.executionTimeMs }
+            val rawSummary = failedError?.take(80) ?: (collectedResults.lastOrNull()?.message ?: "OK (${collectedResults.size})")
             val updatedHistory = storage.addHistoryItem(
                 QueryHistoryItem(
                     connectionId = connId,
                     sql = rawQuery,
                     executionTimeMs = totalMs,
                     success = failedError == null,
-                    summary = failedError?.take(80) ?: (collectedResults.lastOrNull()?.message ?: "OK (${collectedResults.size})")
+                    summary = PinSecurityHelper.redactSecrets(rawSummary)
                 ),
                 limit = _uiState.value.settings.historyLimit
             )
@@ -2860,6 +3117,67 @@ internal fun qualifyTableName(dbType: DatabaseType, schema: String?, table: Stri
     } else {
         quoteSqlIdentifier(table, dbType)
     }
+
+private val SAFE_SQL_DEFAULT_KEYWORDS = setOf(
+    "NULL", "TRUE", "FALSE", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"
+)
+private val SAFE_SQL_NUMERIC_REGEX = Regex("""^-?\d+(?:\.\d+)?$""")
+
+internal fun formatSafeSqlDefault(rawDefault: String, dbType: DatabaseType): String? {
+    val trimmed = rawDefault.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.contains(';') ||
+        trimmed.contains("--") ||
+        trimmed.contains("/*") ||
+        trimmed.contains("*/") ||
+        trimmed.contains('\n') ||
+        trimmed.contains('\r') ||
+        trimmed.contains('\u0000')
+    ) {
+        throw IllegalArgumentException("Недопустимые символы в значении DEFAULT")
+    }
+    val upper = trimmed.uppercase(Locale.ROOT)
+    if (upper in SAFE_SQL_DEFAULT_KEYWORDS) return upper
+    if (SAFE_SQL_NUMERIC_REGEX.matches(trimmed)) return trimmed
+
+    val unquoted = if (trimmed.length >= 2 && trimmed.startsWith('\'') && trimmed.endsWith('\'')) {
+        val inner = trimmed.substring(1, trimmed.length - 1)
+        val withoutEscaped = inner.replace("''", "")
+        if (withoutEscaped.contains('\'')) {
+            throw IllegalArgumentException("Недопустимые кавычки в значении DEFAULT")
+        }
+        inner.replace("''", "'")
+    } else {
+        trimmed
+    }
+    val escaped = when (dbType) {
+        DatabaseType.MYSQL, DatabaseType.MARIADB -> unquoted.replace("\\", "\\\\").replace("'", "''")
+        else -> unquoted.replace("'", "''")
+    }
+    return "'$escaped'"
+}
+
+internal fun buildAlterAddColumnSql(
+    dbType: DatabaseType,
+    schema: String?,
+    tableName: String,
+    columnName: String,
+    dataType: String,
+    notNull: Boolean,
+    defaultValue: String
+): String {
+    val cleanName = columnName.trim()
+    require(cleanName.isNotEmpty()) { "Имя колонки не может быть пустым" }
+    val cleanType = dataType.trim()
+    require(DataImporter.isValidSqlColumnType(cleanType)) {
+        "Некорректный тип данных колонки: $cleanType"
+    }
+    val qualified = qualifyTableName(dbType, schema, tableName)
+    val nn = if (notNull) " NOT NULL" else ""
+    val formattedDefault = formatSafeSqlDefault(defaultValue, dbType)
+    val def = if (formattedDefault != null) " DEFAULT $formattedDefault" else ""
+    return "ALTER TABLE $qualified ADD COLUMN ${quoteSqlIdentifier(cleanName, dbType)} $cleanType$nn$def;"
+}
 
 internal fun buildRenameColumnSql(
     dbType: DatabaseType,

@@ -2,6 +2,7 @@ package com.droidbeaver.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.data.ConnectionUriParser
+import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.EnvironmentTag
@@ -72,6 +75,17 @@ fun ConnectionsScreen(
     viewModel: MainViewModel
 ) {
     val str = L10n
+    val context = LocalContext.current
+    val isRu = state.settings.language == AppLanguage.RU
+    val secureDialogs = state.settings.screenProtection || state.settings.lockEnabled
+    val biometricsAvailable = remember(context) {
+        val mgr = BiometricManager.from(context)
+        mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS ||
+            mgr.canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            ) == BiometricManager.BIOMETRIC_SUCCESS
+    }
     var editingConfig by remember { mutableStateOf<ConnectionConfig?>(null) }
     var showEditor by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<ConnectionConfig?>(null) }
@@ -283,7 +297,7 @@ fun ConnectionsScreen(
         visible = showEditor,
         anchor = editorAnchor,
         initial = editingConfig,
-        screenProtection = state.settings.screenProtection,
+        screenProtection = secureDialogs,
         viewModel = viewModel,
         onDismiss = { showEditor = false },
         onSave = { saved ->
@@ -306,29 +320,72 @@ fun ConnectionsScreen(
     }
 
     var lockEnabled by remember(showSecurityDialog) { mutableStateOf(state.settings.lockEnabled) }
-    var pinCode by remember(showSecurityDialog) { mutableStateOf(state.settings.pinCode) }
+    var currentPin by remember(showSecurityDialog) { mutableStateOf("") }
+    var newPin by remember(showSecurityDialog) { mutableStateOf("") }
+    var securityError by remember(showSecurityDialog) { mutableStateOf<String?>(null) }
+    val hasExistingPin = state.settings.hasPin
     HyperMorphDialog(
         visible = showSecurityDialog,
         anchor = securityAnchor,
         onDismissRequest = { showSecurityDialog = false },
-        screenProtection = state.settings.screenProtection
+        screenProtection = secureDialogs
     ) {
         Text(str.securityLockTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
         Spacer(Modifier.height(12.dp))
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(str.requireUnlockOnStart, modifier = Modifier.weight(1f), fontSize = 13.sp, color = IdeColors.OnSurface)
-                Switch(checked = lockEnabled, onCheckedChange = { lockEnabled = it })
+                Switch(
+                    checked = lockEnabled,
+                    onCheckedChange = {
+                        lockEnabled = it
+                        securityError = null
+                    }
+                )
+            }
+            if (hasExistingPin) {
+                OutlinedTextField(
+                    value = currentPin,
+                    onValueChange = {
+                        currentPin = it.filter { ch -> ch.isDigit() }.take(8)
+                        securityError = null
+                    },
+                    label = { Text(if (isRu) "Текущий PIN-код" else "Current PIN") },
+                    supportingText = {
+                        Text(
+                            if (isRu) "Требуется для смены/удаления PIN или отключения блокировки"
+                            else "Required to change/remove PIN or disable App Lock",
+                            fontSize = 11.sp
+                        )
+                    },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
             OutlinedTextField(
-                value = pinCode,
-                onValueChange = { pinCode = it.filter { ch -> ch.isDigit() }.take(8) },
+                value = newPin,
+                onValueChange = {
+                    newPin = it.filter { ch -> ch.isDigit() }.take(8)
+                    securityError = null
+                },
                 label = { Text(str.backupPinLabel) },
+                supportingText = {
+                    Text(
+                        if (isRu) "Минимум 6 цифр (оставьте пустым, чтобы не менять PIN)"
+                        else "Minimum 6 digits (leave empty to keep existing PIN)",
+                        fontSize = 11.sp
+                    )
+                },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                 modifier = Modifier.fillMaxWidth()
             )
+            securityError?.let { err ->
+                Text(err, color = IdeColors.Error, fontSize = 12.sp)
+            }
             Text(
                 str.biometricsHint,
                 color = IdeColors.OnSurfaceMuted,
@@ -340,6 +397,39 @@ fun ConnectionsScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
         ) {
+            if (hasExistingPin) {
+                HyperButton(
+                    enabled = currentPin.length >= 4,
+                    onClick = {
+                        if (lockEnabled && !biometricsAvailable) {
+                            securityError = if (isRu) {
+                                "Нельзя удалить PIN без настроенной биометрии при включённой блокировке"
+                            } else {
+                                "Cannot remove PIN while app lock is enabled without biometrics"
+                            }
+                            return@HyperButton
+                        }
+                        val curChars = currentPin.toCharArray()
+                        val res = try {
+                            viewModel.updatePinSecure(
+                                currentPin = curChars,
+                                newPin = CharArray(0),
+                                enableLock = lockEnabled
+                            )
+                        } finally {
+                            curChars.fill('\u0000')
+                        }
+                        res.onSuccess {
+                            showSecurityDialog = false
+                        }.onFailure { err ->
+                            securityError = err.localizedMessage
+                        }
+                    },
+                    style = HyperButtonStyle.OUTLINED
+                ) {
+                    Text(if (isRu) "Удалить PIN" else "Remove PIN", fontSize = 12.sp, color = IdeColors.Error)
+                }
+            }
             HyperButton(
                 onClick = { showSecurityDialog = false },
                 style = HyperButtonStyle.TONAL
@@ -348,8 +438,35 @@ fun ConnectionsScreen(
             }
             HyperButton(
                 onClick = {
-                    viewModel.updateAppLock(lockEnabled, pinCode)
-                    showSecurityDialog = false
+                    val curChars = if (hasExistingPin && currentPin.isNotEmpty()) currentPin.toCharArray() else null
+                    val newChars = if (newPin.isNotEmpty()) newPin.toCharArray() else null
+                    val res = try {
+                        when {
+                            newChars != null -> {
+                                viewModel.updatePinSecure(
+                                    currentPin = curChars,
+                                    newPin = newChars,
+                                    enableLock = lockEnabled
+                                )
+                            }
+                            lockEnabled != state.settings.lockEnabled -> {
+                                viewModel.toggleAppLock(
+                                    enabled = lockEnabled,
+                                    currentPin = curChars,
+                                    biometricsAvailable = biometricsAvailable
+                                )
+                            }
+                            else -> Result.success(Unit)
+                        }
+                    } finally {
+                        curChars?.fill('\u0000')
+                        newChars?.fill('\u0000')
+                    }
+                    res.onSuccess {
+                        showSecurityDialog = false
+                    }.onFailure { err ->
+                        securityError = err.localizedMessage
+                    }
                 },
                 style = HyperButtonStyle.FILLED
             ) {
@@ -361,7 +478,7 @@ fun ConnectionsScreen(
     state.pendingSshHostKeyPrompt?.let { prompt ->
         SshHostKeyPromptDialog(
             prompt = prompt,
-            screenProtection = state.settings.screenProtection,
+            screenProtection = secureDialogs,
             onAccept = { viewModel.acceptSshHostKey() },
             onDismiss = { viewModel.dismissSshHostKeyPrompt() }
         )
@@ -532,7 +649,13 @@ private fun ConnectionEditorDialog(
     var password by remember(initial?.id, visible) { mutableStateOf(initial?.password ?: "") }
     var filePath by remember(initial?.id, visible) { mutableStateOf(initial?.filePath ?: "") }
     var useSsl by remember(initial?.id, visible) {
-        mutableStateOf((initial?.effectiveSslMode() ?: SslMode.DISABLE) != SslMode.DISABLE)
+        mutableStateOf(
+            if (initial == null) {
+                true
+            } else {
+                initial.effectiveSslMode() != SslMode.DISABLE
+            }
+        )
     }
     var sslMode by remember(initial?.id, visible) {
         mutableStateOf(
@@ -870,6 +993,27 @@ private fun ConnectionEditorDialog(
                             )
                         }
                     }
+                    if (sslMode == SslMode.REQUIRE || sslMode == SslMode.PREFER) {
+                        Text(
+                            text = "⚠ Режим ${sslMode.pgValue} не проверяет сертификат сервера (риск MitM). Рекомендуется verify-full.",
+                            color = IdeColors.Warning,
+                            fontSize = 11.sp
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "⚠ SSL/TLS отключён: учётные данные и запросы передаются без шифрования (используйте только в локальной сети или через SSH-туннель).",
+                        color = IdeColors.Warning,
+                        fontSize = 11.sp
+                    )
+                }
+
+                if (type == DatabaseType.MSSQL) {
+                    Text(
+                        text = "⚠ Драйвер jTDS (MSSQL) не проверяет имя хоста в TLS-сертификате — для внешних сетей рекомендуется SSH-туннель.",
+                        color = IdeColors.Warning,
+                        fontSize = 11.sp
+                    )
                 }
 
                 if (useSsh) {

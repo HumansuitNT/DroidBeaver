@@ -16,12 +16,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -37,10 +39,15 @@ import com.droidbeaver.app.ui.components.HyperButton
 import com.droidbeaver.app.ui.components.HyperButtonStyle
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.theme.IdeColors
+import kotlinx.coroutines.delay
 
 @Composable
 fun LockScreen(
-    expectedPin: String,
+    hasPin: Boolean,
+    failedAttempts: Int,
+    lockoutRemainingSec: Int,
+    onVerifyPin: (CharArray) -> Boolean,
+    onTickLockout: () -> Unit,
     onUnlocked: () -> Unit
 ) {
     val context = LocalContext.current
@@ -48,13 +55,31 @@ fun LockScreen(
     var pinInput by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    val canUseBiometrics = remember(context) {
+    val isLockedOut = lockoutRemainingSec > 0
+
+    // Prefer BIOMETRIC_STRONG first; fallback to BIOMETRIC_WEAK | DEVICE_CREDENTIAL only if strong unavailable
+    val biometricAuthenticators = remember(context) {
         val mgr = BiometricManager.from(context)
-        mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL) ==
-            BiometricManager.BIOMETRIC_SUCCESS
+        val strong = BiometricManager.Authenticators.BIOMETRIC_STRONG
+        val fallback = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        when {
+            mgr.canAuthenticate(strong) == BiometricManager.BIOMETRIC_SUCCESS -> strong
+            mgr.canAuthenticate(fallback) == BiometricManager.BIOMETRIC_SUCCESS -> fallback
+            else -> 0
+        }
+    }
+    val canUseBiometrics = biometricAuthenticators != 0
+
+    LaunchedEffect(isLockedOut) {
+        while (isLockedOut) {
+            delay(1000L)
+            onTickLockout()
+        }
     }
 
     fun launchBiometric() {
+        if (!canUseBiometrics) return
         val activity = context as? FragmentActivity ?: return
         val executor = ContextCompat.getMainExecutor(activity)
         val prompt = BiometricPrompt(
@@ -66,32 +91,40 @@ fun LockScreen(
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    errorMsg = errString.toString()
+                    if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_USER_CANCELED
+                    ) {
+                        errorMsg = errString.toString()
+                    }
                 }
             }
         )
-        val info = BiometricPrompt.PromptInfo.Builder()
+        val builder = BiometricPrompt.PromptInfo.Builder()
             .setTitle(str.lockBiometricTitle)
             .setSubtitle(str.lockBiometricSubtitle)
-            .setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            )
-            .build()
-        runCatching { prompt.authenticate(info) }
+            .setAllowedAuthenticators(biometricAuthenticators)
+        if ((biometricAuthenticators and BiometricManager.Authenticators.DEVICE_CREDENTIAL) == 0) {
+            builder.setNegativeButtonText(if (hasPin) str.lockEnterPin else str.cancel)
+        }
+        runCatching { prompt.authenticate(builder.build()) }
     }
 
     fun appendDigit(digit: String) {
-        if (pinInput.length >= 8) return
-        val next = pinInput + digit
-        pinInput = next
+        if (isLockedOut || pinInput.length >= 8) return
+        pinInput += digit
         errorMsg = null
-        if (next == expectedPin) {
-            onUnlocked()
-        } else if (next.length >= expectedPin.length) {
-            errorMsg = str.lockInvalidPin
-            pinInput = ""
+    }
+
+    fun submitPin() {
+        if (isLockedOut || pinInput.length < 4) return
+        val chars = pinInput.toCharArray()
+        val ok = try {
+            onVerifyPin(chars)
+        } finally {
+            chars.fill('\u0000')
         }
+        pinInput = ""
+        errorMsg = if (ok) null else str.lockInvalidPin
     }
 
     LaunchedEffect(Unit) {
@@ -107,7 +140,7 @@ fun LockScreen(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.widthIn(max = 320.dp)
         ) {
             Box(
@@ -132,51 +165,78 @@ fun LockScreen(
                 fontWeight = FontWeight.Bold
             )
 
-            if (expectedPin.isNotBlank()) {
+            if (isLockedOut) {
+                Surface(
+                    color = IdeColors.Error.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, IdeColors.Error.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                ) {
+                    Text(
+                        text = "${str.lockTooManyAttemptsPrefix} ${lockoutRemainingSec}${str.lockSecondsSuffix}",
+                        color = IdeColors.Error,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
+            if (hasPin) {
                 Text(
                     text = str.lockEnterPin,
                     color = IdeColors.OnSurfaceMuted,
                     fontSize = 12.sp
                 )
 
-                // Animated PIN indicator dots
-                val dotCount = expectedPin.length.coerceIn(4, 8)
+                // Dynamic entered PIN indicator dots (up to 8) — never leaks stored PIN length
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 4.dp)
+                    modifier = Modifier
+                        .height(26.dp)
+                        .padding(vertical = 4.dp)
                 ) {
-                    repeat(dotCount) { idx ->
-                        val filled = idx < pinInput.length
-                        val dotColor by animateColorAsState(
-                            targetValue = if (filled) IdeColors.Primary else IdeColors.SurfaceVariant,
-                            animationSpec = tween(160),
-                            label = "pinDotColor"
-                        )
-                        val dotScale by animateFloatAsState(
-                            targetValue = if (filled) 1.25f else 1f,
-                            animationSpec = spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessMedium),
-                            label = "pinDotScale"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(13.dp)
-                                .graphicsLayer {
-                                    scaleX = dotScale
-                                    scaleY = dotScale
-                                }
-                                .clip(CircleShape)
-                                .background(dotColor)
-                                .border(
-                                    1.dp,
-                                    if (filled) IdeColors.Primary else IdeColors.Border,
-                                    CircleShape
-                                )
-                        )
+                    if (pinInput.isEmpty()) {
+                        repeat(6) {
+                            Box(
+                                modifier = Modifier
+                                    .size(11.dp)
+                                    .clip(CircleShape)
+                                    .background(IdeColors.SurfaceVariant.copy(alpha = 0.6f))
+                                    .border(1.dp, IdeColors.Border, CircleShape)
+                            )
+                        }
+                    } else {
+                        repeat(pinInput.length.coerceAtMost(8)) {
+                            val dotColor by animateColorAsState(
+                                targetValue = IdeColors.Primary,
+                                animationSpec = tween(140),
+                                label = "pinDotColor"
+                            )
+                            val dotScale by animateFloatAsState(
+                                targetValue = 1.2f,
+                                animationSpec = spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessMedium),
+                                label = "pinDotScale"
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .graphicsLayer {
+                                        scaleX = dotScale
+                                        scaleY = dotScale
+                                    }
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                                    .border(1.dp, IdeColors.Primary, CircleShape)
+                            )
+                        }
                     }
                 }
 
-                // HyperOS 4 Tactile 3D-Tilt Numeric Keypad
+                // HyperOS 4 Tactile 3D-Tilt Numeric Keypad with explicit OK / Unlock button
                 val rows = listOf(
                     listOf("1", "2", "3"),
                     listOf("4", "5", "6"),
@@ -191,30 +251,18 @@ fun LockScreen(
                             row.forEach { digit ->
                                 HyperPinKey(
                                     label = digit,
+                                    enabled = !isLockedOut,
                                     onClick = { appendDigit(digit) }
                                 )
                             }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        if (canUseBiometrics) {
-                            HyperPinIconKey(
-                                icon = Icons.Default.Fingerprint,
-                                contentDescription = str.lockBiometrics,
-                                tint = IdeColors.Primary,
-                                onClick = { launchBiometric() }
-                            )
-                        } else {
-                            Spacer(Modifier.size(68.dp))
-                        }
-                        HyperPinKey(
-                            label = "0",
-                            onClick = { appendDigit("0") }
-                        )
                         HyperPinIconKey(
                             icon = Icons.AutoMirrored.Filled.Backspace,
                             contentDescription = str.clear,
                             tint = IdeColors.OnSurface,
+                            enabled = !isLockedOut && pinInput.isNotEmpty(),
                             onClick = {
                                 if (pinInput.isNotEmpty()) {
                                     pinInput = pinInput.dropLast(1)
@@ -222,6 +270,31 @@ fun LockScreen(
                                 }
                             }
                         )
+                        HyperPinKey(
+                            label = "0",
+                            enabled = !isLockedOut,
+                            onClick = { appendDigit("0") }
+                        )
+                        HyperPinIconKey(
+                            icon = Icons.Default.Check,
+                            contentDescription = str.lockUnlock,
+                            tint = if (pinInput.length >= 4 && !isLockedOut) IdeColors.Primary else IdeColors.OnSurfaceMuted,
+                            enabled = !isLockedOut && pinInput.length >= 4,
+                            onClick = { submitPin() }
+                        )
+                    }
+                }
+
+                if (canUseBiometrics) {
+                    Spacer(Modifier.height(4.dp))
+                    HyperButton(
+                        onClick = { launchBiometric() },
+                        style = HyperButtonStyle.TONAL,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(str.lockBiometrics, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     }
                 }
             } else if (canUseBiometrics) {
@@ -236,7 +309,7 @@ fun LockScreen(
                 }
             }
 
-            if (expectedPin.isBlank() && !canUseBiometrics) {
+            if (!hasPin && !canUseBiometrics) {
                 Surface(
                     color = IdeColors.Warning.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(14.dp),
@@ -254,8 +327,17 @@ fun LockScreen(
                 }
             }
 
-            errorMsg?.let {
-                Text(it, color = IdeColors.Error, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            if (!isLockedOut) {
+                errorMsg?.let { msg ->
+                    val suffix = if (failedAttempts > 0) " ($failedAttempts)" else ""
+                    Text(
+                        text = "$msg$suffix",
+                        color = IdeColors.Error,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
     }
@@ -264,23 +346,32 @@ fun LockScreen(
 @Composable
 private fun HyperPinKey(
     label: String,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val shape = CircleShape
     Box(
         modifier = Modifier
             .size(68.dp)
-            .hyperTactile(
-                pressedScale = 0.90f,
-                maxTiltDeg = 10f,
-                maxShiftDp = 2.dp,
-                glowColor = IdeColors.Primary,
-                glowAlpha = 0.22f
+            .alpha(if (enabled) 1f else 0.4f)
+            .then(
+                if (enabled) {
+                    Modifier.hyperTactile(
+                        pressedScale = 0.90f,
+                        maxTiltDeg = 10f,
+                        maxShiftDp = 2.dp,
+                        glowColor = IdeColors.Primary,
+                        glowAlpha = 0.22f
+                    )
+                } else {
+                    Modifier
+                }
             )
             .clip(shape)
             .background(IdeColors.Surface)
             .border(1.dp, IdeColors.Border.copy(alpha = 0.8f), shape)
             .clickable(
+                enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick
@@ -301,23 +392,32 @@ private fun HyperPinIconKey(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String?,
     tint: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val shape = CircleShape
     Box(
         modifier = Modifier
             .size(68.dp)
-            .hyperTactile(
-                pressedScale = 0.90f,
-                maxTiltDeg = 10f,
-                maxShiftDp = 2.dp,
-                glowColor = tint,
-                glowAlpha = 0.22f
+            .alpha(if (enabled) 1f else 0.4f)
+            .then(
+                if (enabled) {
+                    Modifier.hyperTactile(
+                        pressedScale = 0.90f,
+                        maxTiltDeg = 10f,
+                        maxShiftDp = 2.dp,
+                        glowColor = tint,
+                        glowAlpha = 0.22f
+                    )
+                } else {
+                    Modifier
+                }
             )
             .clip(shape)
             .background(IdeColors.SurfaceVariant.copy(alpha = 0.65f))
             .border(1.dp, IdeColors.Border.copy(alpha = 0.6f), shape)
             .clickable(
+                enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick

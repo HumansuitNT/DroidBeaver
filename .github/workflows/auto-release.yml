@@ -47,6 +47,10 @@ jobs:
           V_CODE=$((60 + GITHUB_RUN_NUMBER))
           gradle assembleGithubRelease -PappVersionName="${V_NAME}" -PappVersionCode="${V_CODE}" --no-daemon
 
+      - name: Remove Release Keystore
+        run: |
+          rm -f app/droidbeaver-release.jks
+
       - name: Prepare Versioned APK & SHA-256
         id: meta
         run: |
@@ -73,3 +77,8 @@ jobs:
             ${{ steps.meta.outputs.apk }}
             ${{ steps.meta.outputs.sha_file }}
           make_latest: true
+
+      - name: Cleanup Release Keystore
+        if: always()
+        run: |
+          rm -f app/droidbeaver-release.jks

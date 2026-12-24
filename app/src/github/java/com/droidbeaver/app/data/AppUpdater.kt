@@ -13,7 +13,10 @@ import com.droidbeaver.app.model.AppUpdateInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -25,6 +28,11 @@ object AppUpdater {
     const val CURRENT_VERSION = "6.0.0"
     const val isSelfUpdateSupported = true
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
+    private const val EXPECTED_RELEASE_TAG_PREFIX = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/tag/"
+    private val VALID_TAG_REGEX = Regex("^[A-Za-z0-9._-]+$")
+    private const val MAX_API_JSON_BYTES = 1 * 1024 * 1024
+    private const val MAX_SHA256_BYTES = 4 * 1024
+    private const val MAX_APK_BYTES = 100L * 1024L * 1024L
 
     private val ALLOWED_DOWNLOAD_HOSTS = setOf(
         "github.com",
@@ -33,6 +41,22 @@ object AppUpdater {
     )
 
     private val sha256UrlByApkUrl = ConcurrentHashMap<String, String>()
+
+    private fun readBoundedUtf8(input: InputStream, maxBytes: Int, label: String): String {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(8 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("$label превышает допустимый размер ($maxBytes байт)")
+            }
+            baos.write(buf, 0, read)
+        }
+        return baos.toString(Charsets.UTF_8.name())
+    }
 
     fun getInstalledVersionName(context: Context): String {
         return runCatching {
@@ -116,7 +140,10 @@ object AppUpdater {
                 if (conn.responseCode !in 200..299) {
                     error("GitHub API HTTP ${conn.responseCode}")
                 }
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                if (conn.contentLengthLong > MAX_API_JSON_BYTES) {
+                    throw IOException("Ответ GitHub API превышает допустимый размер 1 МБ")
+                }
+                val body = conn.inputStream.use { readBoundedUtf8(it, MAX_API_JSON_BYTES, "Ответ GitHub API") }
                 val json = JSONObject(body)
                 val tag = json.optString("tag_name", "").trim()
                 val name = json.optString("name", tag)
@@ -196,9 +223,15 @@ object AppUpdater {
             if (code !in 300..399 || location.isBlank()) {
                 error("GitHub API HTTP 403 (rate limit), fallback HTTP $code")
             }
-            val tag = location.substringAfter("/releases/tag/", "").substringBefore('?').substringBefore('#').trim()
-            if (tag.isBlank()) {
-                error("GitHub API HTTP 403 (rate limit), cannot parse release tag")
+            if (!location.startsWith(EXPECTED_RELEASE_TAG_PREFIX)) {
+                throw SecurityException("Недоверенный redirect при проверке обновлений: $location")
+            }
+            val tag = location.removePrefix(EXPECTED_RELEASE_TAG_PREFIX)
+                .substringBefore('?')
+                .substringBefore('#')
+                .trim()
+            if (tag.isBlank() || !VALID_TAG_REGEX.matches(tag)) {
+                throw SecurityException("Некорректный тег релиза в redirect: $tag")
             }
             val apkUrl = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/$tag/DroidBeaver-$tag.apk"
             val sha256Url = "$apkUrl.sha256"
@@ -276,11 +309,12 @@ object AppUpdater {
             }
 
             val resolvedShaUrl = sha256DownloadUrl?.takeIf { it.isNotBlank() } ?: sha256UrlByApkUrl[downloadUrl]
-            val expectedSha256 = if (!resolvedShaUrl.isNullOrBlank()) {
-                fetchExpectedSha256(resolvedShaUrl)
-            } else {
-                null
+            if (resolvedShaUrl.isNullOrBlank()) {
+                throw SecurityException(
+                    "Отсутствует файл контрольной суммы .sha256 — установка обновления отменена."
+                )
             }
+            val expectedSha256 = fetchExpectedSha256(resolvedShaUrl)
 
             val dir = File(context.cacheDir, "exports")
             if (!dir.exists()) dir.mkdirs()
@@ -292,6 +326,9 @@ object AppUpdater {
                 if (conn.responseCode !in 200..299) {
                     error("Ошибка скачивания APK: HTTP ${conn.responseCode}")
                 }
+                if (conn.contentLengthLong > MAX_APK_BYTES) {
+                    throw IOException("Размер APK превышает допустимый лимит 100 МБ")
+                }
                 val total = conn.contentLengthLong.coerceAtLeast(1L)
                 var downloaded = 0L
                 var lastPct = -1
@@ -301,9 +338,13 @@ object AppUpdater {
                         while (true) {
                             val read = input.read(buf)
                             if (read <= 0) break
+                            downloaded += read
+                            if (downloaded > MAX_APK_BYTES) {
+                                runCatching { apkFile.delete() }
+                                throw IOException("Размер APK превышает допустимый лимит 100 МБ")
+                            }
                             output.write(buf, 0, read)
                             digest.update(buf, 0, read)
-                            downloaded += read
                             val pct = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
                             if (pct != lastPct) {
                                 lastPct = pct
@@ -312,12 +353,15 @@ object AppUpdater {
                         }
                     }
                 }
+            } catch (e: Exception) {
+                runCatching { apkFile.delete() }
+                throw e
             } finally {
                 conn.disconnect()
             }
 
             val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-            if (expectedSha256 != null && !actualSha256.equals(expectedSha256, ignoreCase = true)) {
+            if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
                 runCatching { apkFile.delete() }
                 throw SecurityException("Контрольная сумма SHA-256 скачанного APK не совпадает!")
             }
@@ -344,7 +388,10 @@ object AppUpdater {
             if (conn.responseCode !in 200..299) {
                 error("Не удалось загрузить файл контрольной суммы SHA-256: HTTP ${conn.responseCode}")
             }
-            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            if (conn.contentLengthLong > MAX_SHA256_BYTES) {
+                throw IOException("Файл .sha256 превышает допустимый размер 4 КБ")
+            }
+            val text = conn.inputStream.use { readBoundedUtf8(it, MAX_SHA256_BYTES, "Файл .sha256") }.trim()
             val token = text.split(Regex("\\s+")).firstOrNull().orEmpty().trim()
             require(token.matches(Regex("^[0-9a-fA-F]{64}$"))) {
                 "Некорректный формат файла .sha256"

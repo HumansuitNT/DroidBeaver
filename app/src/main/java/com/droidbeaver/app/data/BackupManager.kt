@@ -2,7 +2,6 @@ package com.droidbeaver.app.data
 
 import android.content.Context
 import android.content.Intent
-import android.util.Base64
 import androidx.core.content.FileProvider
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
@@ -37,13 +36,41 @@ object BackupManager {
     private const val MAGIC_V2 = "DROIDBEAVER_BACKUP_V2:"
     private const val PBKDF2_ITERATIONS_V1 = 65_536
     private const val PBKDF2_ITERATIONS_V2 = 210_000
+    private const val MAX_ENCRYPTED_BACKUP_CHARS = 10 * 1024 * 1024
 
     private fun deriveKey(password: String, salt: ByteArray, iterations: Int): SecretKeySpec {
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val spec = PBEKeySpec(password.toCharArray(), salt, iterations, 256)
-        val encoded = factory.generateSecret(spec).encoded
-        spec.clearPassword()
-        return SecretKeySpec(encoded, "AES")
+        val chars = password.toCharArray()
+        val spec = PBEKeySpec(chars, salt, iterations, 256)
+        var encoded: ByteArray? = null
+        return try {
+            encoded = factory.generateSecret(spec).encoded
+            SecretKeySpec(encoded, "AES")
+        } finally {
+            chars.fill('\u0000')
+            spec.clearPassword()
+            encoded?.fill(0)
+        }
+    }
+
+    internal fun sanitizeSqliteFilePath(rawPath: String, allowedDbDir: File? = null): String {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || trimmed.contains('\u0000')) return ""
+        return runCatching {
+            val canonical = File(trimmed).canonicalFile
+            if (allowedDbDir != null) {
+                val allowedCanonical = allowedDbDir.canonicalFile
+                val allowedPrefix = allowedCanonical.path.trimEnd(File.separatorChar) + File.separatorChar
+                if (canonical.path.startsWith(allowedPrefix)) canonical.path else ""
+            } else {
+                val normalized = canonical.path.replace('\\', '/')
+                val parent = canonical.parentFile?.path?.replace('\\', '/').orEmpty()
+                val isUnderAppDatabases = parent.endsWith("/files/databases") &&
+                    !trimmed.contains("..") &&
+                    normalized.startsWith("/")
+                if (isUnderAppDatabases) canonical.path else ""
+            }
+        }.getOrDefault("")
     }
 
     fun encryptBackup(
@@ -51,7 +78,7 @@ object BackupManager {
         scripts: List<SavedScript>,
         masterPassword: String
     ): String {
-        require(masterPassword.length >= 4) { "Мастер-пароль должен быть не короче 4 символов" }
+        require(masterPassword.length >= 8) { "Мастер-пароль должен быть не короче 8 символов" }
         val root = JSONObject().apply {
             put("connections", JSONArray().apply {
                 connections.forEach { c ->
@@ -109,20 +136,24 @@ object BackupManager {
         System.arraycopy(salt, 0, combined, 0, salt.size)
         System.arraycopy(iv, 0, combined, salt.size, iv.size)
         System.arraycopy(encrypted, 0, combined, salt.size + iv.size, encrypted.size)
-        return MAGIC_V2 + Base64.encodeToString(combined, Base64.NO_WRAP)
+        return MAGIC_V2 + java.util.Base64.getEncoder().encodeToString(combined)
     }
 
     fun decryptBackup(
         encryptedContent: String,
-        masterPassword: String
+        masterPassword: String,
+        context: Context? = null
     ): Result<Pair<List<ConnectionConfig>, List<SavedScript>>> = runCatching {
+        require(encryptedContent.length <= MAX_ENCRYPTED_BACKUP_CHARS) {
+            "Файл бэкапа превышает максимальный размер 10 МБ"
+        }
         val trimmed = encryptedContent.trim().removePrefix("\uFEFF")
         val (payload, iterations) = when {
             trimmed.startsWith(MAGIC_V2) -> trimmed.removePrefix(MAGIC_V2) to PBKDF2_ITERATIONS_V2
             trimmed.startsWith(MAGIC_V1) -> trimmed.removePrefix(MAGIC_V1) to PBKDF2_ITERATIONS_V1
             else -> throw IllegalArgumentException("Неверный формат файла бэкапа DroidBeaver")
         }
-        val raw = Base64.decode(payload, Base64.NO_WRAP)
+        val raw = java.util.Base64.getMimeDecoder().decode(payload)
         require(raw.size > 28) { "Повреждённый файл бэкапа" }
 
         val salt = raw.copyOfRange(0, 16)
@@ -141,6 +172,7 @@ object BackupManager {
             throw IllegalArgumentException("Неверный пароль / Wrong password", e)
         }
         val root = JSONObject(plain)
+        val allowedSqliteDir = context?.let { File(it.filesDir, "databases") }
 
         val conns = mutableListOf<ConnectionConfig>()
         val cArr = root.optJSONArray("connections") ?: JSONArray()
@@ -155,6 +187,11 @@ object BackupManager {
             } else {
                 if (legacyUseSsl) SslMode.VERIFY_FULL else SslMode.DISABLE
             }
+            val safeFilePath = if (type == DatabaseType.SQLITE) {
+                sanitizeSqliteFilePath(o.optString("filePath", ""), allowedSqliteDir)
+            } else {
+                ""
+            }
             conns.add(
                 ConnectionConfig(
                     id = o.optString("id"),
@@ -165,7 +202,7 @@ object BackupManager {
                     database = o.optString("database", ""),
                     username = o.optString("username", ""),
                     password = o.optString("password", ""),
-                    filePath = o.optString("filePath", ""),
+                    filePath = safeFilePath,
                     useSsl = sslMode != SslMode.DISABLE,
                     sslMode = sslMode,
                     readOnly = o.optBoolean("readOnly", false),

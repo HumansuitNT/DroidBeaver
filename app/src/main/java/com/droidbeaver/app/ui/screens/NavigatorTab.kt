@@ -352,6 +352,9 @@ internal fun buildCreateTableSql(
     val defs = validCols.map { col ->
         val qCol = com.droidbeaver.app.ui.quoteSqlIdentifier(col.name.trim(), dbType)
         val colType = col.type.trim()
+        require(com.droidbeaver.app.data.DataImporter.isValidSqlColumnType(colType)) {
+            "Некорректный тип колонки «${col.name.trim()}»: $colType"
+        }
         val pk = when {
             isCompositePk -> ""
             col.isPk && dbType == DatabaseType.SQLITE && colType.equals("INTEGER", true) -> " PRIMARY KEY AUTOINCREMENT"
@@ -491,7 +494,12 @@ private fun CreateTableWizardDialog(
                 enabled = tableName.isNotBlank() && columns.any { it.name.isNotBlank() },
                 onClick = {
                     errorMsg = null
-                    onCreate(buildCreateSql()) { err -> errorMsg = err }
+                    val sqlRes = runCatching { buildCreateSql() }
+                    sqlRes.onSuccess { sql ->
+                        onCreate(sql) { err -> errorMsg = err }
+                    }.onFailure { err ->
+                        errorMsg = err.localizedMessage ?: "Некорректные параметры таблицы"
+                    }
                 }
             ) { Text("Создать") }
         },

@@ -9,6 +9,7 @@ import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import com.droidbeaver.app.data.DataImporter
+import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.ui.theme.DarkIdePalette
 import com.droidbeaver.app.ui.theme.IdePalette
 import java.util.Locale
@@ -53,7 +54,7 @@ object SqlHighlighter {
     ).toRegex()
 
     private val DESTRUCTIVE_SQL_REGEX = Regex(
-        """\b(DELETE\s+FROM|DROP\s+TABLE|DROP\s+DATABASE|DROP\s+VIEW|TRUNCATE)\b""",
+        """\b(DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE|VIEW|SCHEMA|INDEX|TRIGGER|FUNCTION|PROCEDURE)|TRUNCATE|ALTER\s+TABLE\s+[^;]*\bDROP\b|FLUSHALL|FLUSHDB|SHUTDOWN)\b""",
         RegexOption.IGNORE_CASE
     )
 
@@ -94,8 +95,8 @@ object SqlHighlighter {
 
     val visualTransformation: VisualTransformation = visualTransformation(DarkIdePalette)
 
-    fun isDestructiveSql(sql: String): Boolean {
-        val codeOnly = DataImporter.stripCommentsAndLiterals(sql)
+    fun isDestructiveSql(sql: String, dialect: DatabaseType? = null): Boolean {
+        val codeOnly = DataImporter.stripCommentsAndLiterals(sql, dialect = dialect)
         return DESTRUCTIVE_SQL_REGEX.containsMatchIn(codeOnly)
     }
 

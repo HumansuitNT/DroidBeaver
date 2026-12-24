@@ -48,7 +48,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -107,7 +107,7 @@ fun TableDataTab(
     }
 
     val table = tab.table
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     var searchDraft by remember(tab.id) { mutableStateOf(tab.searchText) }
     var filterDraft by remember(tab.id) { mutableStateOf(tab.filterWhere) }
     var showWhereBar by remember(tab.id) { mutableStateOf(tab.filterWhere.isNotBlank()) }
@@ -962,7 +962,12 @@ fun TableDataTab(
                     ) {
                         TextButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(tab.ddl))
+                                com.droidbeaver.app.ui.copyToClipboard(
+                                    context = context,
+                                    label = "DDL",
+                                    text = tab.ddl,
+                                    sensitive = state.settings.screenProtection || state.settings.lockEnabled
+                                )
                                 viewModel.showBanner(if (isRu) "DDL скопирован в буфер" else "DDL copied to clipboard")
                             }
                         ) {
@@ -1273,7 +1278,12 @@ fun TableDataTab(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     HyperButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(DataExporter.formatSingleRowAsJson(rowSnap.columns, rowSnap.rowList)))
+                            com.droidbeaver.app.ui.copyToClipboard(
+                                context = context,
+                                label = "Row JSON",
+                                text = DataExporter.formatSingleRowAsJson(rowSnap.columns, rowSnap.rowList),
+                                sensitive = state.settings.screenProtection || state.settings.lockEnabled
+                            )
                             viewModel.showBanner(if (isRu) "Строка скопирована как JSON" else "Row copied as JSON")
                         },
                         style = HyperButtonStyle.OUTLINED,
@@ -1282,16 +1292,17 @@ fun TableDataTab(
                     ) { Text("JSON", fontSize = 11.sp) }
                     HyperButton(
                         onClick = {
-                            clipboard.setText(
-                                AnnotatedString(
-                                    DataExporter.formatSingleRowAsInsert(
-                                        tableName = table.name,
-                                        columns = rowSnap.columns,
-                                        row = rowSnap.rowList,
-                                        dbType = dbType,
-                                        binaryColumnIndices = rowSnap.binaryColumnIndices
-                                    )
-                                )
+                            com.droidbeaver.app.ui.copyToClipboard(
+                                context = context,
+                                label = "Row SQL INSERT",
+                                text = DataExporter.formatSingleRowAsInsert(
+                                    tableName = table.name,
+                                    columns = rowSnap.columns,
+                                    row = rowSnap.rowList,
+                                    dbType = dbType,
+                                    binaryColumnIndices = rowSnap.binaryColumnIndices
+                                ),
+                                sensitive = state.settings.screenProtection || state.settings.lockEnabled
                             )
                             viewModel.showBanner(if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied")
                         },

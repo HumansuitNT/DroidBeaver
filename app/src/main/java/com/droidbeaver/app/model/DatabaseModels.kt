@@ -225,7 +225,8 @@ data class AppSettings(
     val pinCode: String = "",
     val autoLockSeconds: Int = 60,
     val autoCheckUpdates: Boolean = true,
-    val screenProtection: Boolean = false
+    val screenProtection: Boolean = false,
+    val hasPin: Boolean = false
 )
 
 data class KnownHostEntry(

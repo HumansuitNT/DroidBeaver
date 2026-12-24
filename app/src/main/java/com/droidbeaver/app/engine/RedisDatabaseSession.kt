@@ -44,6 +44,14 @@ class RedisDatabaseSession(
     private val knownHostStore: KnownHostStore? = null
 ) : DatabaseSession {
 
+    companion object {
+        private const val MAX_RESP_LINE_BYTES = 64 * 1024
+        private const val MAX_RESP_BULK_BYTES = 16 * 1024 * 1024
+        private const val MAX_RESP_ARRAY_ELEMENTS = 100_000
+        private const val MAX_RESP_DEPTH = 16
+        private const val MAX_SCAN_ELEMENTS = 100_000
+    }
+
     private data class RespError(val message: String) {
         override fun toString(): String = "ERROR: $message"
     }
@@ -153,10 +161,10 @@ class RedisDatabaseSession(
             return sslSocket
         } catch (e: IOException) {
             runCatching { sslSocket.close() }
-            if (sslMode == SslMode.PREFER) {
-                return connectPlainTcp(connectHost, connectPort)
-            }
-            throw e
+            throw IOException(
+                "Ошибка TLS-рукопожатия Redis (автоматический откат на открытый TCP запрещён для защиты AUTH): ${e.message}",
+                e
+            )
         } catch (e: Exception) {
             runCatching { sslSocket.close() }
             throw e
@@ -178,6 +186,7 @@ class RedisDatabaseSession(
         tunnel: SshTunnelManager = sshTunnel
     ): Triple<Socket, BufferedInputStream, OutputStream> {
         val targetHost = config.host.trim()
+        require(DataImporter.isValidHost(targetHost)) { "Некорректный хост Redis: $targetHost" }
         val sslMode = config.effectiveSslMode()
         val sock: Socket = if (config.useSsh) {
             val port = synchronized(tunnelLock) {
@@ -268,12 +277,13 @@ class RedisDatabaseSession(
         }
         if (sb.isNotEmpty()) out.write(sb.toString().toByteArray(Charsets.UTF_8))
         out.flush()
-        return readResp(inp, insideArray = false)
+        return readResp(inp, insideArray = false, depth = 0)
     }
 
     private fun readLine(inp: BufferedInputStream): String {
         val baos = ByteArrayOutputStream()
         var prev = -1
+        var count = 0
         while (true) {
             val b = inp.read()
             if (b == -1) throw IOException("Соединение с Redis закрыто")
@@ -281,12 +291,18 @@ class RedisDatabaseSession(
                 val arr = baos.toByteArray()
                 return String(arr, 0, (arr.size - 1).coerceAtLeast(0), Charsets.UTF_8)
             }
+            if (++count > MAX_RESP_LINE_BYTES) {
+                throw IOException("Ответ Redis превышает лимит длины строки ($MAX_RESP_LINE_BYTES байт)")
+            }
             baos.write(b)
             prev = b
         }
     }
 
-    private fun readResp(inp: BufferedInputStream, insideArray: Boolean): Any? {
+    private fun readResp(inp: BufferedInputStream, insideArray: Boolean, depth: Int = 0): Any? {
+        if (depth > MAX_RESP_DEPTH) {
+            throw IOException("Превышена максимальная глубина вложенности RESP ($MAX_RESP_DEPTH)")
+        }
         val prefix = inp.read()
         if (prefix == -1) throw IOException("Соединение с Redis закрыто")
         return when (prefix.toChar()) {
@@ -299,6 +315,9 @@ class RedisDatabaseSession(
             '$' -> {
                 val len = readLine(inp).toIntOrNull() ?: -1
                 if (len < 0) return null
+                if (len > MAX_RESP_BULK_BYTES) {
+                    throw IOException("Ответ Redis превышает лимит bulk string (16 МБ): $len байт")
+                }
                 val buf = ByteArray(len)
                 var readTotal = 0
                 while (readTotal < len) {
@@ -314,9 +333,12 @@ class RedisDatabaseSession(
             '*' -> {
                 val count = readLine(inp).toIntOrNull() ?: -1
                 if (count < 0) return null
-                val list = ArrayList<Any?>(count)
+                if (count > MAX_RESP_ARRAY_ELEMENTS) {
+                    throw IOException("Ответ Redis превышает лимит элементов массива ($MAX_RESP_ARRAY_ELEMENTS): $count")
+                }
+                val list = ArrayList<Any?>(count.coerceAtMost(1024))
                 for (i in 0 until count) {
-                    list.add(readResp(inp, insideArray = true))
+                    list.add(readResp(inp, insideArray = true, depth = depth + 1))
                 }
                 list
             }
@@ -411,8 +433,11 @@ class RedisDatabaseSession(
                     val resp = sendDataLocked(listOf("SCAN", cursor, "COUNT", "500")) as? List<*> ?: break
                     cursor = resp.getOrNull(0)?.toString() ?: "0"
                     val batch = resp.getOrNull(1) as? List<*> ?: emptyList<Any>()
-                    batch.forEach { k -> k?.toString()?.let { keys.add(it) } }
-                } while (cursor != "0")
+                    for (k in batch) {
+                        if (keys.size >= MAX_SCAN_ELEMENTS) break
+                        k?.toString()?.let { keys.add(it) }
+                    }
+                } while (cursor != "0" && keys.size < MAX_SCAN_ELEMENTS)
 
                 val activeSchema = "db$activeDb"
                 keys.sorted().map { key ->
@@ -504,14 +529,14 @@ class RedisDatabaseSession(
                             cursor = resp.getOrNull(0)?.toString() ?: "0"
                             val arr = resp.getOrNull(1) as? List<*> ?: emptyList<Any>()
                             var i = 0
-                            while (i + 1 < arr.size) {
+                            while (i + 1 < arr.size && fields.size < MAX_SCAN_ELEMENTS) {
                                 val f = arr[i]?.toString()
                                 if (f != null) {
                                     fields[f] = arr[i + 1]?.toString()
                                 }
                                 i += 2
                             }
-                        } while (cursor != "0")
+                        } while (cursor != "0" && fields.size < MAX_SCAN_ELEMENTS)
                         listOf("field", "value") to fields.entries.map { listOf(it.key, it.value) }
                     }
                     "list" -> {
@@ -525,17 +550,18 @@ class RedisDatabaseSession(
                                 listOf((offset + idx).toString(), v?.toString())
                             }
                         } else {
-                            // Full scan in chunks until end of list (#21)
+                            // Full scan in chunks until end of list (#21), bounded by MAX_SCAN_ELEMENTS
                             val rows = mutableListOf<List<String?>>()
                             var pos = 0L
                             val chunkSize = 1000L
-                            while (true) {
+                            while (rows.size < MAX_SCAN_ELEMENTS) {
                                 ctx.ensureActive()
                                 val arr = sendDataLocked(
                                     listOf("LRANGE", table, pos.toString(), (pos + chunkSize - 1).toString())
                                 ) as? List<*> ?: break
                                 if (arr.isEmpty()) break
-                                arr.forEachIndexed { idx, v ->
+                                for ((idx, v) in arr.withIndex()) {
+                                    if (rows.size >= MAX_SCAN_ELEMENTS) break
                                     rows.add(listOf((pos + idx).toString(), v?.toString()))
                                 }
                                 if (arr.size < chunkSize) break
@@ -552,8 +578,11 @@ class RedisDatabaseSession(
                             val resp = sendDataLocked(listOf("SSCAN", table, cursor, "COUNT", "500")) as? List<*> ?: break
                             cursor = resp.getOrNull(0)?.toString() ?: "0"
                             val arr = resp.getOrNull(1) as? List<*> ?: emptyList<Any>()
-                            arr.forEach { m -> m?.toString()?.let { members.add(it) } }
-                        } while (cursor != "0")
+                            for (m in arr) {
+                                if (members.size >= MAX_SCAN_ELEMENTS) break
+                                m?.toString()?.let { members.add(it) }
+                            }
+                        } while (cursor != "0" && members.size < MAX_SCAN_ELEMENTS)
                         listOf("member") to members.map { listOf(it) }
                     }
                     "zset" -> {
@@ -571,18 +600,18 @@ class RedisDatabaseSession(
                             }
                             listOf("member", "score") to rows
                         } else {
-                            // Full scan in chunks until end of zset (#21)
+                            // Full scan in chunks until end of zset (#21), bounded by MAX_SCAN_ELEMENTS
                             val rows = mutableListOf<List<String?>>()
                             var pos = 0L
                             val chunkSize = 1000L
-                            while (true) {
+                            while (rows.size < MAX_SCAN_ELEMENTS) {
                                 ctx.ensureActive()
                                 val arr = sendDataLocked(
                                     listOf("ZRANGE", table, pos.toString(), (pos + chunkSize - 1).toString(), "WITHSCORES")
                                 ) as? List<*> ?: break
                                 if (arr.isEmpty()) break
                                 var i = 0
-                                while (i + 1 < arr.size) {
+                                while (i + 1 < arr.size && rows.size < MAX_SCAN_ELEMENTS) {
                                     rows.add(listOf(arr[i]?.toString(), arr[i + 1]?.toString()))
                                     i += 2
                                 }
@@ -789,12 +818,15 @@ class RedisDatabaseSession(
         }
     }
 
-    override suspend fun killProcess(processId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            synchronized(dataChannel.lock) {
-                sendDataLocked(listOf("CLIENT", "KILL", "ID", processId))
+    override suspend fun killProcess(processId: String): Result<Unit> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                synchronized(dataChannel.lock) {
+                    sendDataLocked(listOf("CLIENT", "KILL", "ID", processId))
+                }
+                Unit
             }
-            Unit
         }
     }
 
@@ -804,7 +836,10 @@ class RedisDatabaseSession(
         pkValues: Map<String, String?>,
         column: String,
         newValue: String?
-    ): Result<Int> = updateRow(schema, table, pkValues, mapOf(column to newValue))
+    ): Result<Int> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return updateRow(schema, table, pkValues, mapOf(column to newValue))
+    }
 
     suspend fun inspectKeyMeta(
         schema: String?,
@@ -862,7 +897,10 @@ class RedisDatabaseSession(
         table: String,
         primaryKeys: Map<String, String?>,
         updates: Map<String, String?>
-    ): Result<Int> = updateRow(schema, table, primaryKeys, updates, expectedValues = null, binaryUpdates = emptyMap())
+    ): Result<Int> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return updateRow(schema, table, primaryKeys, updates, expectedValues = null, binaryUpdates = emptyMap())
+    }
 
     override suspend fun updateRow(
         schema: String?,
@@ -871,92 +909,95 @@ class RedisDatabaseSession(
         updates: Map<String, String?>,
         expectedValues: Map<String, String?>?,
         binaryUpdates: Map<String, ByteArray?>
-    ): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            if (updates.isEmpty()) return@runCatching 0
-            withDataDbLock(schema) {
-                val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
-                when (type) {
-                    "string" -> {
-                        if (expectedValues != null && "value" in expectedValues) {
-                            val currentVal = sendDataLocked(listOf("GET", table))?.toString()
-                            if (currentVal != expectedValues["value"]) return@withDataDbLock 0
-                        }
-                        for ((column, newValue) in updates) {
-                            when (column) {
-                                "ttl_sec" -> {
-                                    val sec = newValue?.toIntOrNull() ?: -1
-                                    if (sec < 0) sendDataLocked(listOf("PERSIST", table))
-                                    else sendDataLocked(listOf("EXPIRE", table, sec.toString()))
-                                }
-                                "value" -> setStringPreservingTtlLocked(table, newValue ?: "")
-                                else -> error("Для строкового ключа Redis можно редактировать только 'value' или 'ttl_sec'")
-                            }
-                        }
-                        1
-                    }
-                    "hash" -> {
-                        val field = primaryKeys["field"] ?: error("Не найдено поле hash")
-                        if (expectedValues != null) {
-                            val exists = (sendDataLocked(listOf("HEXISTS", table, field)) as? Number)?.toLong() ?: 0L
-                            if (exists == 0L) return@withDataDbLock 0
-                            if ("value" in expectedValues) {
-                                val currentVal = sendDataLocked(listOf("HGET", table, field))?.toString()
+    ): Result<Int> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                if (updates.isEmpty()) return@runCatching 0
+                withDataDbLock(schema) {
+                    val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
+                    when (type) {
+                        "string" -> {
+                            if (expectedValues != null && "value" in expectedValues) {
+                                val currentVal = sendDataLocked(listOf("GET", table))?.toString()
                                 if (currentVal != expectedValues["value"]) return@withDataDbLock 0
                             }
-                        }
-                        val newField = updates["field"] ?: field
-                        val newValue = if ("value" in updates) {
-                            updates["value"] ?: ""
-                        } else {
-                            sendDataLocked(listOf("HGET", table, field))?.toString() ?: ""
-                        }
-                        if (newField != field) {
-                            // Never overwrite an existing target field during rename (#3)
-                            val inserted = (sendDataLocked(listOf("HSETNX", table, newField, newValue)) as? Number)?.toLong() ?: 0L
-                            if (inserted == 0L) {
-                                error("Поле «$newField» уже существует в hash «$table»")
+                            for ((column, newValue) in updates) {
+                                when (column) {
+                                    "ttl_sec" -> {
+                                        val sec = newValue?.toIntOrNull() ?: -1
+                                        if (sec < 0) sendDataLocked(listOf("PERSIST", table))
+                                        else sendDataLocked(listOf("EXPIRE", table, sec.toString()))
+                                    }
+                                    "value" -> setStringPreservingTtlLocked(table, newValue ?: "")
+                                    else -> error("Для строкового ключа Redis можно редактировать только 'value' или 'ttl_sec'")
+                                }
                             }
-                            sendDataLocked(listOf("HDEL", table, field))
-                        } else {
-                            sendDataLocked(listOf("HSET", table, field, newValue))
+                            1
                         }
-                        1
-                    }
-                    "list" -> {
-                        val idx = primaryKeys["index"]?.toIntOrNull()
-                            ?: error("Не найден индекс элемента списка")
-                        if (updates.keys.any { it != "value" }) {
-                            error("Для списка Redis можно редактировать только поле 'value'")
+                        "hash" -> {
+                            val field = primaryKeys["field"] ?: error("Не найдено поле hash")
+                            if (expectedValues != null) {
+                                val exists = (sendDataLocked(listOf("HEXISTS", table, field)) as? Number)?.toLong() ?: 0L
+                                if (exists == 0L) return@withDataDbLock 0
+                                if ("value" in expectedValues) {
+                                    val currentVal = sendDataLocked(listOf("HGET", table, field))?.toString()
+                                    if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                                }
+                            }
+                            val newField = updates["field"] ?: field
+                            val newValue = if ("value" in updates) {
+                                updates["value"] ?: ""
+                            } else {
+                                sendDataLocked(listOf("HGET", table, field))?.toString() ?: ""
+                            }
+                            if (newField != field) {
+                                // Never overwrite an existing target field during rename (#3)
+                                val inserted = (sendDataLocked(listOf("HSETNX", table, newField, newValue)) as? Number)?.toLong() ?: 0L
+                                if (inserted == 0L) {
+                                    error("Поле «$newField» уже существует в hash «$table»")
+                                }
+                                sendDataLocked(listOf("HDEL", table, field))
+                            } else {
+                                sendDataLocked(listOf("HSET", table, field, newValue))
+                            }
+                            1
                         }
-                        if (expectedValues != null && "value" in expectedValues) {
-                            val currentVal = sendDataLocked(listOf("LINDEX", table, idx.toString()))?.toString()
-                            if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                        "list" -> {
+                            val idx = primaryKeys["index"]?.toIntOrNull()
+                                ?: error("Не найден индекс элемента списка")
+                            if (updates.keys.any { it != "value" }) {
+                                error("Для списка Redis можно редактировать только поле 'value'")
+                            }
+                            if (expectedValues != null && "value" in expectedValues) {
+                                val currentVal = sendDataLocked(listOf("LINDEX", table, idx.toString()))?.toString()
+                                if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                            }
+                            val newValue = updates["value"] ?: ""
+                            sendDataLocked(listOf("LSET", table, idx.toString(), newValue))
+                            1
                         }
-                        val newValue = updates["value"] ?: ""
-                        sendDataLocked(listOf("LSET", table, idx.toString(), newValue))
-                        1
-                    }
-                    "zset" -> {
-                        val member = primaryKeys["member"] ?: error("Не найден участник zset")
-                        if (updates.keys.any { it != "score" }) {
-                            error("Для zset можно редактировать только поле 'score'")
+                        "zset" -> {
+                            val member = primaryKeys["member"] ?: error("Не найден участник zset")
+                            if (updates.keys.any { it != "score" }) {
+                                error("Для zset можно редактировать только поле 'score'")
+                            }
+                            if (expectedValues != null && "score" in expectedValues) {
+                                val currentScore = sendDataLocked(listOf("ZSCORE", table, member))?.toString()
+                                if (!scoreMatches(currentScore, expectedValues["score"])) return@withDataDbLock 0
+                            }
+                            val scoreStr = updates["score"]?.trim()
+                            val score = scoreStr?.toDoubleOrNull()
+                                ?: error("Некорректное числовое значение score: $scoreStr")
+                            sendDataLocked(listOf("ZADD", table, score.toString(), member))
+                            1
                         }
-                        if (expectedValues != null && "score" in expectedValues) {
-                            val currentScore = sendDataLocked(listOf("ZSCORE", table, member))?.toString()
-                            if (!scoreMatches(currentScore, expectedValues["score"])) return@withDataDbLock 0
+                        "set" -> {
+                            error("Элементы Redis Set нельзя редактировать на месте — удалите старый элемент и добавьте новый")
                         }
-                        val scoreStr = updates["score"]?.trim()
-                        val score = scoreStr?.toDoubleOrNull()
-                            ?: error("Некорректное числовое значение score: $scoreStr")
-                        sendDataLocked(listOf("ZADD", table, score.toString(), member))
-                        1
-                    }
-                    "set" -> {
-                        error("Элементы Redis Set нельзя редактировать на месте — удалите старый элемент и добавьте новый")
-                    }
-                    else -> {
-                        error("Ключ «$table» не найден или тип «$type» не поддерживает редактирование")
+                        else -> {
+                            error("Ключ «$table» не найден или тип «$type» не поддерживает редактирование")
+                        }
                     }
                 }
             }
@@ -970,171 +1011,182 @@ class RedisDatabaseSession(
         schema: String?,
         table: String,
         values: Map<String, String?>
-    ): Result<InsertResult> = insertRowReturningKeys(schema, table, values, emptyMap())
+    ): Result<InsertResult> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return insertRowReturningKeys(schema, table, values, emptyMap())
+    }
 
     override suspend fun insertRowReturningKeys(
         schema: String?,
         table: String,
         values: Map<String, String?>,
         binaryValues: Map<String, ByteArray>
-    ): Result<InsertResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            withDataDbLock(schema) { activeDb ->
-                val actualType = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
-                val explicitType = (values["__redis_type"] ?: values["type"])?.trim()?.lowercase()
-                val effectiveType = if (actualType == "none" && !explicitType.isNullOrBlank()) explicitType else actualType
-                val pttlMs = values["__redis_pttl_ms"]?.toLongOrNull() ?: -1L
-                val targetKey = values["key"]?.takeIf { it.isNotBlank() } ?: table
+    ): Result<InsertResult> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                withDataDbLock(schema) { activeDb ->
+                    val actualType = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
+                    val explicitType = (values["__redis_type"] ?: values["type"])?.trim()?.lowercase()
+                    val effectiveType = if (actualType == "none" && !explicitType.isNullOrBlank()) explicitType else actualType
+                    val pttlMs = values["__redis_pttl_ms"]?.toLongOrNull() ?: -1L
+                    val targetKey = values["key"]?.takeIf { it.isNotBlank() } ?: table
 
-                val generated = linkedMapOf<String, String?>()
-                val meta = when (effectiveType) {
-                    "hash" -> {
-                        val f = values["field"] ?: error("Укажите field")
-                        val v = values["value"] ?: ""
-                        val added = (sendDataLocked(listOf("HSETNX", targetKey, f, v)) as? Number)?.toLong() ?: 0L
-                        if (added == 0L) error("Поле «$f» уже существует в hash «$targetKey»")
-                        generated["field"] = f
-                        generated["__redis_db"] = activeDb.toString()
-                        generated["__redis_key"] = targetKey
-                        generated["__redis_type"] = "hash"
-                        generated["__redis_member"] = f
-                        RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "hash", member = f, pttlMs = pttlMs)
+                    val generated = linkedMapOf<String, String?>()
+                    val meta = when (effectiveType) {
+                        "hash" -> {
+                            val f = values["field"] ?: error("Укажите field")
+                            val v = values["value"] ?: ""
+                            val added = (sendDataLocked(listOf("HSETNX", targetKey, f, v)) as? Number)?.toLong() ?: 0L
+                            if (added == 0L) error("Поле «$f» уже существует в hash «$targetKey»")
+                            generated["field"] = f
+                            generated["__redis_db"] = activeDb.toString()
+                            generated["__redis_key"] = targetKey
+                            generated["__redis_type"] = "hash"
+                            generated["__redis_member"] = f
+                            RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "hash", member = f, pttlMs = pttlMs)
+                        }
+                        "list" -> {
+                            val v = values["value"] ?: error("Укажите value")
+                            val newLen = (sendDataLocked(listOf("RPUSH", targetKey, v)) as? Number)?.toLong() ?: 1L
+                            val newIdx = (newLen - 1L).coerceAtLeast(0L)
+                            generated["index"] = newIdx.toString()
+                            generated["__redis_db"] = activeDb.toString()
+                            generated["__redis_key"] = targetKey
+                            generated["__redis_type"] = "list"
+                            RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "list", listIndex = newIdx, pttlMs = pttlMs)
+                        }
+                        "set" -> {
+                            val m = values["member"] ?: values["value"] ?: error("Укажите member")
+                            val added = (sendDataLocked(listOf("SADD", targetKey, m)) as? Number)?.toLong() ?: 0L
+                            if (added == 0L) error("Элемент «$m» уже существует в set «$targetKey»")
+                            generated["member"] = m
+                            generated["__redis_db"] = activeDb.toString()
+                            generated["__redis_key"] = targetKey
+                            generated["__redis_type"] = "set"
+                            generated["__redis_member"] = m
+                            RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "set", member = m, pttlMs = pttlMs)
+                        }
+                        "zset" -> {
+                            val m = values["member"] ?: error("Укажите member")
+                            val scoreStr = values["score"]?.trim() ?: "0"
+                            val score = scoreStr.toDoubleOrNull()
+                                ?: error("Некорректное числовое значение score: $scoreStr")
+                            val added = (sendDataLocked(listOf("ZADD", targetKey, "NX", score.toString(), m)) as? Number)?.toLong() ?: 0L
+                            if (added == 0L) error("Участник «$m» уже существует в zset «$targetKey»")
+                            generated["member"] = m
+                            generated["__redis_db"] = activeDb.toString()
+                            generated["__redis_key"] = targetKey
+                            generated["__redis_type"] = "zset"
+                            generated["__redis_member"] = m
+                            generated["__redis_score"] = score.toString()
+                            RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "zset", member = m, score = score, pttlMs = pttlMs)
+                        }
+                        "string", "none" -> {
+                            val v = values["value"] ?: ""
+                            val res = sendDataLocked(listOf("SET", targetKey, v, "NX"))
+                            if (res == null) error("Ключ «$targetKey» уже существует")
+                            generated["key"] = targetKey
+                            generated["__redis_db"] = activeDb.toString()
+                            generated["__redis_key"] = targetKey
+                            generated["__redis_type"] = "string"
+                            RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "string", pttlMs = pttlMs)
+                        }
+                        else -> error("Вставка не поддерживается для Redis типа «$effectiveType»")
                     }
-                    "list" -> {
-                        val v = values["value"] ?: error("Укажите value")
-                        val newLen = (sendDataLocked(listOf("RPUSH", targetKey, v)) as? Number)?.toLong() ?: 1L
-                        val newIdx = (newLen - 1L).coerceAtLeast(0L)
-                        generated["index"] = newIdx.toString()
-                        generated["__redis_db"] = activeDb.toString()
-                        generated["__redis_key"] = targetKey
-                        generated["__redis_type"] = "list"
-                        RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "list", listIndex = newIdx, pttlMs = pttlMs)
+
+                    if (pttlMs > 0L) {
+                        runCatching { sendDataLocked(listOf("PEXPIRE", targetKey, pttlMs.toString())) }
                     }
-                    "set" -> {
-                        val m = values["member"] ?: values["value"] ?: error("Укажите member")
-                        val added = (sendDataLocked(listOf("SADD", targetKey, m)) as? Number)?.toLong() ?: 0L
-                        if (added == 0L) error("Элемент «$m» уже существует в set «$targetKey»")
-                        generated["member"] = m
-                        generated["__redis_db"] = activeDb.toString()
-                        generated["__redis_key"] = targetKey
-                        generated["__redis_type"] = "set"
-                        generated["__redis_member"] = m
-                        RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "set", member = m, pttlMs = pttlMs)
-                    }
-                    "zset" -> {
-                        val m = values["member"] ?: error("Укажите member")
-                        val scoreStr = values["score"]?.trim() ?: "0"
-                        val score = scoreStr.toDoubleOrNull()
-                            ?: error("Некорректное числовое значение score: $scoreStr")
-                        val added = (sendDataLocked(listOf("ZADD", targetKey, "NX", score.toString(), m)) as? Number)?.toLong() ?: 0L
-                        if (added == 0L) error("Участник «$m» уже существует в zset «$targetKey»")
-                        generated["member"] = m
-                        generated["__redis_db"] = activeDb.toString()
-                        generated["__redis_key"] = targetKey
-                        generated["__redis_type"] = "zset"
-                        generated["__redis_member"] = m
-                        generated["__redis_score"] = score.toString()
-                        RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "zset", member = m, score = score, pttlMs = pttlMs)
-                    }
-                    "string", "none" -> {
-                        val v = values["value"] ?: ""
-                        val res = sendDataLocked(listOf("SET", targetKey, v, "NX"))
-                        if (res == null) error("Ключ «$targetKey» уже существует")
-                        generated["key"] = targetKey
-                        generated["__redis_db"] = activeDb.toString()
-                        generated["__redis_key"] = targetKey
-                        generated["__redis_type"] = "string"
-                        RedisKeyMeta(dbIndex = activeDb, key = targetKey, keyType = "string", pttlMs = pttlMs)
-                    }
-                    else -> error("Вставка не поддерживается для Redis типа «$effectiveType»")
+
+                    InsertResult(affectedRows = 1, generatedKeys = generated, redisKeyMeta = meta)
                 }
-
-                if (pttlMs > 0L) {
-                    runCatching { sendDataLocked(listOf("PEXPIRE", targetKey, pttlMs.toString())) }
-                }
-
-                InsertResult(affectedRows = 1, generatedKeys = generated, redisKeyMeta = meta)
             }
         }
     }
 
-    override suspend fun deleteRow(schema: String?, table: String, pkValues: Map<String, String?>): Result<Int> =
-        deleteRow(schema, table, pkValues, expectedValues = null)
+    override suspend fun deleteRow(schema: String?, table: String, pkValues: Map<String, String?>): Result<Int> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return deleteRow(schema, table, pkValues, expectedValues = null)
+    }
 
     override suspend fun deleteRow(
         schema: String?,
         table: String,
         pkValues: Map<String, String?>,
         expectedValues: Map<String, String?>?
-    ): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            withDataDbLock(schema) {
-                val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
-                when (type) {
-                    "hash" -> {
-                        val field = pkValues["field"]
-                        if (field != null) {
+    ): Result<Int> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                withDataDbLock(schema) {
+                    val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
+                    when (type) {
+                        "hash" -> {
+                            val field = pkValues["field"]
+                            if (field != null) {
+                                if (expectedValues != null && "value" in expectedValues) {
+                                    val currentVal = sendDataLocked(listOf("HGET", table, field))?.toString()
+                                    if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                                }
+                                ((sendDataLocked(listOf("HDEL", table, field)) as? Number)?.toInt() ?: 0)
+                            } else if (pkValues["key"] == table) {
+                                ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                error("Укажите поле 'field' для удаления из hash")
+                            }
+                        }
+                        "list" -> {
+                            if (pkValues["index"] != null) {
+                                throw UnsupportedOperationException(
+                                    "Удаление элемента List по индексу не поддерживается"
+                                )
+                            } else if (pkValues["key"] == table) {
+                                ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                throw UnsupportedOperationException(
+                                    "Удаление элемента List по индексу не поддерживается"
+                                )
+                            }
+                        }
+                        "set" -> {
+                            val member = pkValues["member"]
+                            if (member != null) {
+                                if (expectedValues != null) {
+                                    val isMember = (sendDataLocked(listOf("SISMEMBER", table, member)) as? Number)?.toLong() ?: 0L
+                                    if (isMember == 0L) return@withDataDbLock 0
+                                }
+                                ((sendDataLocked(listOf("SREM", table, member)) as? Number)?.toInt() ?: 0)
+                            } else if (pkValues["key"] == table) {
+                                ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                error("Укажите 'member' для удаления из set")
+                            }
+                        }
+                        "zset" -> {
+                            val member = pkValues["member"]
+                            if (member != null) {
+                                if (expectedValues != null && "score" in expectedValues) {
+                                    val currentScore = sendDataLocked(listOf("ZSCORE", table, member))?.toString()
+                                    if (!scoreMatches(currentScore, expectedValues["score"])) return@withDataDbLock 0
+                                }
+                                ((sendDataLocked(listOf("ZREM", table, member)) as? Number)?.toInt() ?: 0)
+                            } else if (pkValues["key"] == table) {
+                                ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
+                            } else {
+                                error("Укажите 'member' для удаления из zset")
+                            }
+                        }
+                        "string" -> {
                             if (expectedValues != null && "value" in expectedValues) {
-                                val currentVal = sendDataLocked(listOf("HGET", table, field))?.toString()
+                                val currentVal = sendDataLocked(listOf("GET", table))?.toString()
                                 if (currentVal != expectedValues["value"]) return@withDataDbLock 0
                             }
-                            ((sendDataLocked(listOf("HDEL", table, field)) as? Number)?.toInt() ?: 0)
-                        } else if (pkValues["key"] == table) {
                             ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
-                        } else {
-                            error("Укажите поле 'field' для удаления из hash")
                         }
+                        "none" -> 0
+                        else -> error("Удаление не поддерживается для Redis типа «$type»")
                     }
-                    "list" -> {
-                        if (pkValues["index"] != null) {
-                            throw UnsupportedOperationException(
-                                "Удаление элемента List по индексу не поддерживается"
-                            )
-                        } else if (pkValues["key"] == table) {
-                            ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
-                        } else {
-                            throw UnsupportedOperationException(
-                                "Удаление элемента List по индексу не поддерживается"
-                            )
-                        }
-                    }
-                    "set" -> {
-                        val member = pkValues["member"]
-                        if (member != null) {
-                            if (expectedValues != null) {
-                                val isMember = (sendDataLocked(listOf("SISMEMBER", table, member)) as? Number)?.toLong() ?: 0L
-                                if (isMember == 0L) return@withDataDbLock 0
-                            }
-                            ((sendDataLocked(listOf("SREM", table, member)) as? Number)?.toInt() ?: 0)
-                        } else if (pkValues["key"] == table) {
-                            ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
-                        } else {
-                            error("Укажите 'member' для удаления из set")
-                        }
-                    }
-                    "zset" -> {
-                        val member = pkValues["member"]
-                        if (member != null) {
-                            if (expectedValues != null && "score" in expectedValues) {
-                                val currentScore = sendDataLocked(listOf("ZSCORE", table, member))?.toString()
-                                if (!scoreMatches(currentScore, expectedValues["score"])) return@withDataDbLock 0
-                            }
-                            ((sendDataLocked(listOf("ZREM", table, member)) as? Number)?.toInt() ?: 0)
-                        } else if (pkValues["key"] == table) {
-                            ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
-                        } else {
-                            error("Укажите 'member' для удаления из zset")
-                        }
-                    }
-                    "string" -> {
-                        if (expectedValues != null && "value" in expectedValues) {
-                            val currentVal = sendDataLocked(listOf("GET", table))?.toString()
-                            if (currentVal != expectedValues["value"]) return@withDataDbLock 0
-                        }
-                        ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
-                    }
-                    "none" -> 0
-                    else -> error("Удаление не поддерживается для Redis типа «$type»")
                 }
             }
         }

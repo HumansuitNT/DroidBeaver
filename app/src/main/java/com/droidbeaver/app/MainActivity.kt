@@ -83,7 +83,7 @@ class MainActivity : FragmentActivity() {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
             }
 
-            val secureWindow = state.settings.screenProtection || state.isAppLocked
+            val secureWindow = state.settings.screenProtection || state.settings.lockEnabled || state.isAppLocked
 
             LaunchedEffect(secureWindow) {
                 if (secureWindow) {
@@ -270,7 +270,11 @@ class MainActivity : FragmentActivity() {
                         ) { route ->
                             when (route) {
                                 0 -> LockScreen(
-                                    expectedPin = state.settings.pinCode,
+                                    hasPin = state.settings.hasPin,
+                                    failedAttempts = state.pinFailedAttempts,
+                                    lockoutRemainingSec = state.pinLockoutRemainingSec,
+                                    onVerifyPin = { pinChars -> vm.verifyPinAttempt(pinChars) },
+                                    onTickLockout = { vm.refreshPinLockoutRemaining() },
                                     onUnlocked = { vm.unlockApp() }
                                 )
                                 3 -> SettingsScreen(
@@ -375,14 +379,14 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    override fun onStop() {
-        super.onStop()
+    override fun onPause() {
+        super.onPause()
         vm.onAppBackgrounded()
     }
 
-    override fun onStart() {
-        super.onStart()
-        vm.onAppResumed()
+    override fun onResume() {
+        super.onResume()
+        vm.onAppForegrounded()
     }
 
     private fun applyRefreshRateMode(highRefreshRate: Boolean) {

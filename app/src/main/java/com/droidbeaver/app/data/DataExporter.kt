@@ -168,6 +168,17 @@ object DataExporter {
         return sb.toString()
     }
 
+    fun cleanupStaleCacheFiles(context: Context, maxAgeMs: Long = 15 * 60 * 1000L) {
+        val exportDir = File(context.cacheDir, "exports")
+        if (!exportDir.exists() || !exportDir.isDirectory) return
+        val cutoff = System.currentTimeMillis() - maxAgeMs.coerceAtLeast(0L)
+        exportDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
     fun exportToFile(
         context: Context,
         tableName: String,
@@ -177,6 +188,7 @@ object DataExporter {
     ): Result<File> = runCatching {
         val exportDir = File(context.cacheDir, "exports")
         if (!exportDir.exists()) exportDir.mkdirs()
+        cleanupStaleCacheFiles(context)
         val safeName = fileNamePrefix.replace(Regex("[^\\p{L}\\p{N}_\\-]"), "_").ifBlank { "export" }
         val file = File(exportDir, "${safeName}_${System.currentTimeMillis()}.${format.ext}")
         file.writeText(content, Charsets.UTF_8)

@@ -6,12 +6,16 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
 
 object SecureVault {
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -90,5 +94,86 @@ object SecureVault {
         } catch (_: Exception) {
             ""
         }
+    }
+}
+
+object PinSecurityHelper {
+    private const val HASH_PREFIX = "PBKDF2_V1:"
+    private const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
+    private const val PBKDF2_ITERATIONS = 210_000
+    private const val SALT_BYTES = 16
+    private const val KEY_BYTES = 32
+    private const val KEY_BITS = KEY_BYTES * 8
+
+    private val URI_CREDENTIALS_REGEX = Regex(
+        """(://)([^\s/@:]+):([^\s/@]+)@"""
+    )
+    private val SECRET_KV_REGEX = Regex(
+        """(?i)\b(password|passwd|pwd|secret|token|passphrase|api[_-]?key|access[_-]?token)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s&;,)\]}]+)"""
+    )
+    private val ANDROID_APP_FILES_PATH_REGEX = Regex(
+        """/data/(?:user/\d+|data)/[^/\s]+/files/[^\s"'`,;)\]}]*"""
+    )
+
+    fun isPinHash(value: String): Boolean = value.startsWith(HASH_PREFIX)
+
+    fun hashPin(pin: CharArray): String {
+        val pinCopy = pin.copyOf()
+        val salt = ByteArray(SALT_BYTES)
+        SecureRandom().nextBytes(salt)
+        val spec = PBEKeySpec(pinCopy, salt, PBKDF2_ITERATIONS, KEY_BITS)
+        var derived: ByteArray? = null
+        return try {
+            val factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM)
+            derived = factory.generateSecret(spec).encoded
+            val encoder = java.util.Base64.getEncoder()
+            "$HASH_PREFIX${encoder.encodeToString(salt)}:${encoder.encodeToString(derived)}"
+        } finally {
+            pinCopy.fill('\u0000')
+            spec.clearPassword()
+            derived?.fill(0)
+            salt.fill(0)
+        }
+    }
+
+    fun verifyPinHash(pin: CharArray, storedHash: String): Boolean {
+        if (!isPinHash(storedHash)) return false
+        val parts = storedHash.removePrefix(HASH_PREFIX).split(':')
+        if (parts.size != 2) return false
+        val pinCopy = pin.copyOf()
+        var salt: ByteArray? = null
+        var expected: ByteArray? = null
+        var computed: ByteArray? = null
+        var spec: PBEKeySpec? = null
+        return try {
+            val decoder = java.util.Base64.getDecoder()
+            salt = decoder.decode(parts[0])
+            expected = decoder.decode(parts[1])
+            if (salt.size != SALT_BYTES || expected.size != KEY_BYTES) return false
+            spec = PBEKeySpec(pinCopy, salt, PBKDF2_ITERATIONS, KEY_BITS)
+            val factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM)
+            computed = factory.generateSecret(spec).encoded
+            MessageDigest.isEqual(computed, expected)
+        } catch (_: Exception) {
+            false
+        } finally {
+            pinCopy.fill('\u0000')
+            spec?.clearPassword()
+            computed?.fill(0)
+            expected?.fill(0)
+            salt?.fill(0)
+        }
+    }
+
+    fun redactSecrets(text: String): String {
+        if (text.isEmpty()) return text
+        var out = URI_CREDENTIALS_REGEX.replace(text) { m ->
+            "${m.groupValues[1]}***:***@"
+        }
+        out = SECRET_KV_REGEX.replace(out) { m ->
+            "${m.groupValues[1]}${m.groupValues[2]}***"
+        }
+        out = ANDROID_APP_FILES_PATH_REGEX.replace(out, "<app-files>")
+        return out
     }
 }

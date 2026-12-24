@@ -1,6 +1,7 @@
 package com.droidbeaver.app.engine
 
 import android.util.Base64
+import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.KnownHostEntry
 import com.jcraft.jsch.HostKey
@@ -61,6 +62,9 @@ class SshTunnelManager(
         val jsch = JSch()
         val sshHost = config.sshHost.trim()
         val sshPort = config.sshPort
+        val targetHost = config.host.trim()
+        require(DataImporter.isValidHost(sshHost)) { "Некорректный SSH-хост: $sshHost" }
+        require(DataImporter.isValidHost(targetHost)) { "Некорректный хост БД: $targetHost" }
 
         var hostKeyError: SshHostKeyException? = null
         jsch.hostKeyRepository = object : HostKeyRepository {
@@ -103,42 +107,54 @@ class SshTunnelManager(
             override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
         }
 
-        if (config.sshPrivateKey.isNotBlank()) {
-            val passphrase = config.sshPassword.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
-            jsch.addIdentity(
-                "droidbeaver_key",
-                config.sshPrivateKey.trim().toByteArray(Charsets.UTF_8),
-                null,
-                passphrase
+        var keyBytes: ByteArray? = null
+        var passphraseBytes: ByteArray? = null
+        var sshPasswordBytes: ByteArray? = null
+        val session: Session
+        try {
+            if (config.sshPrivateKey.isNotBlank()) {
+                keyBytes = config.sshPrivateKey.trim().toByteArray(Charsets.UTF_8)
+                passphraseBytes = config.sshPassword.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
+                jsch.addIdentity(
+                    "droidbeaver_key",
+                    keyBytes,
+                    null,
+                    passphraseBytes
+                )
+            }
+
+            session = jsch.getSession(
+                config.sshUsername.trim(),
+                sshHost,
+                sshPort
             )
+            if (config.sshPrivateKey.isBlank() && config.sshPassword.isNotEmpty()) {
+                sshPasswordBytes = config.sshPassword.toByteArray(Charsets.UTF_8)
+                session.setPassword(sshPasswordBytes)
+            }
+            val props = Properties().apply {
+                put("StrictHostKeyChecking", "yes")
+            }
+            session.setConfig(props)
+            session.serverAliveInterval = 30_000
+            session.serverAliveCountMax = 3
+
+            val timeoutMs = connectTimeoutSec.coerceIn(3, 60) * 1000
+            try {
+                session.connect(timeoutMs)
+            } catch (e: Exception) {
+                runCatching { session.disconnect() }
+                hostKeyError?.let { throw it }
+                throw e
+            }
+        } finally {
+            keyBytes?.fill(0)
+            passphraseBytes?.fill(0)
+            sshPasswordBytes?.fill(0)
         }
 
-        val session = jsch.getSession(
-            config.sshUsername.trim(),
-            sshHost,
-            sshPort
-        )
-        if (config.sshPrivateKey.isBlank() && config.sshPassword.isNotEmpty()) {
-            session.setPassword(config.sshPassword)
-        }
-        val props = Properties().apply {
-            put("StrictHostKeyChecking", "yes")
-        }
-        session.setConfig(props)
-        session.serverAliveInterval = 30_000
-        session.serverAliveCountMax = 3
-
-        val timeoutMs = connectTimeoutSec.coerceIn(3, 60) * 1000
         try {
-            session.connect(timeoutMs)
-        } catch (e: Exception) {
-            runCatching { session.disconnect() }
-            hostKeyError?.let { throw it }
-            throw e
-        }
-
-        try {
-            val assignedPort = session.setPortForwardingL(0, config.host.trim(), config.port)
+            val assignedPort = session.setPortForwardingL("127.0.0.1", 0, targetHost, config.port)
             sshSession = session
             localPort = assignedPort
             return assignedPort
