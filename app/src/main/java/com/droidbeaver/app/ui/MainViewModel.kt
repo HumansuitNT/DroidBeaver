@@ -13,6 +13,7 @@ import com.droidbeaver.app.data.ConnectionStorage
 import com.droidbeaver.app.data.DataExporter
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.data.ExportFormat
+import com.droidbeaver.app.data.NetworkDiagnostics
 import com.droidbeaver.app.data.PinSecurityHelper
 import com.droidbeaver.app.data.SecureVault
 import java.io.ByteArrayOutputStream
@@ -387,6 +388,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!BuildConfig.SELF_UPDATE_ENABLED) return
         viewModelScope.launch {
             val installedVer = AppUpdater.getInstalledVersionName(getApplication())
+            val networkIssue = NetworkDiagnostics.checkInternetForUpdates(getApplication(), isRu())
+            if (networkIssue != null) {
+                if (manual) {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            updateCheckMessage = "✕ $networkIssue",
+                            updateCheckIsError = true
+                        )
+                    }
+                }
+                return@launch
+            }
             if (manual) {
                 _uiState.update {
                     it.copy(
@@ -412,12 +426,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }.onFailure { err ->
+                val friendlyErr = NetworkDiagnostics.describeError(
+                    context = getApplication(),
+                    error = err,
+                    host = "github.com",
+                    port = 443,
+                    isRu = isRu()
+                )
                 _uiState.update {
                     it.copy(
                         isCheckingUpdate = false,
                         updateCheckMessage = if (manual) {
-                            if (isRu()) "✕ Ошибка проверки: ${err.localizedMessage ?: "нет связи с GitHub"}"
-                            else "✕ Check failed: ${err.localizedMessage ?: "GitHub unreachable"}"
+                            if (isRu()) "✕ Ошибка проверки: $friendlyErr"
+                            else "✕ Check failed: $friendlyErr"
                         } else it.updateCheckMessage,
                         updateCheckIsError = manual
                     )
@@ -433,6 +454,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun installAvailableUpdate() {
         if (!BuildConfig.SELF_UPDATE_ENABLED) return
         val info = _uiState.value.availableUpdate ?: return
+        val networkIssue = NetworkDiagnostics.checkInternetForUpdates(getApplication(), isRu())
+        if (networkIssue != null) {
+            showBanner(
+                if (isRu()) "Невозможно скачать обновление: $networkIssue"
+                else "Cannot download update: $networkIssue"
+            )
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(updateDownloadProgress = 0) }
             val res = AppUpdater.downloadAndInstallApk(
@@ -448,9 +477,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(updateDownloadProgress = null) }
             } else {
                 _uiState.update { it.copy(updateDownloadProgress = null) }
+                val friendlyErr = NetworkDiagnostics.describeError(
+                    context = getApplication(),
+                    error = res.exceptionOrNull(),
+                    host = "github.com",
+                    port = 443,
+                    isRu = isRu()
+                )
                 showBanner(
-                    if (isRu()) "Ошибка загрузки обновления: ${res.exceptionOrNull()?.localizedMessage}"
-                    else "Update download failed: ${res.exceptionOrNull()?.localizedMessage}"
+                    if (isRu()) "Ошибка загрузки обновления: $friendlyErr"
+                    else "Update download failed: $friendlyErr"
                 )
             }
         }
@@ -738,6 +774,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testConnection(config: ConnectionConfig, onResult: (Result<String>) -> Unit) {
         viewModelScope.launch {
+            val networkIssue = NetworkDiagnostics.checkConnectionConfig(getApplication(), config, isRu())
+            if (networkIssue != null) {
+                onResult(Result.failure(Exception(networkIssue)))
+                return@launch
+            }
             val s = _uiState.value.settings
             val tempSession = SessionFactory.create(config, knownHostStore = storage).also {
                 it.applyRuntimeSettings(s.connectTimeoutSec, s.queryTimeoutSec, s.sqlMaxRows)
@@ -749,8 +790,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(pendingSshHostKeyPrompt = toSshPrompt(sshEx, config, isTestOnly = true)) }
             } else {
                 val safeRes = if (res.isFailure) {
-                    val raw = res.exceptionOrNull()?.localizedMessage ?: "Connection error"
-                    Result.failure(Exception(PinSecurityHelper.redactSecrets(raw)))
+                    val friendly = NetworkDiagnostics.describeConnectionError(
+                        context = getApplication(),
+                        config = config,
+                        error = res.exceptionOrNull(),
+                        isRu = isRu()
+                    )
+                    Result.failure(Exception(friendly))
                 } else {
                     res
                 }
@@ -788,6 +834,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) { runCatching { prevSession.disconnect() } }
             }
             if (gen != sessionGeneration) return@launch
+            val networkIssue = NetworkDiagnostics.checkConnectionConfig(getApplication(), config, isRu())
+            if (networkIssue != null) {
+                _uiState.update {
+                    it.copy(
+                        isConnecting = false,
+                        connectionError = networkIssue,
+                        statusBanner = null,
+                        bannerUndoEntryId = null,
+                        importProgress = null
+                    )
+                }
+                return@launch
+            }
             _uiState.update {
                 it.copy(
                     isConnecting = true,
@@ -844,18 +903,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     return@launch
                 }
-                val detailed = PinSecurityHelper.redactSecrets(
-                    buildString {
-                        if (ex != null) {
-                            append(ex::class.java.simpleName)
-                            val msg = ex.localizedMessage
-                            val causeMsg = ex.cause?.localizedMessage
-                            if (!msg.isNullOrBlank()) append(": ").append(msg)
-                            if (!causeMsg.isNullOrBlank() && causeMsg != msg) append("\nПричина: ").append(causeMsg)
-                        } else {
-                            append(if (isRu()) "Ошибка подключения" else "Connection error")
-                        }
-                    }
+                val detailed = NetworkDiagnostics.describeConnectionError(
+                    context = getApplication(),
+                    config = config,
+                    error = ex,
+                    isRu = isRu()
                 )
                 _uiState.update { it.copy(isConnecting = false, connectionError = detailed) }
             }
@@ -989,14 +1041,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val chosenSchema = _uiState.value.selectedSchema?.takeIf { it in schemas } ?: schemas.firstOrNull()
             val tablesRes = activeSession.getTables(chosenSchema)
             if (gen != sessionGeneration) return@launch
+            val rawErr = schemasRes.exceptionOrNull() ?: tablesRes.exceptionOrNull()
+            val formattedErr = rawErr?.let { err ->
+                NetworkDiagnostics.describeIfNetworkError(
+                    context = getApplication(),
+                    config = _uiState.value.activeConnection,
+                    error = err,
+                    isRu = isRu()
+                ) ?: err.localizedMessage
+            }
             _uiState.update {
                 it.copy(
                     schemas = schemas,
                     selectedSchema = chosenSchema,
                     tables = tablesRes.getOrElse { emptyList() },
                     isLoadingSchema = false,
-                    connectionError = schemasRes.exceptionOrNull()?.localizedMessage
-                        ?: tablesRes.exceptionOrNull()?.localizedMessage
+                    connectionError = formattedErr
                 )
             }
         }
@@ -1009,11 +1069,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(selectedSchema = schema, isLoadingSchema = true, connectionError = null, erNodes = emptyList(), erRelations = emptyList()) }
             val tablesRes = activeSession.getTables(schema)
             if (gen != sessionGeneration) return@launch
+            val formattedErr = tablesRes.exceptionOrNull()?.let { err ->
+                NetworkDiagnostics.describeIfNetworkError(
+                    context = getApplication(),
+                    config = _uiState.value.activeConnection,
+                    error = err,
+                    isRu = isRu()
+                ) ?: err.localizedMessage
+            }
             _uiState.update {
                 it.copy(
                     tables = tablesRes.getOrElse { emptyList() },
                     isLoadingSchema = false,
-                    connectionError = tablesRes.exceptionOrNull()?.localizedMessage
+                    connectionError = formattedErr
                 )
             }
         }
@@ -1129,6 +1197,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 searchOperator = currentTab.searchOperator
             )
             if (gen != sessionGeneration) return@launch
+            val formattedErr = dataRes.exceptionOrNull()?.let { err ->
+                NetworkDiagnostics.describeIfNetworkError(
+                    context = getApplication(),
+                    config = _uiState.value.activeConnection,
+                    error = err,
+                    isRu = isRu()
+                ) ?: err.localizedMessage
+            }
             updateTableTab(tabId) {
                 it.copy(
                     columns = cols,
@@ -1136,7 +1212,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ddl = ddl,
                     undoSafety = safety,
                     data = dataRes.getOrNull(),
-                    error = dataRes.exceptionOrNull()?.localizedMessage,
+                    error = formattedErr,
                     isLoading = false
                 )
             }
@@ -1163,10 +1239,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 searchOperator = tab.searchOperator
             )
             if (gen != sessionGeneration) return@launch
+            val formattedErr = dataRes.exceptionOrNull()?.let { err ->
+                NetworkDiagnostics.describeIfNetworkError(
+                    context = getApplication(),
+                    config = _uiState.value.activeConnection,
+                    error = err,
+                    isRu = isRu()
+                ) ?: err.localizedMessage
+            }
             updateTableTab(tabId) {
                 it.copy(
                     data = dataRes.getOrNull() ?: it.data,
-                    error = dataRes.exceptionOrNull()?.localizedMessage,
+                    error = formattedErr,
                     isLoading = false
                 )
             }
@@ -2976,8 +3060,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             schemaChanged = true
                         }
                     } else {
-                        val rawErr = PinSecurityHelper.redactSecrets(
-                            res.exceptionOrNull()?.localizedMessage ?: if (isRu()) "Ошибка SQL" else "SQL Error"
+                        val err = res.exceptionOrNull()
+                        val networkErr = NetworkDiagnostics.describeIfNetworkError(
+                            context = getApplication(),
+                            config = _uiState.value.activeConnection,
+                            error = err,
+                            isRu = isRu()
+                        )
+                        val rawErr = networkErr ?: PinSecurityHelper.redactSecrets(
+                            err?.localizedMessage ?: if (isRu()) "Ошибка SQL" else "SQL Error"
                         )
                         failedError = if (isRu()) {
                             "Запрос #${idx + 1}: $rawErr"

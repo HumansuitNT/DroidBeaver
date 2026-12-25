@@ -1,5 +1,12 @@
 package com.droidbeaver.app.ui.screens
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
@@ -19,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AirplanemodeActive
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -30,6 +38,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -45,7 +54,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.droidbeaver.app.data.ConnectionUriParser
+import com.droidbeaver.app.data.NetworkDiagnostics
 import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
@@ -94,6 +105,41 @@ fun ConnectionsScreen(
     val fabAnchor = rememberHyperAnchor()
     val securityAnchor = rememberHyperAnchor()
     var editorAnchor by remember { mutableStateOf<HyperAnchorBounds?>(null) }
+
+    var networkSnapshot by remember(context) { mutableStateOf(NetworkDiagnostics.readSnapshot(context)) }
+    DisposableEffect(context) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val refresh = { mainExecutor.execute { networkSnapshot = NetworkDiagnostics.readSnapshot(context) } }
+        val networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = refresh()
+            override fun onLost(network: Network) = refresh()
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = refresh()
+        }
+        val registeredCallback = runCatching {
+            cm?.registerDefaultNetworkCallback(networkCallback)
+            cm != null
+        }.getOrDefault(false)
+        val airplaneReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) = refresh()
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                context,
+                airplaneReceiver,
+                IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+        refresh()
+        onDispose {
+            if (registeredCallback) {
+                runCatching { cm?.unregisterNetworkCallback(networkCallback) }
+            }
+            runCatching { context.unregisterReceiver(airplaneReceiver) }
+        }
+    }
+    val networkWarning = NetworkDiagnostics.statusChipMessage(networkSnapshot, isRu)
 
     Scaffold(
         containerColor = IdeColors.Background,
@@ -192,6 +238,40 @@ fun ConnectionsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         color = IdeColors.Primary
                     )
+                }
+
+                networkWarning?.let { warningText ->
+                    Surface(
+                        color = IdeColors.Warning.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (networkSnapshot.airplaneModeOn && !networkSnapshot.hasWifiOrEthernet && !networkSnapshot.hasVpn) {
+                                    Icons.Default.AirplanemodeActive
+                                } else {
+                                    Icons.Default.WifiOff
+                                },
+                                contentDescription = null,
+                                tint = IdeColors.Warning,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = warningText,
+                                color = IdeColors.Warning,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                 }
 
                 state.connectionError?.let { err ->
@@ -1104,10 +1184,13 @@ private fun ConnectionEditorDialog(
                             testMessage = "✓ Успешно: $version"
                         }.onFailure { err ->
                             testSuccess = false
-                            val msg = err.localizedMessage ?: "Ошибка подключения"
+                            val isRu = viewModel.uiState.value.settings.language == AppLanguage.RU
+                            val msg = err.localizedMessage ?: if (isRu) "Ошибка подключения" else "Connection error"
                             val cause = err.cause?.localizedMessage
-                            val extra = if (!cause.isNullOrBlank() && cause != msg) "\nПричина: $cause" else ""
-                            testMessage = "✕ ${err::class.java.simpleName}: $msg$extra"
+                            val extra = if (!cause.isNullOrBlank() && cause != msg) {
+                                (if (isRu) "\nПричина: " else "\nCause: ") + cause
+                            } else ""
+                            testMessage = "✕ $msg$extra"
                         }
                     }
                 },
