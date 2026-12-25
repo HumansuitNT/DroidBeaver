@@ -1512,29 +1512,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val tblIdent = qualifyTableName(dbType, targetTable.schema, targetTable.name)
                 val statements = mutableListOf<String>()
                 missingInTarget.forEach { col ->
-                    val t = col.typeDetails.ifBlank { col.dataType }
+                    val rawType = col.typeDetails.ifBlank { col.dataType }.trim()
+                    val qCol = quoteSqlIdentifier(col.name, dbType)
                     val nn = if (!col.nullable) " NOT NULL" else ""
-                    val def = if (!col.defaultValue.isNullOrBlank()) " DEFAULT ${col.defaultValue}" else ""
-                    statements.add("ALTER TABLE $tblIdent ADD COLUMN ${quoteSqlIdentifier(col.name, dbType)} $t$nn$def;")
+                    val rawDef = col.defaultValue?.trim().orEmpty()
+                    val def = when {
+                        rawDef.isEmpty() -> ""
+                        DataImporter.isSafeServerDefaultExpr(rawDef, dbType) -> " DEFAULT $rawDef"
+                        else -> " /* unsafe DEFAULT omitted */"
+                    }
+                    if (DataImporter.isValidSqlColumnType(rawType)) {
+                        statements.add("ALTER TABLE $tblIdent ADD COLUMN $qCol $rawType$nn$def;")
+                    } else {
+                        statements.add("-- Небезопасный тип колонки $qCol пропущен: ${DataImporter.sanitizeSqlComment(rawType)}")
+                    }
                 }
                 mismatches.forEach { (colName, srcSig, _) ->
                     val qCol = quoteSqlIdentifier(colName, dbType)
+                    val safeSig = DataImporter.sanitizeSqlComment(srcSig)
                     val sc = srcMap[colName.lowercase()]
-                    val srcType = sc?.let { it.typeDetails.ifBlank { it.dataType } } ?: srcSig
-                    val srcNull = if (sc != null && !sc.nullable) " NOT NULL" else " NULL"
-                    val srcDef = if (sc != null && !sc.defaultValue.isNullOrBlank()) " DEFAULT ${sc.defaultValue}" else ""
-                    val stmt = when (dbType) {
-                        DatabaseType.POSTGRESQL -> "ALTER TABLE $tblIdent ALTER COLUMN $qCol TYPE $srcType; -- $srcSig"
-                        DatabaseType.MYSQL, DatabaseType.MARIADB -> "ALTER TABLE $tblIdent MODIFY COLUMN $qCol $srcType$srcNull$srcDef;"
-                        DatabaseType.MSSQL -> "ALTER TABLE $tblIdent ALTER COLUMN $qCol $srcType$srcNull; -- $srcSig"
-                        else -> "-- Измените колонку $qCol: $srcSig"
+                    val rawSrcType = (sc?.let { it.typeDetails.ifBlank { it.dataType } } ?: srcSig).trim()
+                    if (!DataImporter.isValidSqlColumnType(rawSrcType)) {
+                        statements.add("-- Небезопасный тип колонки $qCol пропущен: ${DataImporter.sanitizeSqlComment(rawSrcType)}")
+                    } else {
+                        val srcNull = if (sc != null && !sc.nullable) " NOT NULL" else " NULL"
+                        val rawSrcDef = sc?.defaultValue?.trim().orEmpty()
+                        val srcDef = when {
+                            rawSrcDef.isEmpty() -> ""
+                            DataImporter.isSafeServerDefaultExpr(rawSrcDef, dbType) -> " DEFAULT $rawSrcDef"
+                            else -> " /* unsafe DEFAULT omitted */"
+                        }
+                        val stmt = when (dbType) {
+                            DatabaseType.POSTGRESQL -> "ALTER TABLE $tblIdent ALTER COLUMN $qCol TYPE $rawSrcType; -- $safeSig"
+                            DatabaseType.MYSQL, DatabaseType.MARIADB -> "ALTER TABLE $tblIdent MODIFY COLUMN $qCol $rawSrcType$srcNull$srcDef;"
+                            DatabaseType.MSSQL -> "ALTER TABLE $tblIdent ALTER COLUMN $qCol $rawSrcType$srcNull; -- $safeSig"
+                            else -> "-- Измените колонку $qCol: $safeSig"
+                        }
+                        statements.add(stmt)
                     }
-                    statements.add(stmt)
                 }
                 extraInTarget.forEach { col ->
                     val qCol = quoteSqlIdentifier(col.name, dbType)
-                    val t = col.typeDetails.ifBlank { col.dataType }
-                    statements.add("-- Лишняя колонка в целевой таблице $tblIdent: $qCol ($t) — при необходимости: ALTER TABLE $tblIdent DROP COLUMN $qCol;")
+                    val safeType = DataImporter.sanitizeSqlComment(col.typeDetails.ifBlank { col.dataType })
+                    statements.add("-- Лишняя колонка в целевой таблице $tblIdent: $qCol ($safeType) — при необходимости: ALTER TABLE $tblIdent DROP COLUMN $qCol;")
                 }
                 val alterSql = if (missingInTarget.isEmpty() && extraInTarget.isEmpty() && mismatches.isEmpty()) {
                     "-- Структуры таблиц идентичны!"

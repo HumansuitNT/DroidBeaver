@@ -694,8 +694,18 @@ class JdbcDatabaseSession(
                         val cols = getTableColumns(schema, table).getOrThrow()
                         val lines = cols.map { col ->
                             val nn = if (!col.nullable) " NOT NULL" else ""
-                            val def = if (!col.defaultValue.isNullOrBlank()) " DEFAULT ${col.defaultValue}" else ""
-                            "    ${quote(col.name)} ${col.dataType}$nn$def"
+                            val safeType = if (DataImporter.isValidSqlColumnType(col.dataType)) {
+                                col.dataType.trim()
+                            } else {
+                                "/* unsafe type omitted */"
+                            }
+                            val rawDef = col.defaultValue?.trim().orEmpty()
+                            val def = when {
+                                rawDef.isEmpty() -> ""
+                                DataImporter.isSafeServerDefaultExpr(rawDef, config.type) -> " DEFAULT $rawDef"
+                                else -> " /* unsafe DEFAULT omitted */"
+                            }
+                            "    ${quote(col.name)} $safeType$nn$def"
                         }.toMutableList()
                         val pks = cols.filter { it.isPrimaryKey }.map { quote(it.name) }
                         if (pks.isNotEmpty()) {

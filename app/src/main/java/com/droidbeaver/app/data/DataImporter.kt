@@ -100,6 +100,26 @@ object DataImporter {
     }
 
     /**
+     * Checks whether a server-supplied DEFAULT metadata expression is safe to inline into generated DDL.
+     */
+    fun isSafeServerDefaultExpr(defaultExpr: String, dialect: DatabaseType? = null): Boolean {
+        val trimmed = defaultExpr.trim()
+        if (trimmed.isEmpty() || trimmed.length > 256) return false
+        if (trimmed.any { it == '\n' || it == '\r' || it == '\u0000' }) return false
+        if (trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains("*/")) return false
+        val codeOnly = stripCommentsAndLiterals(trimmed, dialect)
+        if (codeOnly.contains(';')) return false
+        if (isWriteSql(trimmed, dialect)) return false
+        return true
+    }
+
+    /**
+     * Strips line breaks and NUL characters so untrusted strings cannot break out of a single-line SQL comment.
+     */
+    fun sanitizeSqlComment(text: String): String =
+        text.replace('\r', ' ').replace('\n', ' ').replace('\u0000', ' ')
+
+    /**
      * Decodes raw text bytes with BOM detection (UTF-8, UTF-16LE, UTF-16BE) and
      * automatic fallback to Windows-1251 (CP1251) when invalid UTF-8 sequences are detected.
      */

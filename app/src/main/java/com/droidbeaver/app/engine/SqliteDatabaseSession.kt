@@ -407,7 +407,14 @@ class SqliteDatabaseSession(
             val bindArgs = mutableListOf<String>()
 
             if (!filterWhere.isNullOrBlank()) {
-                whereParts.add("(${filterWhere.trim()})")
+                val trimmedFilter = filterWhere.trim()
+                if (config.readOnly) {
+                    val strippedFilter = DataImporter.stripCommentsAndLiterals(trimmedFilter, DatabaseType.SQLITE)
+                    if (strippedFilter.contains(';') || DataImporter.isWriteSql(trimmedFilter, DatabaseType.SQLITE)) {
+                        throw SecurityException("Режим «Только чтение»: недопустимое выражение в фильтре WHERE")
+                    }
+                }
+                whereParts.add("($trimmedFilter)")
             }
 
             val trimmedSearch = searchQuery?.trim().orEmpty()

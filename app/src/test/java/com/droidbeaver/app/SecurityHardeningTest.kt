@@ -336,4 +336,24 @@ class SecurityHardeningTest {
             // expected
         }
     }
+
+    @Test
+    fun serverDefaultExprAndCommentSanitizationBlockInjectionVectors() {
+        assertTrue(DataImporter.isSafeServerDefaultExpr("CURRENT_TIMESTAMP", DatabaseType.POSTGRESQL))
+        assertTrue(DataImporter.isSafeServerDefaultExpr("nextval('users_id_seq'::regclass)", DatabaseType.POSTGRESQL))
+        assertTrue(DataImporter.isSafeServerDefaultExpr("'active;pending'", DatabaseType.POSTGRESQL))
+        assertTrue(DataImporter.isSafeServerDefaultExpr("0", DatabaseType.MYSQL))
+
+        assertFalse(DataImporter.isSafeServerDefaultExpr("0; DROP TABLE users;", DatabaseType.POSTGRESQL))
+        assertFalse(DataImporter.isSafeServerDefaultExpr("'ok'); DROP TABLE users; --", DatabaseType.POSTGRESQL))
+        assertFalse(DataImporter.isSafeServerDefaultExpr("0\nDROP TABLE users;", DatabaseType.MYSQL))
+        assertFalse(DataImporter.isSafeServerDefaultExpr("0 /* comment */", DatabaseType.POSTGRESQL))
+        assertFalse(DataImporter.isSafeServerDefaultExpr("0 -- comment", DatabaseType.MSSQL))
+        assertFalse(DataImporter.isSafeServerDefaultExpr("", DatabaseType.POSTGRESQL))
+
+        val sanitized = DataImporter.sanitizeSqlComment("INT\nDROP TABLE users;\r\u0000")
+        assertFalse(sanitized.contains('\n'))
+        assertFalse(sanitized.contains('\r'))
+        assertFalse(sanitized.contains('\u0000'))
+    }
 }
