@@ -30,6 +30,23 @@ enum class ThemeMode(val labelRu: String, val labelEn: String) {
     SYSTEM("Как в системе", "System")
 }
 
+enum class LiquidGlassStyle(val labelRu: String, val labelEn: String) {
+    FROSTED("Матовое стекло", "Frosted Glass"),
+    REFRACTIVE("Жидкое стекло", "Liquid Glass")
+}
+
+enum class LiquidMotionPreset(
+    val labelRu: String,
+    val labelEn: String,
+    val speed: Float,
+    val bounce: Float,
+    val neck: Float
+) {
+    BOUNCY("Упругий", "Bouncy", 22f, 0.72f, 1.15f),
+    SMOOTH("Мягкий", "Smooth", 20f, 0.85f, 1.0f),
+    CALM("Без отскока", "Calm", 26f, 1.0f, 0.75f)
+}
+
 enum class AccentPreset(val labelRu: String, val labelEn: String, val hex: Long) {
     BLUE("Синий", "Blue", 0xFF3574F0),
     EMERALD("Изумруд", "Emerald", 0xFF10B981),
@@ -226,7 +243,9 @@ data class AppSettings(
     val autoLockSeconds: Int = 60,
     val autoCheckUpdates: Boolean = true,
     val screenProtection: Boolean = false,
-    val hasPin: Boolean = false
+    val hasPin: Boolean = false,
+    val liquidGlassStyle: LiquidGlassStyle = LiquidGlassStyle.FROSTED,
+    val liquidMotionPreset: LiquidMotionPreset = LiquidMotionPreset.SMOOTH
 )
 
 data class KnownHostEntry(

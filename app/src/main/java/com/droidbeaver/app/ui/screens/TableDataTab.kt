@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -62,6 +63,7 @@ import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
 import com.droidbeaver.app.model.DatabaseType
+import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.TableType
 import com.droidbeaver.app.ui.AppUiState
@@ -74,6 +76,9 @@ import com.droidbeaver.app.ui.components.HyperButtonStyle
 import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphDialog
+import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
+import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
+import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
@@ -112,9 +117,6 @@ fun TableDataTab(
     var filterDraft by remember(tab.id) { mutableStateOf(tab.filterWhere) }
     var showWhereBar by remember(tab.id) { mutableStateOf(tab.filterWhere.isNotBlank()) }
     var showUndoNotes by remember(tab.id) { mutableStateOf(false) }
-    var showExportMenu by remember { mutableStateOf(false) }
-    var showSelectedExportMenu by remember { mutableStateOf(false) }
-    var showPageSizeMenu by remember { mutableStateOf(false) }
     var showSearchColsDialog by remember { mutableStateOf(false) }
     var showHideColsDialog by remember { mutableStateOf(false) }
     var showPresetsDialog by remember { mutableStateOf(false) }
@@ -179,7 +181,7 @@ fun TableDataTab(
             .fillMaxSize()
             .background(IdeColors.Background)
     ) {
-        // Table header bar
+        // Balanced Table header bar: +, Export (Liquid), Refresh, ⋮ (Liquid)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -196,52 +198,6 @@ fun TableDataTab(
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f)
             )
-            // Unobtrusive collapsible info pill for table Undo notes (Undo is always enabled)
-            if (isEditable && tab.subTab == TableSubTab.DATA && undoWarnings.isNotEmpty()) {
-                HyperIconButton(
-                    icon = Icons.Default.Info,
-                    contentDescription = str.undoUnsafeTitle,
-                    onClick = { showUndoNotes = !showUndoNotes },
-                    active = showUndoNotes,
-                    activeColor = IdeColors.Primary,
-                    inactiveTint = IdeColors.OnSurfaceMuted,
-                    size = 30.dp,
-                    iconSize = 16.dp
-                )
-            }
-            if (tab.subTab == TableSubTab.DATA && tab.data != null) {
-                HyperIconButton(
-                    icon = Icons.Default.PushPin,
-                    contentDescription = "Freeze first column",
-                    onClick = { viewModel.toggleFreezeFirstColumn() },
-                    active = tab.freezeFirstColumn,
-                    activeColor = IdeColors.Primary,
-                    inactiveTint = IdeColors.OnSurfaceMuted,
-                    size = 32.dp,
-                    iconSize = 17.dp
-                )
-                HyperIconButton(
-                    icon = Icons.Default.VisibilityOff,
-                    contentDescription = "Hide columns",
-                    onClick = { showHideColsDialog = true },
-                    active = tab.hiddenColumns.isNotEmpty() || showHideColsDialog,
-                    activeColor = IdeColors.Warning,
-                    inactiveTint = IdeColors.OnSurfaceMuted,
-                    size = 32.dp,
-                    iconSize = 17.dp,
-                    modifier = Modifier.hyperAnchor(hideColsAnchor)
-                )
-                HyperIconButton(
-                    icon = Icons.Default.CheckBox,
-                    contentDescription = "Multi-select",
-                    onClick = { viewModel.toggleMultiSelectMode() },
-                    active = tab.multiSelectMode,
-                    activeColor = IdeColors.Primary,
-                    inactiveTint = IdeColors.OnSurfaceMuted,
-                    size = 32.dp,
-                    iconSize = 17.dp
-                )
-            }
             if (isEditable && tab.subTab == TableSubTab.DATA) {
                 HyperIconButton(
                     icon = Icons.Default.Add,
@@ -256,73 +212,56 @@ fun TableDataTab(
                     iconSize = 18.dp,
                     modifier = Modifier.hyperAnchor(addRowAnchor)
                 )
-                HyperIconButton(
-                    icon = Icons.Default.FileUpload,
-                    contentDescription = "Import CSV/JSON",
-                    onClick = { importPicker.launch(arrayOf("*/*")) },
-                    inactiveTint = IdeColors.Warning,
-                    activeColor = IdeColors.Warning,
-                    size = 32.dp,
-                    iconSize = 17.dp
-                )
             }
             if (tab.subTab == TableSubTab.DATA && tab.data != null) {
-                Box {
-                    HyperIconButton(
-                        icon = Icons.Default.FileDownload,
-                        contentDescription = "Export",
-                        onClick = { showExportMenu = true },
-                        active = showExportMenu,
-                        activeColor = IdeColors.Primary,
-                        inactiveTint = IdeColors.Primary,
-                        size = 32.dp,
-                        iconSize = 17.dp
+                val pageCount = tab.data.rows.size
+                val totalLabel = tab.data.totalCount?.let { " ($it)" } ?: ""
+                val exportEntries = buildList {
+                    add(
+                        LiquidMenuEntry.Header(
+                            if (isRu) "Текущая страница ($pageCount)" else "Current page ($pageCount)"
+                        )
                     )
-                    DropdownMenu(
-                        expanded = showExportMenu,
-                        onDismissRequest = { showExportMenu = false }
-                    ) {
-                        val pageCount = tab.data.rows.size
-                        val totalLabel = tab.data.totalCount?.let { " ($it)" } ?: ""
-                        Text(
-                            text = if (isRu) "Текущая страница ($pageCount)" else "Current page ($pageCount)",
-                            color = IdeColors.OnSurfaceMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                        )
-                        ExportFormat.entries.forEach { fmt ->
-                            DropdownMenuItem(
-                                text = { Text("Export ${fmt.label}") },
-                                onClick = {
-                                    showExportMenu = false
-                                    viewModel.exportActiveTable(fmt)
-                                }
+                    ExportFormat.entries.forEach { fmt ->
+                        add(
+                            LiquidMenuEntry.Action(
+                                id = "exp_page_${fmt.name}",
+                                label = "Export ${fmt.label}",
+                                icon = Icons.Default.FileDownload,
+                                onClick = { viewModel.exportActiveTable(fmt) }
                             )
-                        }
-                        HorizontalDivider(color = IdeColors.Border)
-                        Text(
-                            text = if (isRu) "Все строки (по фильтру)$totalLabel" else "All rows (filtered)$totalLabel",
-                            color = IdeColors.Primary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                         )
-                        ExportFormat.entries.forEach { fmt ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (isRu) "Все строки → ${fmt.label}" else "All rows → ${fmt.label}"
-                                    )
-                                },
-                                onClick = {
-                                    showExportMenu = false
-                                    viewModel.exportAllTableRows(fmt)
-                                }
+                    }
+                    add(LiquidMenuEntry.Divider)
+                    add(
+                        LiquidMenuEntry.Header(
+                            if (isRu) "Все строки (фильтр)$totalLabel" else "All rows (filtered)$totalLabel",
+                            accent = true
+                        )
+                    )
+                    ExportFormat.entries.forEach { fmt ->
+                        add(
+                            LiquidMenuEntry.Action(
+                                id = "exp_all_${fmt.name}",
+                                label = if (isRu) "Все → ${fmt.label}" else "All → ${fmt.label}",
+                                icon = Icons.Default.FileDownload,
+                                tint = IdeColors.Primary,
+                                onClick = { viewModel.exportAllTableRows(fmt) }
                             )
-                        }
+                        )
                     }
                 }
+                LiquidFlowMenuButton(
+                    entries = exportEntries,
+                    icon = Icons.Default.FileDownload,
+                    contentDescription = "Export",
+                    inactiveTint = IdeColors.Primary,
+                    activeColor = IdeColors.Primary,
+                    size = 32.dp,
+                    iconSize = 17.dp,
+                    menuWidth = 236.dp,
+                    preferAlignEnd = true
+                )
             }
             HyperIconButton(
                 icon = Icons.Default.Refresh,
@@ -331,6 +270,72 @@ fun TableDataTab(
                 size = 32.dp,
                 iconSize = 17.dp
             )
+            if (tab.subTab == TableSubTab.DATA && tab.data != null) {
+                val moreEntries = buildList {
+                    add(
+                        LiquidMenuEntry.Action(
+                            id = "freeze_col",
+                            label = if (isRu) "Закрепить 1-й столбец" else "Freeze 1st column",
+                            icon = Icons.Default.PushPin,
+                            checked = tab.freezeFirstColumn,
+                            onClick = { viewModel.toggleFreezeFirstColumn() }
+                        )
+                    )
+                    add(
+                        LiquidMenuEntry.Action(
+                            id = "hide_cols",
+                            label = if (isRu) "Скрыть столбцы" else "Hide columns",
+                            icon = Icons.Default.VisibilityOff,
+                            checked = tab.hiddenColumns.isNotEmpty(),
+                            onClick = { showHideColsDialog = true }
+                        )
+                    )
+                    add(
+                        LiquidMenuEntry.Action(
+                            id = "multi_select",
+                            label = if (isRu) "Мультивыбор" else "Multi-select",
+                            icon = Icons.Default.CheckBox,
+                            checked = tab.multiSelectMode,
+                            onClick = { viewModel.toggleMultiSelectMode() }
+                        )
+                    )
+                    if (isEditable) {
+                        add(LiquidMenuEntry.Divider)
+                        add(
+                            LiquidMenuEntry.Action(
+                                id = "import_data",
+                                label = if (isRu) "Импорт CSV / JSON" else "Import CSV / JSON",
+                                icon = Icons.Default.FileUpload,
+                                tint = IdeColors.Warning,
+                                onClick = { importPicker.launch(arrayOf("*/*")) }
+                            )
+                        )
+                    }
+                    if (isEditable && undoWarnings.isNotEmpty()) {
+                        add(
+                            LiquidMenuEntry.Action(
+                                id = "undo_notes",
+                                label = if (isRu) "Заметки Undo" else "Undo notes",
+                                icon = Icons.Default.Info,
+                                checked = showUndoNotes,
+                                onClick = { showUndoNotes = !showUndoNotes }
+                            )
+                        )
+                    }
+                }
+                LiquidFlowMenuButton(
+                    entries = moreEntries,
+                    icon = Icons.Default.MoreVert,
+                    contentDescription = str.moreActions,
+                    active = tab.freezeFirstColumn || tab.hiddenColumns.isNotEmpty() || tab.multiSelectMode || showUndoNotes,
+                    activeColor = IdeColors.Primary,
+                    inactiveTint = IdeColors.OnSurface,
+                    size = 32.dp,
+                    iconSize = 18.dp,
+                    menuWidth = 236.dp,
+                    preferAlignEnd = true
+                )
+            }
         }
 
         // Collapsible Undo Info Pill Note (only shown when user taps the tiny ⓘ icon)
@@ -420,41 +425,56 @@ fun TableDataTab(
                     iconSize = 17.dp
                 )
                 if (tab.selectedRowIndices.isNotEmpty()) {
-                    Box {
-                        HyperIconButton(
-                            icon = Icons.Default.FileDownload,
-                            contentDescription = "Export selected",
-                            onClick = { showSelectedExportMenu = true },
-                            active = showSelectedExportMenu,
-                            activeColor = IdeColors.Primary,
-                            size = 32.dp,
-                            iconSize = 17.dp
-                        )
-                        DropdownMenu(
-                            expanded = showSelectedExportMenu,
-                            onDismissRequest = { showSelectedExportMenu = false }
-                        ) {
-                            ExportFormat.entries.forEach { fmt ->
-                                DropdownMenuItem(
-                                    text = { Text("Selected -> ${fmt.label}") },
-                                    onClick = {
-                                        showSelectedExportMenu = false
-                                        viewModel.exportSelectedRows(fmt)
-                                    }
-                                )
-                            }
-                        }
-                    }
+                    LiquidFlowMenuButton(
+                        entries = listOf(
+                            LiquidMenuEntry.Header(
+                                if (isRu) "Экспорт выбранных (${tab.selectedRowIndices.size})"
+                                else "Export selected (${tab.selectedRowIndices.size})"
+                            )
+                        ) + ExportFormat.entries.map { fmt ->
+                            LiquidMenuEntry.Action(
+                                id = "exp_sel_${fmt.name}",
+                                label = "Selected → ${fmt.label}",
+                                icon = Icons.Default.FileDownload,
+                                onClick = { viewModel.exportSelectedRows(fmt) }
+                            )
+                        },
+                        icon = Icons.Default.FileDownload,
+                        contentDescription = "Export selected",
+                        activeColor = IdeColors.Primary,
+                        inactiveTint = IdeColors.Primary,
+                        size = 32.dp,
+                        iconSize = 17.dp,
+                        menuWidth = 220.dp,
+                        preferAlignEnd = true
+                    )
                     if (isEditable) {
-                        HyperIconButton(
-                            icon = Icons.Default.Delete,
-                            contentDescription = str.delete,
-                            onClick = { showBulkDeleteConfirm = true },
-                            active = true,
-                            activeColor = IdeColors.Error,
-                            size = 32.dp,
-                            iconSize = 17.dp
-                        )
+                        if (state.settings.deleteConfirmMode == DeleteConfirmMode.SINGLE) {
+                            LiquidFlowConfirmButton(
+                                title = if (isRu) "Удалить ${tab.selectedRowIndices.size} строк?" else "Delete ${tab.selectedRowIndices.size} rows?",
+                                description = if (isRu) "Таблица: ${table.name}" else "Table: ${table.name}",
+                                confirmLabel = str.delete,
+                                cancelLabel = str.cancel,
+                                onConfirm = { viewModel.deleteSelectedRows() },
+                                icon = Icons.Default.Delete,
+                                contentDescription = str.delete,
+                                inactiveTint = IdeColors.Error,
+                                activeColor = IdeColors.Error,
+                                size = 32.dp,
+                                iconSize = 17.dp,
+                                preferAlignEnd = true
+                            )
+                        } else {
+                            HyperIconButton(
+                                icon = Icons.Default.Delete,
+                                contentDescription = str.delete,
+                                onClick = { showBulkDeleteConfirm = true },
+                                active = true,
+                                activeColor = IdeColors.Error,
+                                size = 32.dp,
+                                iconSize = 17.dp
+                            )
+                        }
                     }
                 }
                 HyperIconButton(
@@ -595,21 +615,30 @@ fun TableDataTab(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Live Auto-Refresh chip (Off -> 5s -> 10s -> 30s)
-                    HyperChip(
-                        selected = tab.autoRefreshSec > 0,
-                        onClick = {
-                            val next = when (tab.autoRefreshSec) {
-                                0 -> 5
-                                5 -> 10
-                                10 -> 30
-                                else -> 0
-                            }
-                            viewModel.setTableAutoRefresh(next)
+                    // Live Auto-Refresh Liquid Flow menu (Off / 5s / 10s / 30s)
+                    LiquidFlowMenuButton(
+                        entries = listOf(0, 5, 10, 30).map { sec ->
+                            LiquidMenuEntry.Action(
+                                id = "live_$sec",
+                                label = if (sec == 0) str.autoRefreshOff else "Live ${sec}s",
+                                checked = tab.autoRefreshSec == sec,
+                                tint = if (sec > 0 && tab.autoRefreshSec == sec) IdeColors.Success else null,
+                                onClick = { viewModel.setTableAutoRefresh(sec) }
+                            )
                         },
-                        label = if (tab.autoRefreshSec == 0) str.autoRefreshOff else "Live ${tab.autoRefreshSec}s",
+                        active = tab.autoRefreshSec > 0,
                         activeColor = IdeColors.Success,
-                        fontSizeSp = 10.5f
+                        menuWidth = 172.dp,
+                        preferAlignEnd = false,
+                        trigger = { isOpen ->
+                            HyperChip(
+                                selected = tab.autoRefreshSec > 0 || isOpen,
+                                onClick = {},
+                                label = if (tab.autoRefreshSec == 0) str.autoRefreshOff else "Live ${tab.autoRefreshSec}s",
+                                activeColor = IdeColors.Success,
+                                fontSizeSp = 10.5f
+                            )
+                        }
                     )
 
                     // Filter Presets chip
@@ -622,16 +651,28 @@ fun TableDataTab(
                         modifier = Modifier.hyperAnchor(presetsAnchor)
                     )
 
-                    // Operator selector chip (cycles Contains -> Equals -> Starts With)
-                    HyperChip(
-                        selected = tab.searchOperator != SearchOperator.CONTAINS,
-                        onClick = {
-                            val ops = SearchOperator.entries
-                            val next = ops[(tab.searchOperator.ordinal + 1) % ops.size]
-                            viewModel.setSearchOperator(next)
+                    // Operator selector Liquid Flow menu
+                    LiquidFlowMenuButton(
+                        entries = SearchOperator.entries.map { op ->
+                            LiquidMenuEntry.Action(
+                                id = "op_${op.name}",
+                                label = if (isRu) op.labelRu else op.labelEn,
+                                checked = tab.searchOperator == op,
+                                onClick = { viewModel.setSearchOperator(op) }
+                            )
                         },
-                        label = if (isRu) tab.searchOperator.labelRu else tab.searchOperator.labelEn,
-                        fontSizeSp = 10.5f
+                        active = tab.searchOperator != SearchOperator.CONTAINS,
+                        activeColor = IdeColors.Primary,
+                        menuWidth = 186.dp,
+                        preferAlignEnd = false,
+                        trigger = { isOpen ->
+                            HyperChip(
+                                selected = tab.searchOperator != SearchOperator.CONTAINS || isOpen,
+                                onClick = {},
+                                label = if (isRu) tab.searchOperator.labelRu else tab.searchOperator.labelEn,
+                                fontSizeSp = 10.5f
+                            )
+                        }
                     )
 
                     HyperChip(
@@ -824,30 +865,30 @@ fun TableDataTab(
                             modifier = Modifier.weight(1f)
                         )
 
-                        Box {
-                            HyperButton(
-                                onClick = { showPageSizeMenu = true },
-                                style = HyperButtonStyle.TONAL,
-                                active = showPageSizeMenu,
-                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
-                            ) {
-                                Text("${str.pageLimit}: ${tab.pageSize}", fontSize = 11.sp)
-                            }
-                            DropdownMenu(
-                                expanded = showPageSizeMenu,
-                                onDismissRequest = { showPageSizeMenu = false }
-                            ) {
-                                listOf(50, 100, 500, 1000).forEach { sz ->
-                                    DropdownMenuItem(
-                                        text = { Text("$sz ${str.rowsWord}") },
-                                        onClick = {
-                                            showPageSizeMenu = false
-                                            viewModel.setPageSize(sz)
-                                        }
-                                    )
+                        LiquidFlowMenuButton(
+                            entries = listOf(50, 100, 500, 1000).map { sz ->
+                                LiquidMenuEntry.Action(
+                                    id = "page_$sz",
+                                    label = "$sz ${str.rowsWord}",
+                                    checked = tab.pageSize == sz,
+                                    onClick = { viewModel.setPageSize(sz) }
+                                )
+                            },
+                            activeColor = IdeColors.Primary,
+                            menuWidth = 176.dp,
+                            preferAlignEnd = true,
+                            preferAbove = true,
+                            trigger = { isOpen ->
+                                HyperButton(
+                                    onClick = {},
+                                    style = HyperButtonStyle.TONAL,
+                                    active = isOpen,
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Text("${str.pageLimit}: ${tab.pageSize}", fontSize = 11.sp)
                                 }
                             }
-                        }
+                        )
 
                         HyperIconButton(
                             icon = Icons.Default.ChevronLeft,

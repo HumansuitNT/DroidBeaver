@@ -26,8 +26,11 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
@@ -35,6 +38,7 @@ import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.components.HyperButton
 import com.droidbeaver.app.ui.components.HyperButtonStyle
 import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.LiquidFlowSliderButton
 import com.droidbeaver.app.ui.theme.IdeColors
 import com.droidbeaver.app.ui.theme.LocalIdePalette
 
@@ -50,6 +54,7 @@ fun ErDiagramTab(
     val str = L10n
     var scale by remember { mutableFloatStateOf(0.9f) }
     var pan by remember { mutableStateOf(Offset(40f, 40f)) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     val latestScale by rememberUpdatedState(scale)
     val latestPan by rememberUpdatedState(pan)
@@ -172,6 +177,7 @@ fun ErDiagramTab(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .onSizeChanged { canvasSize = it }
                     .pointerInput(Unit) {
                         detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
                             val oldScale = scale
@@ -288,6 +294,34 @@ fun ErDiagramTab(
                         }
                     }
                 }
+
+                // Floating Liquid Flow zoom slider (35% - 220%)
+                LiquidFlowSliderButton(
+                    value = scale,
+                    valueRange = 0.35f..2.2f,
+                    onValueChange = { newScale ->
+                        val clamped = newScale.coerceIn(0.35f, 2.2f)
+                        val oldScale = scale
+                        if (oldScale > 0.001f) {
+                            val center = if (canvasSize.width > 0 && canvasSize.height > 0) {
+                                Offset(canvasSize.width / 2f, canvasSize.height / 2f)
+                            } else {
+                                Offset.Zero
+                            }
+                            val zoomRatio = clamped / oldScale
+                            pan = center - (center - pan) * zoomRatio
+                        }
+                        scale = clamped
+                    },
+                    onReset = {
+                        scale = 0.9f
+                        pan = Offset(40f, 40f)
+                    },
+                    labelFormatter = { v -> "${(v * 100f).roundToInt()}%" },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(16.dp)
+                )
             }
         }
     }

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Speed
@@ -73,6 +74,9 @@ import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphDialog
 import com.droidbeaver.app.ui.components.HyperMorphSheet
+import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
+import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
+import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
@@ -136,7 +140,6 @@ fun SqlEditorTab(
     var showHistory by remember { mutableStateOf(false) }
     var showSavedScripts by remember { mutableStateOf(false) }
     var showSaveScriptDialog by remember { mutableStateOf(false) }
-    var showExportMenu by remember { mutableStateOf(false) }
     var showChartDialog by remember { mutableStateOf(false) }
     var pendingDestructiveSql by remember { mutableStateOf<String?>(null) }
     var deletingScript by remember { mutableStateOf<SavedScript?>(null) }
@@ -176,12 +179,11 @@ fun SqlEditorTab(
             .fillMaxSize()
             .background(IdeColors.Background)
     ) {
-        // Primary SQL Toolbar
+        // Balanced Primary SQL Toolbar: Run/Stop, At Cursor, Expand, Clear (Liquid), ⋮ (Liquid)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(IdeColors.Surface)
-                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -231,6 +233,8 @@ fun SqlEditorTab(
                 }
             }
 
+            Spacer(Modifier.weight(1f))
+
             HyperIconButton(
                 icon = if (editorExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                 contentDescription = if (editorExpanded) str.collapseEditor else str.expandEditor,
@@ -239,118 +243,125 @@ fun SqlEditorTab(
                 size = 34.dp,
                 iconSize = 19.dp
             )
-            HyperIconButton(
-                icon = Icons.Default.Speed,
-                contentDescription = "EXPLAIN",
-                onClick = { viewModel.explainSql(selectedText.ifEmpty { tfv.text }) },
-                enabled = !sqlTab.isRunning && tfv.text.isNotBlank(),
-                inactiveTint = IdeColors.Primary,
-                activeColor = IdeColors.Primary,
-                size = 34.dp,
-                iconSize = 18.dp
-            )
-            HyperIconButton(
-                icon = Icons.Default.AutoFixHigh,
-                contentDescription = "Format SQL",
-                onClick = { viewModel.beautifySql() },
-                enabled = tfv.text.isNotBlank(),
-                inactiveTint = IdeColors.SqlFunction,
-                activeColor = IdeColors.SqlFunction,
-                size = 34.dp,
-                iconSize = 18.dp
-            )
-            if (!state.isReadOnly) {
-                HyperIconButton(
-                    icon = Icons.Default.FileUpload,
-                    contentDescription = "Import .sql",
-                    onClick = { sqlDumpPicker.launch(arrayOf("*/*")) },
-                    inactiveTint = IdeColors.Warning,
-                    activeColor = IdeColors.Warning,
-                    size = 34.dp,
-                    iconSize = 18.dp
-                )
-            }
 
-            val activeRes = sqlTab.activeResult
-            if (activeRes != null && activeRes.isTabular && activeRes.columns.size >= 2 && activeRes.rows.isNotEmpty()) {
-                HyperIconButton(
-                    icon = Icons.Default.BarChart,
-                    contentDescription = str.chart,
-                    onClick = { showChartDialog = true },
-                    active = showChartDialog,
-                    activeColor = IdeColors.Success,
-                    inactiveTint = IdeColors.Success,
-                    size = 34.dp,
-                    iconSize = 18.dp
-                )
-            }
-
-            if (activeRes != null && activeRes.isTabular && !(sqlTab.error != null && sqlTab.results.isEmpty())) {
-                Box {
-                    HyperIconButton(
-                        icon = Icons.Default.FileDownload,
-                        contentDescription = "Export",
-                        onClick = { showExportMenu = true },
-                        active = showExportMenu,
-                        activeColor = IdeColors.Primary,
-                        inactiveTint = IdeColors.Primary,
-                        size = 34.dp,
-                        iconSize = 18.dp
-                    )
-                    DropdownMenu(expanded = showExportMenu, onDismissRequest = { showExportMenu = false }) {
-                        ExportFormat.entries.forEach { fmt ->
-                            DropdownMenuItem(
-                                text = { Text("Export ${fmt.label}") },
-                                onClick = {
-                                    showExportMenu = false
-                                    viewModel.exportActiveSqlResult(fmt)
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            HyperIconButton(
-                icon = Icons.Default.BookmarkAdd,
-                contentDescription = str.saveSqlScriptTitle,
-                onClick = { showSaveScriptDialog = true },
-                enabled = tfv.text.isNotBlank(),
-                active = showSaveScriptDialog,
-                activeColor = IdeColors.Warning,
-                inactiveTint = IdeColors.Warning,
-                size = 34.dp,
-                iconSize = 18.dp,
-                modifier = Modifier.hyperAnchor(saveScriptAnchor)
-            )
-            HyperIconButton(
-                icon = Icons.Default.Bookmark,
-                contentDescription = str.savedScripts,
-                onClick = { showSavedScripts = true },
-                active = showSavedScripts,
-                size = 34.dp,
-                iconSize = 18.dp,
-                modifier = Modifier.hyperAnchor(savedScriptsAnchor)
-            )
-            HyperIconButton(
-                icon = Icons.Default.History,
-                contentDescription = str.history,
-                onClick = { showHistory = true },
-                active = showHistory,
-                size = 34.dp,
-                iconSize = 18.dp,
-                modifier = Modifier.hyperAnchor(historyAnchor)
-            )
-            HyperIconButton(
-                icon = Icons.Default.ClearAll,
-                contentDescription = str.clear,
-                onClick = {
+            LiquidFlowConfirmButton(
+                title = str.clearSqlTitle,
+                description = str.clearSqlDesc,
+                confirmLabel = str.clear,
+                cancelLabel = str.cancel,
+                onConfirm = {
                     tfv = TextFieldValue("")
                     viewModel.updateSqlText("")
                 },
+                enabled = tfv.text.isNotBlank(),
+                icon = Icons.Default.ClearAll,
+                contentDescription = str.clear,
                 inactiveTint = IdeColors.OnSurfaceMuted,
+                activeColor = IdeColors.Error,
                 size = 34.dp,
-                iconSize = 18.dp
+                iconSize = 18.dp,
+                preferAlignEnd = true
+            )
+
+            val activeRes = sqlTab.activeResult
+            val canChart = activeRes != null && activeRes.isTabular && activeRes.columns.size >= 2 && activeRes.rows.isNotEmpty()
+            val canExport = activeRes != null && activeRes.isTabular && !(sqlTab.error != null && sqlTab.results.isEmpty())
+            val moreSqlEntries = buildList {
+                add(
+                    LiquidMenuEntry.Action(
+                        id = "explain",
+                        label = "EXPLAIN",
+                        icon = Icons.Default.Speed,
+                        tint = IdeColors.Primary,
+                        enabled = !sqlTab.isRunning && tfv.text.isNotBlank(),
+                        onClick = { viewModel.explainSql(selectedText.ifEmpty { tfv.text }) }
+                    )
+                )
+                add(
+                    LiquidMenuEntry.Action(
+                        id = "format",
+                        label = "Format SQL",
+                        icon = Icons.Default.AutoFixHigh,
+                        tint = IdeColors.SqlFunction,
+                        enabled = tfv.text.isNotBlank(),
+                        onClick = { viewModel.beautifySql() }
+                    )
+                )
+                if (canChart) {
+                    add(
+                        LiquidMenuEntry.Action(
+                            id = "chart",
+                            label = str.chart,
+                            icon = Icons.Default.BarChart,
+                            tint = IdeColors.Success,
+                            onClick = { showChartDialog = true }
+                        )
+                    )
+                }
+                if (canExport) {
+                    add(LiquidMenuEntry.Divider)
+                    ExportFormat.entries.forEach { fmt ->
+                        add(
+                            LiquidMenuEntry.Action(
+                                id = "sql_exp_${fmt.name}",
+                                label = "Export ${fmt.label}",
+                                icon = Icons.Default.FileDownload,
+                                tint = IdeColors.Primary,
+                                onClick = { viewModel.exportActiveSqlResult(fmt) }
+                            )
+                        )
+                    }
+                }
+                add(LiquidMenuEntry.Divider)
+                if (!state.isReadOnly) {
+                    add(
+                        LiquidMenuEntry.Action(
+                            id = "import_sql",
+                            label = "Import .sql",
+                            icon = Icons.Default.FileUpload,
+                            tint = IdeColors.Warning,
+                            onClick = { sqlDumpPicker.launch(arrayOf("*/*")) }
+                        )
+                    )
+                }
+                add(
+                    LiquidMenuEntry.Action(
+                        id = "save_script",
+                        label = str.saveSqlScriptTitle,
+                        icon = Icons.Default.BookmarkAdd,
+                        tint = IdeColors.Warning,
+                        enabled = tfv.text.isNotBlank(),
+                        onClick = { showSaveScriptDialog = true }
+                    )
+                )
+                add(
+                    LiquidMenuEntry.Action(
+                        id = "saved_scripts",
+                        label = str.savedScripts,
+                        icon = Icons.Default.Bookmark,
+                        onClick = { showSavedScripts = true }
+                    )
+                )
+                add(
+                    LiquidMenuEntry.Action(
+                        id = "history",
+                        label = str.history,
+                        icon = Icons.Default.History,
+                        onClick = { showHistory = true }
+                    )
+                )
+            }
+            LiquidFlowMenuButton(
+                entries = moreSqlEntries,
+                icon = Icons.Default.MoreVert,
+                contentDescription = str.moreActions,
+                active = showChartDialog || showSaveScriptDialog || showSavedScripts || showHistory,
+                activeColor = IdeColors.Primary,
+                inactiveTint = IdeColors.OnSurface,
+                size = 34.dp,
+                iconSize = 19.dp,
+                menuWidth = 236.dp,
+                preferAlignEnd = true
             )
         }
 

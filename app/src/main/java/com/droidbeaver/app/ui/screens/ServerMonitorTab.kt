@@ -20,6 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.ServerProcessInfo
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
@@ -28,6 +29,9 @@ import com.droidbeaver.app.ui.components.HyperButton
 import com.droidbeaver.app.ui.components.HyperButtonStyle
 import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
+import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
+import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
 import kotlinx.coroutines.delay
@@ -72,21 +76,30 @@ fun ServerMonitorTab(
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f)
             )
-            // Live Auto-Refresh cycle chip (Off -> 5s -> 10s -> 30s)
-            HyperChip(
-                selected = state.monitorAutoRefreshSec > 0,
-                onClick = {
-                    val next = when (state.monitorAutoRefreshSec) {
-                        0 -> 5
-                        5 -> 10
-                        10 -> 30
-                        else -> 0
-                    }
-                    viewModel.setMonitorAutoRefresh(next)
+            // Live Auto-Refresh Liquid Flow menu (Off / 5s / 10s / 30s)
+            LiquidFlowMenuButton(
+                entries = listOf(0, 5, 10, 30).map { sec ->
+                    LiquidMenuEntry.Action(
+                        id = "mon_live_$sec",
+                        label = if (sec == 0) str.autoRefreshOff else "Live: ${sec}s",
+                        checked = state.monitorAutoRefreshSec == sec,
+                        tint = if (sec > 0 && state.monitorAutoRefreshSec == sec) IdeColors.Success else null,
+                        onClick = { viewModel.setMonitorAutoRefresh(sec) }
+                    )
                 },
-                label = if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s",
+                active = state.monitorAutoRefreshSec > 0,
                 activeColor = IdeColors.Success,
-                fontSizeSp = 10.5f
+                menuWidth = 176.dp,
+                preferAlignEnd = true,
+                trigger = { isOpen ->
+                    HyperChip(
+                        selected = state.monitorAutoRefreshSec > 0 || isOpen,
+                        onClick = {},
+                        label = if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s",
+                        activeColor = IdeColors.Success,
+                        fontSizeSp = 10.5f
+                    )
+                }
             )
             HyperIconButton(
                 icon = Icons.Default.Refresh,
@@ -189,15 +202,32 @@ fun ServerMonitorTab(
                                     }
                                 }
                                 if (!state.isReadOnly && proc.id.isNotBlank()) {
-                                    HyperIconButton(
-                                        icon = Icons.Default.Close,
-                                        contentDescription = "KILL",
-                                        onClick = { killCandidate = proc },
-                                        active = true,
-                                        activeColor = IdeColors.Error,
-                                        size = 32.dp,
-                                        iconSize = 16.dp
-                                    )
+                                    if (state.settings.deleteConfirmMode == DeleteConfirmMode.SINGLE) {
+                                        LiquidFlowConfirmButton(
+                                            title = "KILL #${proc.id}",
+                                            description = "${proc.user}: ${proc.query.take(80)}",
+                                            confirmLabel = "KILL",
+                                            cancelLabel = str.cancel,
+                                            onConfirm = { viewModel.killServerProcess(proc.id) },
+                                            icon = Icons.Default.Close,
+                                            contentDescription = "KILL",
+                                            inactiveTint = IdeColors.Error,
+                                            activeColor = IdeColors.Error,
+                                            size = 32.dp,
+                                            iconSize = 16.dp,
+                                            preferAlignEnd = true
+                                        )
+                                    } else {
+                                        HyperIconButton(
+                                            icon = Icons.Default.Close,
+                                            contentDescription = "KILL",
+                                            onClick = { killCandidate = proc },
+                                            active = true,
+                                            activeColor = IdeColors.Error,
+                                            size = 32.dp,
+                                            iconSize = 16.dp
+                                        )
+                                    }
                                 }
                             }
                         }

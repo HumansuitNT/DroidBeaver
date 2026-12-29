@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -21,6 +22,7 @@ import com.droidbeaver.app.ui.components.HyperScreenMorph
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.AirplanemodeActive
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
@@ -60,6 +63,7 @@ import com.droidbeaver.app.data.NetworkDiagnostics
 import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.ConnectionConfig
 import com.droidbeaver.app.model.DatabaseType
+import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.model.SslMode
 import com.droidbeaver.app.ui.AppUiState
@@ -70,6 +74,9 @@ import com.droidbeaver.app.ui.components.HyperButtonStyle
 import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphDialog
+import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
+import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
+import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.SecureDialogWindow
 import com.droidbeaver.app.ui.components.SshHostKeyPromptDialog
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
@@ -101,6 +108,33 @@ fun ConnectionsScreen(
     var showEditor by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<ConnectionConfig?>(null) }
     var showSecurityDialog by remember { mutableStateOf(false) }
+    var pendingQuickBackupUri by remember { mutableStateOf<Uri?>(null) }
+
+    val sqliteQuickPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importSqliteFile(uri) { res ->
+                res.onSuccess { path ->
+                    val cfg = ConnectionConfig(
+                        name = path.substringAfterLast('/').ifBlank { "SQLite DB" },
+                        type = DatabaseType.SQLITE,
+                        filePath = path,
+                        envTag = EnvironmentTag.LOCAL
+                    )
+                    viewModel.saveConnection(cfg)
+                    viewModel.connect(cfg)
+                }.onFailure { err ->
+                    viewModel.showBanner(err.localizedMessage ?: "SQLite import error")
+                }
+            }
+        }
+    }
+    val backupQuickPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) pendingQuickBackupUri = uri
+    }
 
     val fabAnchor = rememberHyperAnchor()
     val securityAnchor = rememberHyperAnchor()
@@ -208,20 +242,59 @@ fun ConnectionsScreen(
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = {
-                    editingConfig = null
-                    editorAnchor = fabAnchor
-                    showEditor = true
-                },
-                shape = RoundedCornerShape(18.dp),
-                containerColor = IdeColors.Primary,
-                contentColor = Color.White,
-                modifier = Modifier
-                    .hyperAnchor(fabAnchor)
-                    .hyperTactile(pressedScale = 0.93f, maxTiltDeg = 7.5f, glowColor = Color.White),
-                icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                text = { Text(str.newConnection, fontWeight = FontWeight.SemiBold) }
+            LiquidFlowMenuButton(
+                entries = listOf(
+                    LiquidMenuEntry.Action(
+                        id = "new_conn",
+                        label = str.newConnection,
+                        icon = Icons.Default.Add,
+                        onClick = {
+                            editingConfig = null
+                            editorAnchor = fabAnchor
+                            showEditor = true
+                        }
+                    ),
+                    LiquidMenuEntry.Action(
+                        id = "open_sqlite",
+                        label = str.openSqliteFile,
+                        icon = Icons.Default.FolderOpen,
+                        onClick = { sqliteQuickPicker.launch(arrayOf("*/*")) }
+                    ),
+                    LiquidMenuEntry.Action(
+                        id = "import_backup",
+                        label = str.importBackup,
+                        icon = Icons.Default.FileUpload,
+                        onClick = { backupQuickPicker.launch(arrayOf("*/*")) }
+                    )
+                ),
+                icon = Icons.Default.Add,
+                contentDescription = str.newConnection,
+                activeColor = IdeColors.Primary,
+                size = 56.dp,
+                iconSize = 26.dp,
+                shape = CircleShape,
+                menuWidth = 236.dp,
+                preferAlignEnd = true,
+                preferAbove = true,
+                modifier = Modifier.hyperAnchor(fabAnchor),
+                trigger = { isOpen ->
+                    Surface(
+                        color = IdeColors.Primary,
+                        contentColor = Color.White,
+                        shape = CircleShape,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.size(56.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = str.newConnection,
+                                tint = Color.White.copy(alpha = if (isOpen) 0.4f else 1f),
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                }
             )
         }
     ) { padding ->
@@ -336,12 +409,14 @@ fun ConnectionsScreen(
                             ConnectionCard(
                                 config = conn,
                                 anchor = cardAnchor,
+                                deleteConfirmMode = state.settings.deleteConfirmMode,
                                 onConnect = { viewModel.connect(conn) },
                                 onEdit = {
                                     editingConfig = conn
                                     editorAnchor = cardAnchor
                                     showEditor = true
                                 },
+                                onDeleteImmediate = { viewModel.deleteConnection(conn.id) },
                                 onDelete = { deleteCandidate = conn }
                             )
                         }
@@ -555,6 +630,47 @@ fun ConnectionsScreen(
         }
     }
 
+    pendingQuickBackupUri?.let { uri ->
+        var masterPass by remember(uri) { mutableStateOf("") }
+        HyperMorphDialog(
+            visible = true,
+            onDismissRequest = { pendingQuickBackupUri = null },
+            screenProtection = secureDialogs
+        ) {
+            Text(
+                if (isRu) "Расшифровка бэкапа" else "Decrypt Backup",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                color = IdeColors.OnSurface
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = masterPass,
+                onValueChange = { masterPass = it },
+                label = { Text(if (isRu) "Введите мастер-пароль" else "Enter master password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { pendingQuickBackupUri = null }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
+                    enabled = masterPass.isNotEmpty(),
+                    onClick = {
+                        viewModel.importEncryptedBackup(uri, masterPass)
+                        pendingQuickBackupUri = null
+                    },
+                    style = HyperButtonStyle.FILLED
+                ) {
+                    Text(if (isRu) "Восстановить" else "Restore", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
     state.pendingSshHostKeyPrompt?.let { prompt ->
         SshHostKeyPromptDialog(
             prompt = prompt,
@@ -569,10 +685,13 @@ fun ConnectionsScreen(
 private fun ConnectionCard(
     config: ConnectionConfig,
     anchor: HyperAnchorBounds,
+    deleteConfirmMode: DeleteConfirmMode,
     onConnect: () -> Unit,
     onEdit: () -> Unit,
+    onDeleteImmediate: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val str = L10n
     val cardBorder = if (config.envTag != EnvironmentTag.NONE) {
         Color(config.envTag.colorHex)
     } else {
@@ -685,15 +804,32 @@ private fun ConnectionCard(
                         size = 34.dp,
                         iconSize = 17.dp
                     )
-                    HyperIconButton(
-                        icon = Icons.Default.Delete,
-                        contentDescription = "Удалить",
-                        onClick = onDelete,
-                        inactiveTint = IdeColors.OnSurfaceMuted,
-                        activeColor = IdeColors.Error,
-                        size = 34.dp,
-                        iconSize = 17.dp
-                    )
+                    if (deleteConfirmMode == DeleteConfirmMode.SINGLE) {
+                        LiquidFlowConfirmButton(
+                            title = str.deleteConnectionTitle,
+                            description = config.name,
+                            confirmLabel = str.delete,
+                            cancelLabel = str.cancel,
+                            onConfirm = onDeleteImmediate,
+                            icon = Icons.Default.Delete,
+                            contentDescription = str.delete,
+                            inactiveTint = IdeColors.OnSurfaceMuted,
+                            activeColor = IdeColors.Error,
+                            size = 34.dp,
+                            iconSize = 17.dp,
+                            preferAlignEnd = true
+                        )
+                    } else {
+                        HyperIconButton(
+                            icon = Icons.Default.Delete,
+                            contentDescription = str.delete,
+                            onClick = onDelete,
+                            inactiveTint = IdeColors.OnSurfaceMuted,
+                            activeColor = IdeColors.Error,
+                            size = 34.dp,
+                            iconSize = 17.dp
+                        )
+                    }
                     HyperIconButton(
                         icon = Icons.Default.PlayArrow,
                         contentDescription = "Подключиться",

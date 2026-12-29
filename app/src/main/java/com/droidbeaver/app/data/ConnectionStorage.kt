@@ -13,6 +13,8 @@ import com.droidbeaver.app.model.DatabaseType
 import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.EnvironmentTag
 import com.droidbeaver.app.model.KnownHostEntry
+import com.droidbeaver.app.model.LiquidGlassStyle
+import com.droidbeaver.app.model.LiquidMotionPreset
 import com.droidbeaver.app.model.QueryHistoryItem
 import com.droidbeaver.app.model.RowDensity
 import com.droidbeaver.app.model.SavedFilterPreset
@@ -405,7 +407,13 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             autoLockSeconds = prefs.getInt(KEY_AUTO_LOCK_SEC, 60),
             autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATES, true),
             screenProtection = prefs.getBoolean(KEY_SCREEN_PROTECTION, false),
-            hasPin = pinPresent
+            hasPin = pinPresent,
+            liquidGlassStyle = runCatching {
+                LiquidGlassStyle.valueOf(prefs.getString(KEY_LIQUID_GLASS_STYLE, LiquidGlassStyle.FROSTED.name) ?: LiquidGlassStyle.FROSTED.name)
+            }.getOrDefault(LiquidGlassStyle.FROSTED),
+            liquidMotionPreset = runCatching {
+                LiquidMotionPreset.valueOf(prefs.getString(KEY_LIQUID_MOTION_PRESET, LiquidMotionPreset.SMOOTH.name) ?: LiquidMotionPreset.SMOOTH.name)
+            }.getOrDefault(LiquidMotionPreset.SMOOTH)
         )
     }
 
@@ -430,6 +438,8 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             .putInt(KEY_AUTO_LOCK_SEC, s.autoLockSeconds)
             .putBoolean(KEY_AUTO_UPDATES, s.autoCheckUpdates)
             .putBoolean(KEY_SCREEN_PROTECTION, s.screenProtection)
+            .putString(KEY_LIQUID_GLASS_STYLE, s.liquidGlassStyle.name)
+            .putString(KEY_LIQUID_MOTION_PRESET, s.liquidMotionPreset.name)
 
         if (s.pinCode.isNotEmpty()) {
             val stored = if (PinSecurityHelper.isPinHash(s.pinCode)) {
@@ -646,5 +656,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         private const val KEY_AUTO_UPDATES = "settings_auto_updates"
         private const val KEY_SCREEN_PROTECTION = "settings_screen_protection"
         private const val KEY_LAST_RELEASE_TAG = "last_release_tag"
+        private const val KEY_LIQUID_GLASS_STYLE = "settings_liquid_glass_style"
+        private const val KEY_LIQUID_MOTION_PRESET = "settings_liquid_motion_preset"
     }
 }

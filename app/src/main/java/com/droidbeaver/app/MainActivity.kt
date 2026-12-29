@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.droidbeaver.app.ui.components.LiquidFlowOverlayHost
+import com.droidbeaver.app.ui.components.LocalLiquidFlowController
 import com.droidbeaver.app.ui.components.hyperPointerTracker
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -178,11 +180,20 @@ class MainActivity : FragmentActivity() {
 
                 val emphasizedEasing = remember { CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f) }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .hyperPointerTracker()
+                LiquidFlowOverlayHost(
+                    style = state.settings.liquidGlassStyle,
+                    preset = state.settings.liquidMotionPreset,
+                    darkTheme = darkTheme
                 ) {
+                    val liquidController = LocalLiquidFlowController.current
+                    LaunchedEffect(screenRoute) {
+                        liquidController?.dismissImmediate()
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .hyperPointerTracker()
+                    ) {
                     // Underlying destination preview revealed only when back will actually leave the screen
                     if (smoothBackProgress > 0.005f && canPredictiveBack && showFullBackPreview) {
                         val underScale = 0.95f + 0.05f * smoothBackProgress
@@ -283,7 +294,8 @@ class MainActivity : FragmentActivity() {
                                     onClose = { vm.closeSettings() }
                                 )
                                 1 -> ConnectionsScreen(state = state, viewModel = vm)
-                                else -> WorkspaceScreen(state = state, viewModel = vm)
+                                    else -> WorkspaceScreen(state = state, viewModel = vm)
+                                }
                             }
                         }
                     }

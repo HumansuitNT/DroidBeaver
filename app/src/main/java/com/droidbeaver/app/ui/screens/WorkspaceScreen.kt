@@ -47,6 +47,8 @@ import com.droidbeaver.app.ui.components.HyperButton
 import com.droidbeaver.app.ui.components.HyperButtonStyle
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphSheet
+import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
+import com.droidbeaver.app.ui.components.LocalLiquidFlowController
 import com.droidbeaver.app.ui.components.SshHostKeyPromptDialog
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
@@ -66,7 +68,12 @@ fun WorkspaceScreen(
     val str = L10n
     var showAuditDialog by remember { mutableStateOf(false) }
     val auditAnchor = rememberHyperAnchor()
+    val liquidController = LocalLiquidFlowController.current
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(state.currentTab) {
+        liquidController?.dismissImmediate()
+    }
 
     BackHandler(enabled = state.currentTab != WorkspaceTab.NAVIGATOR) {
         viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR)
@@ -118,11 +125,20 @@ fun WorkspaceScreen(
                     },
                     navigationIcon = {
                         Box(modifier = Modifier.padding(start = 6.dp)) {
-                            HyperIconButton(
+                            LiquidFlowConfirmButton(
+                                title = str.disconnectConfirmTitle,
+                                description = "${active.name}\n${str.disconnectConfirmDesc}",
+                                confirmLabel = str.disconnect,
+                                cancelLabel = str.cancel,
+                                onConfirm = { viewModel.disconnect() },
                                 icon = Icons.AutoMirrored.Filled.ArrowBack,
                                 contentDescription = str.disconnect,
-                                onClick = { viewModel.disconnect() },
-                                size = 36.dp
+                                inactiveTint = IdeColors.OnSurface,
+                                activeColor = IdeColors.Error,
+                                size = 36.dp,
+                                iconSize = 20.dp,
+                                preferAlignEnd = false,
+                                preferAbove = false
                             )
                         }
                     },

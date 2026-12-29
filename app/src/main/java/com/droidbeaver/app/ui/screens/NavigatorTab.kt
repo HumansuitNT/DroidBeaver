@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
@@ -39,6 +40,7 @@ import com.droidbeaver.app.ui.MainViewModel
 import com.droidbeaver.app.ui.TableSubTab
 import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
+import com.droidbeaver.app.ui.components.LiquidFlowSearchButton
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.theme.IdeColors
 
@@ -80,6 +82,14 @@ fun NavigatorTab(
                     )
                 }
             }
+            LiquidFlowSearchButton(
+                value = state.tableSearchQuery,
+                onValueChange = { viewModel.updateTableSearch(it) },
+                placeholder = str.searchTables,
+                size = 34.dp,
+                iconSize = 18.dp,
+                preferAlignEnd = true
+            )
             if (state.tables.size >= 2) {
                 HyperIconButton(
                     icon = Icons.AutoMirrored.Filled.CompareArrows,
@@ -112,17 +122,40 @@ fun NavigatorTab(
             )
         }
 
-        // Search filter
-        OutlinedTextField(
-            value = state.tableSearchQuery,
-            onValueChange = { viewModel.updateTableSearch(it) },
-            placeholder = { Text(str.searchTables, fontSize = 13.sp) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        )
+        // Compact active filter pill (only shown when search is non-empty)
+        if (state.tableSearchQuery.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(IdeColors.PrimaryContainer.copy(alpha = 0.4f))
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    tint = IdeColors.Primary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = state.tableSearchQuery,
+                    color = IdeColors.OnSurface,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = str.clear,
+                    tint = IdeColors.OnSurfaceMuted,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable { viewModel.updateTableSearch("") }
+                )
+            }
+        }
 
         if (state.isLoadingSchema) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = IdeColors.Primary)

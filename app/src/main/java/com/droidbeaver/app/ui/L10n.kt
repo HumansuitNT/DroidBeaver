@@ -173,7 +173,19 @@ data class AppStrings(
     // Audit / Undo
     val auditLogTitle: String,
     val undo: String,
-    val reverted: String
+    val reverted: String,
+    // Liquid Flow
+    val moreActions: String,
+    val disconnectConfirmTitle: String,
+    val disconnectConfirmDesc: String,
+    val clearSqlTitle: String,
+    val clearSqlDesc: String,
+    val clearHistoryTitle: String,
+    val clearHistoryDesc: String,
+    val openSqliteFile: String,
+    val importBackup: String,
+    val zoom: String,
+    val resetZoom: String
 )
 
 val RuStrings = AppStrings(
@@ -330,7 +342,18 @@ val RuStrings = AppStrings(
     killProcessDescPrefix = "Вы уверены, что хотите принудительно завершить процесс",
     auditLogTitle = "Аудит-журнал и откат",
     undo = "Откатить",
-    reverted = "ОТКАЧЕНО"
+    reverted = "ОТКАЧЕНО",
+    moreActions = "Ещё",
+    disconnectConfirmTitle = "Отключиться?",
+    disconnectConfirmDesc = "Текущее соединение с БД будет закрыто",
+    clearSqlTitle = "Очистить SQL?",
+    clearSqlDesc = "Весь текст в текущей вкладке редактора будет удалён",
+    clearHistoryTitle = "Очистить историю?",
+    clearHistoryDesc = "Все сохранённые записи истории запросов будут удалены",
+    openSqliteFile = "Открыть SQLite-файл",
+    importBackup = "Импорт бэкапа",
+    zoom = "Масштаб",
+    resetZoom = "Сбросить"
 )
 
 val EnStrings = AppStrings(
@@ -487,7 +510,18 @@ val EnStrings = AppStrings(
     killProcessDescPrefix = "Are you sure you want to force-terminate process",
     auditLogTitle = "Audit Log & Undo",
     undo = "Undo",
-    reverted = "REVERTED"
+    reverted = "REVERTED",
+    moreActions = "More",
+    disconnectConfirmTitle = "Disconnect?",
+    disconnectConfirmDesc = "The current database session will be closed",
+    clearSqlTitle = "Clear SQL?",
+    clearSqlDesc = "All text in the current editor tab will be cleared",
+    clearHistoryTitle = "Clear history?",
+    clearHistoryDesc = "All saved query history entries will be removed",
+    openSqliteFile = "Open SQLite File",
+    importBackup = "Import Backup",
+    zoom = "Zoom",
+    resetZoom = "Reset"
 )
 
 val LocalAppStrings = staticCompositionLocalOf { RuStrings }

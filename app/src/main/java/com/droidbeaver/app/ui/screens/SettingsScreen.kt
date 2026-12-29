@@ -45,6 +45,8 @@ import com.droidbeaver.app.data.AppUpdater
 import com.droidbeaver.app.model.AccentPreset
 import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.DeleteConfirmMode
+import com.droidbeaver.app.model.LiquidGlassStyle
+import com.droidbeaver.app.model.LiquidMotionPreset
 import com.droidbeaver.app.model.RowDensity
 import com.droidbeaver.app.model.ThemeMode
 import com.droidbeaver.app.ui.AppUiState
@@ -56,6 +58,7 @@ import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphDialog
 import com.droidbeaver.app.ui.components.HyperMorphSheet
+import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
@@ -235,6 +238,44 @@ fun SettingsScreen(
                     checked = s.highRefreshRate,
                     onCheckedChange = { v -> viewModel.updateSettings { it.copy(highRefreshRate = v) } }
                 )
+
+                HorizontalDivider(color = IdeColors.Border.copy(alpha = 0.6f))
+                SettingLabel(if (isRu) "Стиль жидких меню" else "Liquid Menu Style")
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LiquidGlassStyle.entries.forEach { glassStyle ->
+                        HyperChip(
+                            selected = s.liquidGlassStyle == glassStyle,
+                            onClick = { viewModel.updateSettings { it.copy(liquidGlassStyle = glassStyle) } },
+                            label = if (isRu) glassStyle.labelRu else glassStyle.labelEn
+                        )
+                    }
+                }
+                Text(
+                    text = if (isRu) {
+                        "«Жидкое стекло» использует реальное преломление фона на Android 13+ и глянцевое стекло на более старых версиях"
+                    } else {
+                        "Liquid Glass uses real background refraction on Android 13+ and glossy glass on older versions"
+                    },
+                    color = IdeColors.OnSurfaceMuted,
+                    fontSize = 11.sp
+                )
+
+                SettingLabel(if (isRu) "Пружина меню" else "Liquid Menu Spring")
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LiquidMotionPreset.entries.forEach { preset ->
+                        HyperChip(
+                            selected = s.liquidMotionPreset == preset,
+                            onClick = { viewModel.updateSettings { it.copy(liquidMotionPreset = preset) } },
+                            label = if (isRu) preset.labelRu else preset.labelEn
+                        )
+                    }
+                }
             }
 
             // 2. Data & Table
@@ -334,17 +375,28 @@ fun SettingsScreen(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    HyperButton(
-                        onClick = { viewModel.clearQueryHistory() },
-                        style = HyperButtonStyle.TONAL,
-                        accentColor = IdeColors.Error,
-                        active = true,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(str.clear, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    }
+                    LiquidFlowConfirmButton(
+                        title = str.clearHistoryTitle,
+                        description = str.clearHistoryDesc,
+                        confirmLabel = str.clear,
+                        cancelLabel = str.cancel,
+                        onConfirm = { viewModel.clearQueryHistory() },
+                        destructive = true,
+                        preferAlignEnd = true,
+                        trigger = { isOpen ->
+                            HyperButton(
+                                onClick = {},
+                                style = HyperButtonStyle.TONAL,
+                                accentColor = IdeColors.Error,
+                                active = true,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(str.clear, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    )
                 }
             }
 
