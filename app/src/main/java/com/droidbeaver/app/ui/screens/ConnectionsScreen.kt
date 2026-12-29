@@ -78,6 +78,7 @@ import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
 import com.droidbeaver.app.ui.components.LiquidGlassTriggerBox
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
+import com.droidbeaver.app.ui.components.LocalLiquidFlowController
 import com.droidbeaver.app.ui.components.SecureDialogWindow
 import com.droidbeaver.app.ui.components.SshHostKeyPromptDialog
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
@@ -97,6 +98,7 @@ fun ConnectionsScreen(
     val context = LocalContext.current
     val isRu = state.settings.language == AppLanguage.RU
     val secureDialogs = state.settings.screenProtection || state.isAppLocked
+    val liquidController = LocalLiquidFlowController.current
     val biometricsAvailable = remember(context) {
         val mgr = BiometricManager.from(context)
         mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS ||
@@ -111,9 +113,7 @@ fun ConnectionsScreen(
     var showSecurityDialog by remember { mutableStateOf(false) }
     var pendingQuickBackupUri by remember { mutableStateOf<Uri?>(null) }
 
-    val sqliteQuickPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
+    val onSqliteUriPicked: (Uri?) -> Unit = { uri ->
         if (uri != null) {
             viewModel.importSqliteFile(uri) { res ->
                 res.onSuccess { path ->
@@ -131,10 +131,35 @@ fun ConnectionsScreen(
             }
         }
     }
-    val backupQuickPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
+    val sqliteOpenDocContract = remember { ActivityResultContracts.OpenDocument() }
+    val sqliteGetContentContract = remember { ActivityResultContracts.GetContent() }
+    val sqliteQuickPicker = rememberLauncherForActivityResult(sqliteOpenDocContract, onSqliteUriPicked)
+    val sqliteFallbackPicker = rememberLauncherForActivityResult(sqliteGetContentContract, onSqliteUriPicked)
+
+    val backupOpenDocContract = remember { ActivityResultContracts.OpenDocument() }
+    val backupGetContentContract = remember { ActivityResultContracts.GetContent() }
+    val backupQuickPicker = rememberLauncherForActivityResult(backupOpenDocContract) { uri ->
         if (uri != null) pendingQuickBackupUri = uri
+    }
+    val backupFallbackPicker = rememberLauncherForActivityResult(backupGetContentContract) { uri ->
+        if (uri != null) pendingQuickBackupUri = uri
+    }
+
+    fun launchPickerSafely(
+        primary: androidx.activity.result.ActivityResultLauncher<Array<String>>,
+        fallback: androidx.activity.result.ActivityResultLauncher<String>
+    ) {
+        liquidController?.dismissImmediate()
+        runCatching {
+            primary.launch(arrayOf("*/*"))
+        }.recoverCatching {
+            fallback.launch("*/*")
+        }.onFailure { err ->
+            viewModel.showBanner(
+                if (isRu) "Не удалось открыть выбор файла: ${err.localizedMessage.orEmpty()}"
+                else "Unable to open file picker: ${err.localizedMessage.orEmpty()}"
+            )
+        }
     }
 
     val fabAnchor = rememberHyperAnchor()
@@ -259,17 +284,18 @@ fun ConnectionsScreen(
                         id = "open_sqlite",
                         label = str.openSqliteFile,
                         icon = Icons.Default.FolderOpen,
-                        onClick = { sqliteQuickPicker.launch(arrayOf("*/*")) }
+                        onClick = { launchPickerSafely(sqliteQuickPicker, sqliteFallbackPicker) }
                     ),
                     LiquidMenuEntry.Action(
                         id = "import_backup",
                         label = str.importBackup,
                         icon = Icons.Default.FileUpload,
-                        onClick = { backupQuickPicker.launch(arrayOf("*/*")) }
+                        onClick = { launchPickerSafely(backupQuickPicker, backupFallbackPicker) }
                     )
                 ),
                 icon = Icons.Default.Add,
                 contentDescription = str.newConnection,
+                active = true,
                 activeColor = IdeColors.Primary,
                 size = 56.dp,
                 iconSize = 26.dp,
@@ -891,8 +917,9 @@ private fun ConnectionEditorDialog(
     var testMessage by remember(initial?.id, visible) { mutableStateOf<String?>(null) }
     var testSuccess by remember(initial?.id, visible) { mutableStateOf(false) }
 
+    val filePickerContract = remember { ActivityResultContracts.OpenDocument() }
     val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = filePickerContract
     ) { uri ->
         if (uri != null) {
             viewModel.importSqliteFile(uri) { res ->

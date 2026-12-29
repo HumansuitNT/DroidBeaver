@@ -77,6 +77,7 @@ import com.droidbeaver.app.ui.components.HyperMorphSheet
 import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
+import com.droidbeaver.app.ui.components.LocalLiquidFlowController
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
@@ -150,8 +151,10 @@ fun SqlEditorTab(
     val savedScriptsAnchor = rememberHyperAnchor()
     val historyAnchor = rememberHyperAnchor()
 
+    val liquidController = LocalLiquidFlowController.current
+    val sqlDumpContract = remember { ActivityResultContracts.OpenDocument() }
     val sqlDumpPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = sqlDumpContract
     ) { uri ->
         if (uri != null) viewModel.importSqlDumpFile(uri)
     }
@@ -320,7 +323,13 @@ fun SqlEditorTab(
                             label = "Import .sql",
                             icon = Icons.Default.FileUpload,
                             tint = IdeColors.Warning,
-                            onClick = { sqlDumpPicker.launch(arrayOf("*/*")) }
+                            onClick = {
+                                liquidController?.dismissImmediate()
+                                runCatching { sqlDumpPicker.launch(arrayOf("*/*")) }
+                                    .onFailure { err ->
+                                        viewModel.showBanner(err.localizedMessage ?: "File picker error")
+                                    }
+                            }
                         )
                     )
                 }

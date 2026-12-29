@@ -80,6 +80,7 @@ import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
 import com.droidbeaver.app.ui.components.LiquidGlassChip
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
+import com.droidbeaver.app.ui.components.LocalLiquidFlowController
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
@@ -168,8 +169,10 @@ fun TableDataTab(
         if (filterDraft != tab.filterWhere) filterDraft = tab.filterWhere
     }
 
+    val liquidController = LocalLiquidFlowController.current
+    val importContract = remember { ActivityResultContracts.OpenDocument() }
     val importPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = importContract
     ) { uri ->
         if (uri != null) viewModel.importDataFileIntoActiveTable(uri)
     }
@@ -308,7 +311,13 @@ fun TableDataTab(
                                 label = if (isRu) "Импорт CSV / JSON" else "Import CSV / JSON",
                                 icon = Icons.Default.FileUpload,
                                 tint = IdeColors.Warning,
-                                onClick = { importPicker.launch(arrayOf("*/*")) }
+                                onClick = {
+                                    liquidController?.dismissImmediate()
+                                    runCatching { importPicker.launch(arrayOf("*/*")) }
+                                        .onFailure { err ->
+                                            viewModel.showBanner(err.localizedMessage ?: "File picker error")
+                                        }
+                                }
                             )
                         )
                     }

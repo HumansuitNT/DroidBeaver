@@ -97,8 +97,9 @@ fun SettingsScreen(
     val knownHostsAnchor = rememberHyperAnchor()
     val exportBackupAnchor = rememberHyperAnchor()
 
+    val backupContract = remember { ActivityResultContracts.OpenDocument() }
     val backupPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = backupContract
     ) { uri ->
         if (uri != null) pendingImportBackupUri = uri
     }
@@ -383,6 +384,7 @@ fun SettingsScreen(
                         cancelLabel = str.cancel,
                         onConfirm = { viewModel.clearQueryHistory() },
                         destructive = true,
+                        active = true,
                         preferAlignEnd = true,
                         triggerInnerContent = {
                             Row(
