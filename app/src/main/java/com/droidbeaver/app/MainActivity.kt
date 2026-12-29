@@ -85,7 +85,7 @@ class MainActivity : FragmentActivity() {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
             }
 
-            val secureWindow = state.settings.screenProtection || state.settings.lockEnabled || state.isAppLocked
+            val secureWindow = state.settings.screenProtection || state.isAppLocked
 
             LaunchedEffect(secureWindow) {
                 if (secureWindow) {
@@ -119,23 +119,15 @@ class MainActivity : FragmentActivity() {
                     else -> 2
                 }
 
-                // Gmail-style Predictive Back state:
-                // - In Settings: 1st swipe immediately reveals previous screen underneath.
-                // - In DB Navigator: 1st swipe gives a subtle rubber-band nudge + arms 2.5s double-back;
-                //   2nd swipe (while armed) reveals ConnectionsScreen live underneath like Gmail and disconnects on release.
+                // 1-swipe Predictive Back with full-bleed underlying destination (no black side gaps):
+                // - In Settings: immediately reveals previous screen underneath and exits on release.
+                // - In DB Navigator: immediately reveals ConnectionsScreen underneath and disconnects on release.
+                // - In Data/SQL/ER/Monitor: WorkspaceScreen's BackHandler returns to Navigator on 1st back.
                 var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
                 var predictiveBackEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
-                var disconnectArmed by remember { mutableStateOf(false) }
                 val density = LocalDensity.current
 
-                LaunchedEffect(disconnectArmed) {
-                    if (disconnectArmed) {
-                        kotlinx.coroutines.delay(2500L)
-                        disconnectArmed = false
-                    }
-                }
                 LaunchedEffect(state.activeConnection?.id, state.showSettingsScreen) {
-                    disconnectArmed = false
                     predictiveBackProgress = 0f
                 }
 
@@ -143,7 +135,6 @@ class MainActivity : FragmentActivity() {
                     state.showSettingsScreen ||
                         (state.activeConnection != null && state.currentTab == WorkspaceTab.NAVIGATOR)
                     )
-                val showFullBackPreview = state.showSettingsScreen || disconnectArmed
 
                 PredictiveBackHandler(enabled = canPredictiveBack) { progressFlow ->
                     try {
@@ -155,13 +146,7 @@ class MainActivity : FragmentActivity() {
                         if (state.showSettingsScreen) {
                             vm.closeSettings()
                         } else if (state.activeConnection != null) {
-                            if (disconnectArmed) {
-                                disconnectArmed = false
-                                vm.disconnect()
-                            } else {
-                                disconnectArmed = true
-                                vm.showBanner(str.backPressAgainToDisconnect)
-                            }
+                            vm.disconnect()
                         }
                     } catch (_: CancellationException) {
                         predictiveBackProgress = 0f
@@ -192,20 +177,13 @@ class MainActivity : FragmentActivity() {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .background(IdeColors.Background)
                             .hyperPointerTracker()
                     ) {
-                    // Underlying destination preview revealed only when back will actually leave the screen
-                    if (smoothBackProgress > 0.005f && canPredictiveBack && showFullBackPreview) {
-                        val underScale = 0.95f + 0.05f * smoothBackProgress
-                        val dimAlpha = 0.38f * (1f - smoothBackProgress)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    scaleX = underScale
-                                    scaleY = underScale
-                                }
-                        ) {
+                    // Underlying destination rendered full-bleed (1.0 scale) so no black edge ever appears
+                    if (smoothBackProgress > 0.002f && canPredictiveBack) {
+                        val dimAlpha = 0.24f * (1f - smoothBackProgress)
+                        Box(modifier = Modifier.fillMaxSize()) {
                             if (state.showSettingsScreen && state.activeConnection != null) {
                                 WorkspaceScreen(state = state, viewModel = vm)
                             } else {
@@ -219,13 +197,11 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
-                    // Active screen: full Gmail card shrink when armed/Settings, subtle rubber-band nudge on 1st DB back
+                    // Active screen smoothly slides/shrinks over the full-bleed destination
                     val shiftSign = if (predictiveBackEdge == BackEventCompat.EDGE_LEFT) 1f else -1f
-                    val backShiftPx = with(density) {
-                        (if (showFullBackPreview) 26.dp else 10.dp).toPx()
-                    } * smoothBackProgress * shiftSign
-                    val backScale = if (showFullBackPreview) 1f - 0.14f * smoothBackProgress else 1f
-                    val backCornerDp = if (showFullBackPreview) (28f * smoothBackProgress).dp else 0.dp
+                    val backShiftPx = with(density) { 22.dp.toPx() } * smoothBackProgress * shiftSign
+                    val backScale = 1f - 0.08f * smoothBackProgress
+                    val backCornerDp = (24f * smoothBackProgress).dp
 
                     Box(
                         modifier = Modifier
@@ -235,11 +211,9 @@ class MainActivity : FragmentActivity() {
                                     scaleX = backScale
                                     scaleY = backScale
                                     translationX = backShiftPx
-                                    if (showFullBackPreview) {
-                                        shadowElevation = with(density) { (22f * smoothBackProgress).dp.toPx() }
-                                        shape = RoundedCornerShape(backCornerDp)
-                                        clip = true
-                                    }
+                                    shadowElevation = with(density) { (18f * smoothBackProgress).dp.toPx() }
+                                    shape = RoundedCornerShape(backCornerDp)
+                                    clip = true
                                 }
                             }
                     ) {

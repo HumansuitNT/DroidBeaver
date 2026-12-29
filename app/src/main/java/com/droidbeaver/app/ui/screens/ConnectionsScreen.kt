@@ -76,6 +76,7 @@ import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphDialog
 import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
+import com.droidbeaver.app.ui.components.LiquidGlassTriggerBox
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.SecureDialogWindow
 import com.droidbeaver.app.ui.components.SshHostKeyPromptDialog
@@ -95,7 +96,7 @@ fun ConnectionsScreen(
     val str = L10n
     val context = LocalContext.current
     val isRu = state.settings.language == AppLanguage.RU
-    val secureDialogs = state.settings.screenProtection || state.settings.lockEnabled
+    val secureDialogs = state.settings.screenProtection || state.isAppLocked
     val biometricsAvailable = remember(context) {
         val mgr = BiometricManager.from(context)
         mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS ||
@@ -278,21 +279,18 @@ fun ConnectionsScreen(
                 preferAbove = true,
                 modifier = Modifier.hyperAnchor(fabAnchor),
                 trigger = { isOpen ->
-                    Surface(
-                        color = IdeColors.Primary,
-                        contentColor = Color.White,
+                    LiquidGlassTriggerBox(
                         shape = CircleShape,
-                        shadowElevation = 6.dp,
+                        active = true,
+                        activeColor = IdeColors.Primary,
                         modifier = Modifier.size(56.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = str.newConnection,
-                                tint = Color.White.copy(alpha = if (isOpen) 0.4f else 1f),
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = str.newConnection,
+                            tint = IdeColors.Primary,
+                            modifier = Modifier.size(26.dp)
+                        )
                     }
                 }
             )

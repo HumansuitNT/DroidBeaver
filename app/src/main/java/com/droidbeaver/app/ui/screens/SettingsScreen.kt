@@ -59,6 +59,7 @@ import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphDialog
 import com.droidbeaver.app.ui.components.HyperMorphSheet
 import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
+import com.droidbeaver.app.ui.components.LiquidGlassChip
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
@@ -90,7 +91,7 @@ fun SettingsScreen(
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL
             ) == BiometricManager.BIOMETRIC_SUCCESS
     }
-    val secureDialogs = s.screenProtection || s.lockEnabled
+    val secureDialogs = s.screenProtection || state.isAppLocked
 
     val pinAnchor = rememberHyperAnchor()
     val knownHostsAnchor = rememberHyperAnchor()
@@ -383,18 +384,23 @@ fun SettingsScreen(
                         onConfirm = { viewModel.clearQueryHistory() },
                         destructive = true,
                         preferAlignEnd = true,
-                        trigger = { isOpen ->
-                            HyperButton(
-                                onClick = {},
-                                style = HyperButtonStyle.TONAL,
-                                accentColor = IdeColors.Error,
-                                active = true,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        triggerInnerContent = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(str.clear, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = IdeColors.Error, modifier = Modifier.size(14.dp))
+                                Text(str.clear, color = IdeColors.Error, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
+                        },
+                        trigger = { isOpen ->
+                            LiquidGlassChip(
+                                label = str.clear,
+                                leadingIcon = Icons.Default.DeleteSweep,
+                                active = true,
+                                activeColor = IdeColors.Error,
+                                fontSizeSp = 11f
+                            )
                         }
                     )
                 }

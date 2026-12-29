@@ -78,6 +78,7 @@ import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.HyperMorphDialog
 import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
+import com.droidbeaver.app.ui.components.LiquidGlassChip
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.components.hyperAnchor
@@ -616,6 +617,7 @@ fun TableDataTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Live Auto-Refresh Liquid Flow menu (Off / 5s / 10s / 30s)
+                    val liveLabel = if (tab.autoRefreshSec == 0) str.autoRefreshOff else "Live ${tab.autoRefreshSec}s"
                     LiquidFlowMenuButton(
                         entries = listOf(0, 5, 10, 30).map { sec ->
                             LiquidMenuEntry.Action(
@@ -630,11 +632,19 @@ fun TableDataTab(
                         activeColor = IdeColors.Success,
                         menuWidth = 172.dp,
                         preferAlignEnd = false,
+                        triggerInnerContent = {
+                            Text(
+                                text = liveLabel,
+                                color = if (tab.autoRefreshSec > 0) IdeColors.Success else IdeColors.OnSurface,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (tab.autoRefreshSec > 0) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        },
                         trigger = { isOpen ->
-                            HyperChip(
-                                selected = tab.autoRefreshSec > 0 || isOpen,
-                                onClick = {},
-                                label = if (tab.autoRefreshSec == 0) str.autoRefreshOff else "Live ${tab.autoRefreshSec}s",
+                            LiquidGlassChip(
+                                label = liveLabel,
+                                active = tab.autoRefreshSec > 0 || isOpen,
                                 activeColor = IdeColors.Success,
                                 fontSizeSp = 10.5f
                             )
@@ -652,6 +662,7 @@ fun TableDataTab(
                     )
 
                     // Operator selector Liquid Flow menu
+                    val opLabel = if (isRu) tab.searchOperator.labelRu else tab.searchOperator.labelEn
                     LiquidFlowMenuButton(
                         entries = SearchOperator.entries.map { op ->
                             LiquidMenuEntry.Action(
@@ -665,11 +676,20 @@ fun TableDataTab(
                         activeColor = IdeColors.Primary,
                         menuWidth = 186.dp,
                         preferAlignEnd = false,
+                        triggerInnerContent = {
+                            Text(
+                                text = opLabel,
+                                color = if (tab.searchOperator != SearchOperator.CONTAINS) IdeColors.Primary else IdeColors.OnSurface,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (tab.searchOperator != SearchOperator.CONTAINS) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        },
                         trigger = { isOpen ->
-                            HyperChip(
-                                selected = tab.searchOperator != SearchOperator.CONTAINS || isOpen,
-                                onClick = {},
-                                label = if (isRu) tab.searchOperator.labelRu else tab.searchOperator.labelEn,
+                            LiquidGlassChip(
+                                label = opLabel,
+                                active = tab.searchOperator != SearchOperator.CONTAINS || isOpen,
+                                activeColor = IdeColors.Primary,
                                 fontSizeSp = 10.5f
                             )
                         }
@@ -865,6 +885,7 @@ fun TableDataTab(
                             modifier = Modifier.weight(1f)
                         )
 
+                        val pageSizeLabel = "${str.pageLimit}: ${tab.pageSize}"
                         LiquidFlowMenuButton(
                             entries = listOf(50, 100, 500, 1000).map { sz ->
                                 LiquidMenuEntry.Action(
@@ -878,15 +899,22 @@ fun TableDataTab(
                             menuWidth = 176.dp,
                             preferAlignEnd = true,
                             preferAbove = true,
+                            triggerInnerContent = {
+                                Text(
+                                    text = pageSizeLabel,
+                                    color = IdeColors.OnSurface,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            },
                             trigger = { isOpen ->
-                                HyperButton(
-                                    onClick = {},
-                                    style = HyperButtonStyle.TONAL,
+                                LiquidGlassChip(
+                                    label = pageSizeLabel,
                                     active = isOpen,
-                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
-                                ) {
-                                    Text("${str.pageLimit}: ${tab.pageSize}", fontSize = 11.sp)
-                                }
+                                    activeColor = IdeColors.Primary,
+                                    fontSizeSp = 11f
+                                )
                             }
                         )
 

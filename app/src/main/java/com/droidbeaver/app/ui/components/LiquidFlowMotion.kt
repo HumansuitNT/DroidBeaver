@@ -84,6 +84,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -349,9 +350,10 @@ half4 main(float2 p) {
     float cover = clamp(0.5 - d, 0.0, 1.0);
     half4 baseCol = sampleBg(p);
 
+    float animStrength = clamp(look.w, 0.0, 1.0);
     float shade = 0.24 * exp(-max(sdBoth(p - float2(0.0, 5.0 * k)), 0.0) / (9.0 * k));
     float hair = 0.14 * (1.0 - smoothstep(0.0, 1.4 * k, d));
-    float shadowAmt = clamp(max(shade, hair), 0.0, 0.45);
+    float shadowAmt = clamp(max(shade, hair), 0.0, 0.45) * animStrength;
     float3 outsideRgb = baseCol.rgb * (1.0 - shadowAmt);
 
     if (cover <= 0.001) {
@@ -365,7 +367,7 @@ half4 main(float2 p) {
 
     float edgeT = clamp(1.0 + d / (16.0 * k), 0.0, 1.0);
     float2 at = p - n * edgeT * edgeT * look.x * k;
-    float2 s = float2(2.4 * max(look.y, 0.2) * k, 0.0);
+    float2 s = float2(2.4 * max(look.y, 0.0) * k, 0.0);
 
     float3 acc = float3(0.0);
     float wSum = 0.0;
@@ -386,7 +388,9 @@ half4 main(float2 p) {
     float rimStr = mix(0.75, 0.36, look.z);
     c = mix(c, float3(1.0), clamp(lit * rimStr, 0.0, 1.0));
 
-    float3 finalRgb = mix(outsideRgb, c, cover);
+    float glassMix = mix(0.45, 1.0, animStrength);
+    float3 glassRgb = mix(baseCol.rgb, c, glassMix);
+    float3 finalRgb = mix(outsideRgb, glassRgb, cover);
     return half4(finalRgb, 1.0);
 }
 """
@@ -402,14 +406,15 @@ private class LiquidGlassShaderHolder {
         viewportH: Float,
         bendPx: Float,
         frostAmt: Float,
-        darkTheme: Boolean
+        darkTheme: Boolean,
+        animStrength: Float
     ): RenderEffect {
         val d = shape.drop
         val r = shape.rest
         shader.setFloatUniform("drop", d.x, d.y, d.w / 2f, d.h / 2f)
         shader.setFloatUniform("rest", r.x, r.y, r.w / 2f, r.h / 2f)
         shader.setFloatUniform("form", d.r, r.r, shape.neck, density)
-        shader.setFloatUniform("look", bendPx, frostAmt, if (darkTheme) 1f else 0f, 1f)
+        shader.setFloatUniform("look", bendPx, frostAmt, if (darkTheme) 1f else 0f, animStrength)
         shader.setFloatUniform("resolution", max(1f, viewportW), max(1f, viewportH))
         return AndroidRenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
     }
@@ -530,8 +535,10 @@ class LiquidFlowSession(
         pullY.step(dt, 22f, 0.7f)
     }
 
-    fun isAtRest(): Boolean =
-        t.still() && sag.still() && lift.still() && way.still() && pullX.still(0.05f) && pullY.still(0.05f)
+    fun isAtRest(): Boolean {
+        if (!isOpen && t.x <= 0.004f && abs(t.v) < 0.08f) return true
+        return t.still() && sag.still() && lift.still() && way.still() && pullX.still(0.05f) && pullY.still(0.05f)
+    }
 
     fun snapToTarget() {
         t.stop()
@@ -699,10 +706,12 @@ fun LiquidFlowOverlayHost(
     }
 
     val surfaceColor = IdeColors.Surface
-    val useAgsl = style == LiquidGlassStyle.REFRACTIVE &&
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        shaderHolder != null &&
-        active != null
+    val activeAgslHolder = if (style == LiquidGlassStyle.REFRACTIVE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        shaderHolder
+    } else {
+        null
+    }
+    val useAgsl = activeAgslHolder != null && active != null
 
     CompositionLocalProvider(
         LocalLiquidFlowController provides controller,
@@ -724,20 +733,22 @@ fun LiquidFlowOverlayHost(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        if (useAgsl && active != null && shaderHolder != null) {
+                        if (activeAgslHolder != null && active != null) {
                             // Subscribe to frameTick so RenderEffect updates smoothly every frame
                             @Suppress("UNUSED_EXPRESSION")
                             active.frameTick
                             val shape = active.shapeState(controller.preset.neck)
                             val tClamped = LiquidFlowMath.clamp(active.t.x)
-                            renderEffect = shaderHolder.buildEffect(
+                            val smoothT = tClamped * tClamped * (3f - 2f * tClamped)
+                            renderEffect = activeAgslHolder.buildEffect(
                                 shape = shape,
                                 density = density.density,
                                 viewportW = size.width,
                                 viewportH = size.height,
-                                bendPx = 22f,
-                                frostAmt = 1.6f * tClamped,
-                                darkTheme = darkTheme
+                                bendPx = 22f * smoothT,
+                                frostAmt = 1.6f * smoothT,
+                                darkTheme = darkTheme,
+                                animStrength = smoothT
                             )
                         } else {
                             renderEffect = null
@@ -783,7 +794,17 @@ fun LiquidFlowOverlayHost(
                     }
                 }
 
-                val glassFillColor = when {
+                val restingGlassFill = when {
+                    style == LiquidGlassStyle.REFRACTIVE && darkTheme ->
+                        Color(0xFF1F232B).copy(alpha = 0.34f)
+                    style == LiquidGlassStyle.REFRACTIVE ->
+                        Color.White.copy(alpha = 0.54f)
+                    darkTheme ->
+                        surfaceColor.copy(alpha = 0.78f)
+                    else ->
+                        Color.White.copy(alpha = 0.80f)
+                }
+                val expandedGlassFill = when {
                     style == LiquidGlassStyle.REFRACTIVE && darkTheme ->
                         Color(0xFF20232A).copy(alpha = 0.78f)
                     style == LiquidGlassStyle.REFRACTIVE ->
@@ -793,11 +814,12 @@ fun LiquidFlowOverlayHost(
                     else ->
                         Color.White.copy(alpha = 0.90f)
                 }
+                val glassFillColor = lerp(restingGlassFill, expandedGlassFill, tClamped)
                 val rimTopColor = Color.White.copy(
                     alpha = when {
-                        style == LiquidGlassStyle.REFRACTIVE && darkTheme -> 0.34f
+                        style == LiquidGlassStyle.REFRACTIVE && darkTheme -> LiquidFlowMath.mix(0.42f, 0.34f, tClamped)
                         style == LiquidGlassStyle.REFRACTIVE -> 0.92f
-                        darkTheme -> 0.20f
+                        darkTheme -> LiquidFlowMath.mix(0.22f, 0.20f, tClamped)
                         else -> 0.78f
                     }
                 )
@@ -831,13 +853,16 @@ fun LiquidFlowOverlayHost(
                     // Metaball shadow + glass surface canvas
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         if (!useAgsl) {
-                            // Outer shadow only outside the glass silhouette (menu.html evenodd cast)
-                            clipPath(metaballPath, clipOp = ClipOp.Difference) {
-                                drawIntoCanvas { canvas ->
-                                    canvas.nativeCanvas.save()
-                                    canvas.nativeCanvas.translate(0f, 5f * density.density)
-                                    canvas.nativeCanvas.drawPath(metaballPath.asAndroidPath(), shadowPaint)
-                                    canvas.nativeCanvas.restore()
+                            shadowPaint.alpha = (66f * tClamped).toInt().coerceIn(0, 66)
+                            if (shadowPaint.alpha > 1) {
+                                // Outer shadow only outside the glass silhouette (menu.html evenodd cast)
+                                clipPath(metaballPath, clipOp = ClipOp.Difference) {
+                                    drawIntoCanvas { canvas ->
+                                        canvas.nativeCanvas.save()
+                                        canvas.nativeCanvas.translate(0f, 5f * density.density)
+                                        canvas.nativeCanvas.drawPath(metaballPath.asAndroidPath(), shadowPaint)
+                                        canvas.nativeCanvas.restore()
+                                    }
                                 }
                             }
                             // Glass fill + soft top sheen
@@ -848,7 +873,7 @@ fun LiquidFlowOverlayHost(
                                 path = metaballPath,
                                 brush = Brush.verticalGradient(
                                     colors = listOf(
-                                        Color.White.copy(alpha = if (darkTheme) 0.08f else 0.35f),
+                                        Color.White.copy(alpha = if (darkTheme) 0.14f else 0.42f),
                                         Color.Transparent
                                     ),
                                     startY = minY,
@@ -859,14 +884,18 @@ fun LiquidFlowOverlayHost(
                         // Crisp rim border (both frosted and refractive)
                         val minY = min(shape.drop.y - shape.drop.h / 2f, shape.rest.y - shape.rest.h / 2f)
                         val maxY = max(shape.drop.y + shape.drop.h / 2f, shape.rest.y + shape.rest.h / 2f)
+                        val rimAlphaScale = if (useAgsl) (0.5f + 0.5f * tClamped) else 1f
                         drawPath(
                             path = metaballPath,
                             brush = Brush.verticalGradient(
-                                colors = listOf(rimTopColor, rimBottomColor),
+                                colors = listOf(
+                                    rimTopColor.copy(alpha = rimTopColor.alpha * rimAlphaScale),
+                                    rimBottomColor.copy(alpha = rimBottomColor.alpha * rimAlphaScale)
+                                ),
                                 startY = minY,
                                 endY = max(minY + 1f, maxY)
                             ),
-                            style = Stroke(width = (if (style == LiquidGlassStyle.REFRACTIVE) 1.25.dp else 1.dp).toPx())
+                            style = Stroke(width = 1.dp.toPx())
                         )
                     }
 
@@ -1072,6 +1101,114 @@ private fun Modifier.liquidTrigger(
 }
 
 // ============================================================================
+// Transparent Liquid Glass Trigger Surface & Chip
+// ============================================================================
+
+@Composable
+fun LiquidGlassTriggerBox(
+    modifier: Modifier = Modifier,
+    shape: Shape = CircleShape,
+    active: Boolean = false,
+    activeColor: Color = IdeColors.Primary,
+    enabled: Boolean = true,
+    contentAlignment: Alignment = Alignment.Center,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val style = LocalLiquidFlowStyle.current
+    val darkTheme = LocalLiquidFlowController.current?.darkTheme ?: true
+    val baseFill = when {
+        style == LiquidGlassStyle.REFRACTIVE && darkTheme ->
+            if (active) activeColor.copy(alpha = 0.26f) else Color(0xFF1F232B).copy(alpha = 0.34f)
+        style == LiquidGlassStyle.REFRACTIVE ->
+            if (active) activeColor.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.54f)
+        darkTheme ->
+            if (active) activeColor.copy(alpha = 0.24f) else IdeColors.Surface.copy(alpha = 0.78f)
+        else ->
+            if (active) activeColor.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.80f)
+    }
+    val sheenTop = Color.White.copy(
+        alpha = when {
+            style == LiquidGlassStyle.REFRACTIVE && darkTheme -> 0.20f
+            style == LiquidGlassStyle.REFRACTIVE -> 0.50f
+            darkTheme -> 0.10f
+            else -> 0.38f
+        }
+    )
+    val rimTop = when {
+        active && style == LiquidGlassStyle.REFRACTIVE -> activeColor.copy(alpha = if (darkTheme) 0.65f else 0.75f)
+        style == LiquidGlassStyle.REFRACTIVE && darkTheme -> Color.White.copy(alpha = 0.42f)
+        style == LiquidGlassStyle.REFRACTIVE -> Color.White.copy(alpha = 0.92f)
+        active -> activeColor.copy(alpha = 0.55f)
+        darkTheme -> Color.White.copy(alpha = 0.22f)
+        else -> Color.White.copy(alpha = 0.80f)
+    }
+    val rimBottom = if (darkTheme) {
+        Color.White.copy(alpha = if (style == LiquidGlassStyle.REFRACTIVE) 0.12f else 0.08f)
+    } else {
+        Color.Black.copy(alpha = if (style == LiquidGlassStyle.REFRACTIVE) 0.12f else 0.10f)
+    }
+
+    Box(
+        contentAlignment = contentAlignment,
+        modifier = modifier
+            .graphicsLayer { alpha = if (enabled) 1f else 0.42f }
+            .clip(shape)
+            .background(baseFill, shape)
+            .background(
+                Brush.verticalGradient(colors = listOf(sheenTop, Color.Transparent)),
+                shape
+            )
+            .border(
+                width = 1.dp,
+                brush = Brush.verticalGradient(colors = listOf(rimTop, rimBottom)),
+                shape = shape
+            ),
+        content = content
+    )
+}
+
+@Composable
+fun LiquidGlassChip(
+    label: String,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+    activeColor: Color = IdeColors.Primary,
+    leadingIcon: ImageVector? = null,
+    fontSizeSp: Float = 11f
+) {
+    val contentColor = if (active) activeColor else IdeColors.OnSurface
+    LiquidGlassTriggerBox(
+        modifier = modifier,
+        shape = CircleShape,
+        active = active,
+        activeColor = activeColor
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+            Text(
+                text = label,
+                color = contentColor,
+                fontSize = fontSizeSp.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+// ============================================================================
 // High-Level Reusable Liquid Flow Components
 // ============================================================================
 
@@ -1101,10 +1238,11 @@ fun LiquidFlowMenuButton(
     inactiveTint: Color = IdeColors.OnSurface,
     size: Dp = 32.dp,
     iconSize: Dp = 18.dp,
-    shape: Shape = RoundedCornerShape(12.dp),
+    shape: Shape = CircleShape,
     menuWidth: Dp = 224.dp,
     preferAlignEnd: Boolean? = null,
     preferAbove: Boolean? = null,
+    triggerInnerContent: (@Composable BoxScope.() -> Unit)? = null,
     trigger: (@Composable (isOpen: Boolean) -> Unit)? = null
 ) {
     val controller = LocalLiquidFlowController.current
@@ -1113,7 +1251,8 @@ fun LiquidFlowMenuButton(
     val latestEntries by rememberUpdatedState(entries)
     var bounds by remember { mutableStateOf<Rect?>(null) }
     var mySessionId by remember { mutableStateOf<String?>(null) }
-    val isOpen = mySessionId != null && controller?.activeSession?.id == mySessionId && controller?.activeSession?.isOpen == true
+    val isLive = mySessionId != null && controller?.activeSession?.id == mySessionId
+    val isOpen = isLive && controller?.activeSession?.isOpen == true
 
     val contentColor = when {
         !enabled -> IdeColors.OnSurfaceMuted.copy(alpha = 0.42f)
@@ -1135,6 +1274,7 @@ fun LiquidFlowMenuButton(
     }
 
     val triggerBoxModifier = modifier
+        .graphicsLayer { alpha = if (isLive) 0f else 1f }
         .onGloballyPositioned { coords ->
             if (coords.isAttached) bounds = coords.boundsInRoot()
         }
@@ -1143,16 +1283,20 @@ fun LiquidFlowMenuButton(
             enabled = enabled,
             getBounds = { bounds },
             onOpen = { anchor, _ ->
-                val iconContent: (@Composable BoxScope.() -> Unit)? = if (icon != null && trigger == null) {
-                    {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = contentDescription,
-                            tint = contentColor,
-                            modifier = Modifier.size(iconSize)
-                        )
+                val iconContent: (@Composable BoxScope.() -> Unit)? = when {
+                    triggerInnerContent != null -> triggerInnerContent
+                    icon != null -> {
+                        {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = contentDescription,
+                                tint = contentColor,
+                                modifier = Modifier.size(iconSize)
+                            )
+                        }
                     }
-                } else null
+                    else -> null
+                }
 
                 val session = LiquidFlowSession(
                     anchor = anchor,
@@ -1187,24 +1331,16 @@ fun LiquidFlowMenuButton(
             trigger(isOpen)
         }
     } else {
-        val bg = when {
-            !enabled -> Color.Transparent
-            active || isOpen -> activeColor.copy(alpha = 0.20f)
-            else -> IdeColors.SurfaceVariant.copy(alpha = 0.55f)
-        }
-        val borderColor = when {
-            !enabled -> Color.Transparent
-            active || isOpen -> activeColor.copy(alpha = 0.72f)
-            else -> IdeColors.Border.copy(alpha = 0.45f)
-        }
-        Box(
-            modifier = triggerBoxModifier
-                .size(size)
-                .background(bg, shape)
-                .border(1.dp, borderColor, shape),
-            contentAlignment = Alignment.Center
+        LiquidGlassTriggerBox(
+            modifier = triggerBoxModifier.size(size),
+            shape = shape,
+            active = active || isOpen,
+            activeColor = activeColor,
+            enabled = enabled
         ) {
-            if (icon != null) {
+            if (triggerInnerContent != null) {
+                triggerInnerContent()
+            } else if (icon != null) {
                 Icon(
                     imageVector = icon,
                     contentDescription = contentDescription,
@@ -1335,9 +1471,10 @@ fun LiquidFlowConfirmButton(
     activeColor: Color = if (destructive) IdeColors.Error else IdeColors.Primary,
     size: Dp = 32.dp,
     iconSize: Dp = 18.dp,
-    shape: Shape = RoundedCornerShape(12.dp),
+    shape: Shape = CircleShape,
     preferAlignEnd: Boolean? = null,
     preferAbove: Boolean? = null,
+    triggerInnerContent: (@Composable BoxScope.() -> Unit)? = null,
     trigger: (@Composable (isOpen: Boolean) -> Unit)? = null
 ) {
     val controller = LocalLiquidFlowController.current
@@ -1346,7 +1483,8 @@ fun LiquidFlowConfirmButton(
     val latestOnConfirm by rememberUpdatedState(onConfirm)
     var bounds by remember { mutableStateOf<Rect?>(null) }
     var mySessionId by remember { mutableStateOf<String?>(null) }
-    val isOpen = mySessionId != null && controller?.activeSession?.id == mySessionId && controller?.activeSession?.isOpen == true
+    val isLive = mySessionId != null && controller?.activeSession?.id == mySessionId
+    val isOpen = isLive && controller?.activeSession?.isOpen == true
 
     val panelW = 240.dp
     val estW = with(density) { panelW.toPx() }
@@ -1355,6 +1493,7 @@ fun LiquidFlowConfirmButton(
     val tint = if (enabled) (if (isOpen) activeColor else inactiveTint) else IdeColors.OnSurfaceMuted.copy(alpha = 0.42f)
 
     val triggerBoxModifier = modifier
+        .graphicsLayer { alpha = if (isLive) 0f else 1f }
         .onGloballyPositioned { coords ->
             if (coords.isAttached) bounds = coords.boundsInRoot()
         }
@@ -1363,16 +1502,20 @@ fun LiquidFlowConfirmButton(
             enabled = enabled,
             getBounds = { bounds },
             onOpen = { anchor, _ ->
-                val iconContent: (@Composable BoxScope.() -> Unit)? = if (icon != null && trigger == null) {
-                    {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = contentDescription,
-                            tint = tint,
-                            modifier = Modifier.size(iconSize)
-                        )
+                val iconContent: (@Composable BoxScope.() -> Unit)? = when {
+                    triggerInnerContent != null -> triggerInnerContent
+                    icon != null -> {
+                        {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = contentDescription,
+                                tint = tint,
+                                modifier = Modifier.size(iconSize)
+                            )
+                        }
                     }
-                } else null
+                    else -> null
+                }
 
                 val session = LiquidFlowSession(
                     anchor = anchor,
@@ -1482,24 +1625,16 @@ fun LiquidFlowConfirmButton(
             trigger(isOpen)
         }
     } else {
-        val bg = when {
-            !enabled -> Color.Transparent
-            isOpen -> activeColor.copy(alpha = 0.20f)
-            else -> IdeColors.SurfaceVariant.copy(alpha = 0.55f)
-        }
-        val borderColor = when {
-            !enabled -> Color.Transparent
-            isOpen -> activeColor.copy(alpha = 0.72f)
-            else -> IdeColors.Border.copy(alpha = 0.45f)
-        }
-        Box(
-            modifier = triggerBoxModifier
-                .size(size)
-                .background(bg, shape)
-                .border(1.dp, borderColor, shape),
-            contentAlignment = Alignment.Center
+        LiquidGlassTriggerBox(
+            modifier = triggerBoxModifier.size(size),
+            shape = shape,
+            active = isOpen,
+            activeColor = activeColor,
+            enabled = enabled
         ) {
-            if (icon != null) {
+            if (triggerInnerContent != null) {
+                triggerInnerContent()
+            } else if (icon != null) {
                 Icon(
                     imageVector = icon,
                     contentDescription = contentDescription,
@@ -1519,7 +1654,7 @@ fun LiquidFlowSearchButton(
     modifier: Modifier = Modifier,
     size: Dp = 34.dp,
     iconSize: Dp = 18.dp,
-    shape: Shape = RoundedCornerShape(12.dp),
+    shape: Shape = CircleShape,
     preferAlignEnd: Boolean = true
 ) {
     val controller = LocalLiquidFlowController.current
@@ -1532,13 +1667,17 @@ fun LiquidFlowSearchButton(
     var bounds by remember { mutableStateOf<Rect?>(null) }
     var mySessionId by remember { mutableStateOf<String?>(null) }
     val active = value.isNotBlank()
-    val isOpen = mySessionId != null && controller?.activeSession?.id == mySessionId && controller?.activeSession?.isOpen == true
+    val isLive = mySessionId != null && controller?.activeSession?.id == mySessionId
+    val isOpen = isLive && controller?.activeSession?.isOpen == true
     val tint = if (active || isOpen) IdeColors.Primary else IdeColors.OnSurface
 
-    Box(
-        contentAlignment = Alignment.Center,
+    LiquidGlassTriggerBox(
+        shape = shape,
+        active = active || isOpen,
+        activeColor = IdeColors.Primary,
         modifier = modifier
             .size(size)
+            .graphicsLayer { alpha = if (isLive) 0f else 1f }
             .onGloballyPositioned { coords ->
                 if (coords.isAttached) bounds = coords.boundsInRoot()
             }
@@ -1643,15 +1782,6 @@ fun LiquidFlowSearchButton(
                     session
                 }
             )
-            .background(
-                color = if (active || isOpen) IdeColors.Primary.copy(alpha = 0.20f) else IdeColors.SurfaceVariant.copy(alpha = 0.55f),
-                shape = shape
-            )
-            .border(
-                width = 1.dp,
-                color = if (active || isOpen) IdeColors.Primary.copy(alpha = 0.72f) else IdeColors.Border.copy(alpha = 0.45f),
-                shape = shape
-            )
     ) {
         Icon(
             imageVector = Icons.Default.Search,
@@ -1686,16 +1816,20 @@ fun LiquidFlowSliderButton(
     val latestOnReset by rememberUpdatedState(onReset)
     var bounds by remember { mutableStateOf<Rect?>(null) }
     var mySessionId by remember { mutableStateOf<String?>(null) }
-    val isOpen = mySessionId != null && controller?.activeSession?.id == mySessionId && controller?.activeSession?.isOpen == true
+    val isLive = mySessionId != null && controller?.activeSession?.id == mySessionId
+    val isOpen = isLive && controller?.activeSession?.isOpen == true
 
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.001f)
     fun toFraction(v: Float): Float = ((v - valueRange.start) / span).coerceIn(0f, 1f)
     fun fromFraction(f: Float): Float = valueRange.start + f.coerceIn(0f, 1f) * span
 
-    Box(
-        contentAlignment = Alignment.Center,
+    LiquidGlassTriggerBox(
+        shape = CircleShape,
+        active = true,
+        activeColor = accentColor,
         modifier = modifier
             .size(size)
+            .graphicsLayer { alpha = if (isLive) 0f else 1f }
             .onGloballyPositioned { coords ->
                 if (coords.isAttached) bounds = coords.boundsInRoot()
             }
@@ -1716,13 +1850,12 @@ fun LiquidFlowSliderButton(
                             Icon(
                                 imageVector = icon,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = IdeColors.OnSurface,
                                 modifier = Modifier.size(20.dp)
                             )
                         },
                         panelContent = { _ ->
                             val frac = toFraction(latestValue)
-                            val trackW = estW - with(density) { 46.dp.toPx() }
                             Row(
                                 modifier = Modifier
                                     .width(panelWidth)
@@ -1753,7 +1886,7 @@ fun LiquidFlowSliderButton(
                                         modifier = Modifier
                                             .fillMaxWidth(frac)
                                             .fillMaxHeight()
-                                            .background(accentColor.copy(alpha = 0.88f))
+                                            .background(accentColor.copy(alpha = 0.85f))
                                     )
                                     Row(
                                         modifier = Modifier
@@ -1775,8 +1908,6 @@ fun LiquidFlowSliderButton(
                                             fontWeight = FontWeight.Bold
                                         )
                                     }
-                                    @Suppress("UNUSED_VARIABLE")
-                                    val unusedTrack = trackW
                                 }
                                 if (latestOnReset != null) {
                                     Box(
@@ -1813,16 +1944,11 @@ fun LiquidFlowSliderButton(
                     session
                 }
             )
-            .background(
-                color = if (isOpen) accentColor.copy(alpha = 0.25f) else accentColor,
-                shape = CircleShape
-            )
-            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = Color.White,
+            tint = if (isOpen) accentColor else IdeColors.OnSurface,
             modifier = Modifier.size(20.dp)
         )
     }

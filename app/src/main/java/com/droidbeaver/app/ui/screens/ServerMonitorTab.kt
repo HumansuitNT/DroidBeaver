@@ -31,6 +31,7 @@ import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
+import com.droidbeaver.app.ui.components.LiquidGlassChip
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
@@ -77,6 +78,7 @@ fun ServerMonitorTab(
                 modifier = Modifier.weight(1f)
             )
             // Live Auto-Refresh Liquid Flow menu (Off / 5s / 10s / 30s)
+            val monLiveLabel = if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s"
             LiquidFlowMenuButton(
                 entries = listOf(0, 5, 10, 30).map { sec ->
                     LiquidMenuEntry.Action(
@@ -91,11 +93,19 @@ fun ServerMonitorTab(
                 activeColor = IdeColors.Success,
                 menuWidth = 176.dp,
                 preferAlignEnd = true,
+                triggerInnerContent = {
+                    Text(
+                        text = monLiveLabel,
+                        color = if (state.monitorAutoRefreshSec > 0) IdeColors.Success else IdeColors.OnSurface,
+                        fontSize = 10.5.sp,
+                        fontWeight = if (state.monitorAutoRefreshSec > 0) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1
+                    )
+                },
                 trigger = { isOpen ->
-                    HyperChip(
-                        selected = state.monitorAutoRefreshSec > 0 || isOpen,
-                        onClick = {},
-                        label = if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s",
+                    LiquidGlassChip(
+                        label = monLiveLabel,
+                        active = state.monitorAutoRefreshSec > 0 || isOpen,
                         activeColor = IdeColors.Success,
                         fontSizeSp = 10.5f
                     )
