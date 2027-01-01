@@ -16,6 +16,7 @@ import com.droidbeaver.app.data.ExportFormat
 import com.droidbeaver.app.data.NetworkDiagnostics
 import com.droidbeaver.app.data.PinSecurityHelper
 import com.droidbeaver.app.data.SecureVault
+import com.droidbeaver.app.data.SqlResultFormatter
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import com.droidbeaver.app.engine.DatabaseSession
@@ -44,6 +45,7 @@ import com.droidbeaver.app.model.SavedScript
 import com.droidbeaver.app.model.SchemaDiffResult
 import com.droidbeaver.app.model.SearchOperator
 import com.droidbeaver.app.model.ServerMonitorData
+import com.droidbeaver.app.model.SqlExecutionLogEntry
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableUndoSafety
 import com.droidbeaver.app.model.ThemeMode
@@ -120,6 +122,9 @@ sealed class OpenWorkspaceTab {
         val sqlText: String = "",
         val results: List<QueryResult> = emptyList(),
         val selectedResultIndex: Int = 0,
+        val executionLog: List<SqlExecutionLogEntry> = emptyList(),
+        val showLogTab: Boolean = false,
+        val resultRunCounter: Int = 0,
         val error: String? = null,
         val isRunning: Boolean = false
     ) : OpenWorkspaceTab() {
@@ -2917,7 +2922,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectSqlResultTab(index: Int) {
         val tabId = _uiState.value.activeSqlTab?.id ?: return
-        updateSqlTab(tabId) { it.copy(selectedResultIndex = index) }
+        updateSqlTab(tabId) { it.copy(selectedResultIndex = index, showLogTab = false) }
+    }
+
+    fun selectSqlLogTab() {
+        val tabId = _uiState.value.activeSqlTab?.id ?: return
+        updateSqlTab(tabId) { it.copy(showLogTab = true) }
     }
 
     fun beautifySql() {
@@ -2956,15 +2966,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = activeSession.explainQuery(firstStmt)
                 if (gen != sessionGeneration || sqlRunIds[sqlTab.id] != runId) return@launch
                 if (res.isSuccess) {
-                    val r = res.getOrThrow().copy(title = "EXPLAIN")
+                    val r = res.getOrThrow().copy(
+                        title = "EXPLAIN",
+                        executedSql = firstStmt,
+                        statementIndex = 1
+                    )
                     updateSqlTab(sqlTab.id) {
-                        it.copy(results = listOf(r), selectedResultIndex = 0, error = null, isRunning = false)
+                        it.copy(
+                            results = listOf(r),
+                            selectedResultIndex = 0,
+                            executionLog = emptyList(),
+                            showLogTab = false,
+                            resultRunCounter = it.resultRunCounter + 1,
+                            error = null,
+                            isRunning = false
+                        )
                     }
                 } else {
                     updateSqlTab(sqlTab.id) {
                         it.copy(
                             results = emptyList(),
                             selectedResultIndex = 0,
+                            executionLog = emptyList(),
+                            showLogTab = false,
                             error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка EXPLAIN",
                             isRunning = false
                         )
@@ -3043,18 +3067,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val collectedResults = mutableListOf<QueryResult>()
             var schemaChanged = false
             var failedError: String? = null
+            var failedStmtIdx: Int? = null
+            var failedStmtSql: String? = null
 
             try {
                 for ((idx, stmt) in statements.withIndex()) {
-                    val res = activeSession.executeQuery(
+                    val res = activeSession.executeQueryResults(
                         sql = stmt,
                         operationId = sqlTab.id,
                         maxRows = maxRows
                     )
                     if (gen != sessionGeneration || sqlRunIds[sqlTab.id] != runId) return@launch
                     if (res.isSuccess) {
-                        val r = res.getOrThrow().copy(title = if (statements.size > 1) "Result ${idx + 1}" else "Result")
-                        collectedResults.add(r)
+                        val subResults = res.getOrThrow()
+                        subResults.forEachIndexed { subIdx, subRes ->
+                            val fallbackTitle = when {
+                                statements.size > 1 && subResults.size > 1 -> "Result ${idx + 1}.${subIdx + 1}"
+                                statements.size > 1 -> "Result ${idx + 1}"
+                                subResults.size > 1 -> "Result ${subIdx + 1}"
+                                else -> "Result"
+                            }
+                            collectedResults.add(
+                                subRes.copy(
+                                    title = fallbackTitle,
+                                    executedSql = stmt,
+                                    statementIndex = idx + 1
+                                )
+                            )
+                        }
                         val up = DataImporter.stripCommentsAndLiterals(stmt, dialect = dialect).trim().uppercase(Locale.ROOT)
                         if (up.startsWith("CREATE") || up.startsWith("DROP") || up.startsWith("ALTER")) {
                             schemaChanged = true
@@ -3070,6 +3110,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val rawErr = networkErr ?: PinSecurityHelper.redactSecrets(
                             err?.localizedMessage ?: if (isRu()) "Ошибка SQL" else "SQL Error"
                         )
+                        failedStmtIdx = idx + 1
+                        failedStmtSql = stmt
                         failedError = if (isRu()) {
                             "Запрос #${idx + 1}: $rawErr"
                         } else {
@@ -3094,6 +3136,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (gen != sessionGeneration) return@launch
 
+            val prepared = SqlResultFormatter.prepareExecutionResults(
+                rawResults = collectedResults,
+                dialect = dialect,
+                isRu = isRu(),
+                failedStatementIndex = failedStmtIdx,
+                failedSql = failedStmtSql,
+                failedError = failedError
+            )
             val totalMs = collectedResults.sumOf { it.executionTimeMs }
             val rawSummary = failedError?.take(80) ?: (collectedResults.lastOrNull()?.message ?: "OK (${collectedResults.size})")
             val updatedHistory = storage.addHistoryItem(
@@ -3109,8 +3159,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             updateSqlTab(sqlTab.id) {
                 it.copy(
-                    results = if (failedError != null && collectedResults.isEmpty()) emptyList() else collectedResults.ifEmpty { it.results },
-                    selectedResultIndex = 0,
+                    results = if (failedError != null && prepared.visibleResults.isEmpty() && prepared.logEntries.isEmpty()) {
+                        emptyList()
+                    } else {
+                        prepared.visibleResults
+                    },
+                    selectedResultIndex = prepared.defaultSelectedIndex,
+                    executionLog = prepared.logEntries,
+                    showLogTab = prepared.showLogByDefault,
+                    resultRunCounter = it.resultRunCounter + 1,
                     error = failedError,
                     isRunning = false
                 )

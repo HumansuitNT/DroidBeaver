@@ -628,7 +628,9 @@ class SqliteDatabaseSession(
 
             val start = System.currentTimeMillis()
             val firstKw = DataImporter.firstSqlKeyword(trimmed, DatabaseType.SQLITE).orEmpty()
-            val returnsRows = firstKw in setOf("SELECT", "PRAGMA", "WITH", "EXPLAIN", "VALUES")
+            val codeOnly = DataImporter.stripCommentsAndLiterals(trimmed, DatabaseType.SQLITE)
+            val hasReturning = Regex("\\bRETURNING\\b", RegexOption.IGNORE_CASE).containsMatchIn(codeOnly)
+            val returnsRows = firstKw in setOf("SELECT", "PRAGMA", "WITH", "EXPLAIN", "VALUES") || hasReturning
             val effectiveMaxRows = if (maxRows > 0) maxRows else sqlMaxRows
 
             if (returnsRows) {
@@ -638,6 +640,16 @@ class SqliteDatabaseSession(
                 try {
                     database.rawQuery(trimmed, null, signal).use { cursor ->
                         val cols = cursor.columnNames.toList()
+                        if (cols.isEmpty()) {
+                            return@runCatching QueryResult(
+                                columns = emptyList(),
+                                rows = emptyList(),
+                                affectedRows = 0,
+                                executionTimeMs = System.currentTimeMillis() - start,
+                                isTabular = false,
+                                message = "Команда выполнена успешно"
+                            )
+                        }
                         val rows = mutableListOf<List<String?>>()
                         val rowBinaries = mutableListOf<Map<Int, ByteArray>>()
                         var anyBinary = false

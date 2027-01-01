@@ -176,7 +176,22 @@ data class QueryResult(
     val title: String = "Result",
     val truncated: Boolean = false,
     val binaryColumnIndices: Set<Int> = emptySet(),
-    val rowBinaryValues: List<Map<Int, ByteArray>> = emptyList()
+    val rowBinaryValues: List<Map<Int, ByteArray>> = emptyList(),
+    val executedSql: String? = null,
+    val statementIndex: Int? = null
+)
+
+data class SqlExecutionLogEntry(
+    val index: Int,
+    val sql: String,
+    val commandTag: String,
+    val success: Boolean,
+    val isTabular: Boolean,
+    val rowCount: Int = 0,
+    val affectedRows: Int = 0,
+    val executionTimeMs: Long = 0,
+    val message: String? = null,
+    val resultTabIndex: Int? = null
 )
 
 data class RedisKeyMeta(

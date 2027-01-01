@@ -23,6 +23,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.sql.Clob
 import java.sql.Connection
 import java.sql.DatabaseMetaData
 import java.sql.ResultSet
@@ -38,6 +41,27 @@ class JdbcDatabaseSession(
 
     companion object {
         private const val MAX_BINARY_CELL_BYTES = 256 * 1024
+        private const val MAX_TEXT_FALLBACK_BYTES = 2 * 1024 * 1024
+        private const val MAX_CLOB_CHARS = 2_000_000
+        private const val MAX_MORE_RESULTS_ITERATIONS = 64
+
+        internal fun decodeUtf8IfPrintable(bytes: ByteArray): String? {
+            if (bytes.isEmpty()) return ""
+            if (bytes.size > MAX_TEXT_FALLBACK_BYTES) return null
+            val decoded = runCatching {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString()
+            }.getOrNull() ?: return null
+            for (ch in decoded) {
+                if (ch == '\u0000' || (ch < ' ' && ch != '\t' && ch != '\n' && ch != '\r') || ch == '\u007F') {
+                    return null
+                }
+            }
+            return decoded
+        }
     }
 
     @Volatile
@@ -989,15 +1013,25 @@ class JdbcDatabaseSession(
         sql: String,
         operationId: String?,
         maxRows: Int
-    ): Result<QueryResult> = withContext(Dispatchers.IO) {
+    ): Result<QueryResult> = executeQueryResults(sql, operationId, maxRows).map { list ->
+        list.lastOrNull { it.isTabular } ?: list.last()
+    }
+
+    override suspend fun executeQueryResults(
+        sql: String,
+        operationId: String?,
+        maxRows: Int
+    ): Result<List<QueryResult>> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = sql.trim()
             if (trimmed.isEmpty()) {
-                return@runCatching QueryResult(
-                    columns = emptyList(),
-                    rows = emptyList(),
-                    isTabular = false,
-                    message = "Пустой запрос"
+                return@runCatching listOf(
+                    QueryResult(
+                        columns = emptyList(),
+                        rows = emptyList(),
+                        isTabular = false,
+                        message = "Пустой запрос"
+                    )
                 )
             }
             val isWrite = DataImporter.isWriteSql(trimmed, config.type)
@@ -1005,7 +1039,7 @@ class JdbcDatabaseSession(
                 throw SecurityException("Режим только для чтения (Read-Only): изменение данных (включая EXPLAIN ANALYZE) запрещено.")
             }
             val effectiveMaxRows = if (maxRows > 0) maxRows else sqlMaxRows
-            val block: (Connection) -> QueryResult = { conn ->
+            val block: (Connection) -> List<QueryResult> = { conn ->
                 val start = System.currentTimeMillis()
                 conn.createStatement().use { st ->
                     activeOperationId = operationId
@@ -1013,21 +1047,48 @@ class JdbcDatabaseSession(
                     try {
                         st.maxRows = effectiveMaxRows + 1
                         st.queryTimeout = queryTimeoutSec
-                        val hasResultSet = st.execute(trimmed)
-                        val elapsed = System.currentTimeMillis() - start
-                        if (hasResultSet) {
-                            st.resultSet.use { rs ->
-                                readResultSet(rs, elapsed, maxRowsLimit = effectiveMaxRows)
+                        val results = mutableListOf<QueryResult>()
+                        var totalUpdateCount = 0
+                        var isResultSet = st.execute(trimmed)
+                        var iterations = 0
+                        while (iterations < MAX_MORE_RESULTS_ITERATIONS) {
+                            iterations++
+                            if (isResultSet) {
+                                st.resultSet?.use { rs ->
+                                    val elapsed = System.currentTimeMillis() - start
+                                    results.add(
+                                        readResultSet(
+                                            rs = rs,
+                                            elapsedMs = elapsed,
+                                            maxRowsLimit = effectiveMaxRows,
+                                            allowUtf8BlobFallback = true
+                                        )
+                                    )
+                                }
+                            } else {
+                                val uc = runCatching { st.updateCount }.getOrDefault(-1)
+                                if (uc == -1) break
+                                totalUpdateCount += uc
                             }
+                            isResultSet = runCatching { st.moreResults }.getOrDefault(false)
+                            if (!isResultSet && runCatching { st.updateCount }.getOrDefault(-1) == -1) {
+                                break
+                            }
+                        }
+                        if (results.isNotEmpty()) {
+                            results
                         } else {
-                            val count = st.updateCount.coerceAtLeast(0)
-                            QueryResult(
-                                columns = emptyList(),
-                                rows = emptyList(),
-                                affectedRows = count,
-                                executionTimeMs = elapsed,
-                                isTabular = false,
-                                message = if (count > 0) "Успешно. Затронуто строк: $count" else "Команда выполнена успешно"
+                            val count = totalUpdateCount.coerceAtLeast(0)
+                            val elapsed = System.currentTimeMillis() - start
+                            listOf(
+                                QueryResult(
+                                    columns = emptyList(),
+                                    rows = emptyList(),
+                                    affectedRows = count,
+                                    executionTimeMs = elapsed,
+                                    isTabular = false,
+                                    message = if (count > 0) "Успешно. Затронуто строк: $count" else "Команда выполнена успешно"
+                                )
                             )
                         }
                     } finally {
@@ -1042,7 +1103,12 @@ class JdbcDatabaseSession(
         }
     }
 
-    private fun readResultSet(rs: ResultSet, elapsedMs: Long, maxRowsLimit: Int? = null): QueryResult {
+    private fun readResultSet(
+        rs: ResultSet,
+        elapsedMs: Long,
+        maxRowsLimit: Int? = null,
+        allowUtf8BlobFallback: Boolean = false
+    ): QueryResult {
         val meta = rs.metaData
         val colCount = meta.columnCount
         val cols = (1..colCount).map { idx ->
@@ -1052,9 +1118,18 @@ class JdbcDatabaseSession(
             runCatching { meta.getColumnTypeName(idx) ?: "" }.getOrDefault("")
         }
         val binaryCols = mutableSetOf<Int>()
+        val textLikeCols = BooleanArray(colCount)
         for (idx in 1..colCount) {
             val sqlType = runCatching { meta.getColumnType(idx) }.getOrDefault(Types.OTHER)
             val typeName = colTypes[idx - 1].uppercase(Locale.ROOT)
+            if (typeName.contains("TEXT") ||
+                typeName.contains("CHAR") ||
+                typeName.contains("JSON") ||
+                typeName.contains("ENUM") ||
+                typeName.contains("SET")
+            ) {
+                textLikeCols[idx - 1] = true
+            }
             if (sqlType == Types.BLOB ||
                 sqlType == Types.BINARY ||
                 sqlType == Types.VARBINARY ||
@@ -1068,6 +1143,8 @@ class JdbcDatabaseSession(
             }
         }
 
+        val hasTrueBinaryInCol = BooleanArray(colCount)
+        val decodedTextInCol = BooleanArray(colCount)
         val rows = mutableListOf<List<String?>>()
         val rowBinaries = mutableListOf<Map<Int, ByteArray>>()
         var anyBinary = false
@@ -1080,29 +1157,60 @@ class JdbcDatabaseSession(
             val row = ArrayList<String?>(colCount)
             var binMap: MutableMap<Int, ByteArray>? = null
             for (i in 1..colCount) {
+                val colIdx = i - 1
                 val value = runCatching {
                     val obj = rs.getObject(i)
                     when {
                         obj == null -> null
+                        obj is Clob -> {
+                            val clobLen = obj.length().coerceIn(0L, MAX_CLOB_CHARS.toLong()).toInt()
+                            if (clobLen == 0) "" else obj.getSubString(1L, clobLen)
+                        }
                         obj is ByteArray -> {
-                            binaryCols.add(i - 1)
-                            if (obj.size <= MAX_BINARY_CELL_BYTES) {
-                                if (binMap == null) binMap = mutableMapOf()
-                                binMap!![i - 1] = obj
-                                anyBinary = true
+                            val canDecodeText = textLikeCols[colIdx] || allowUtf8BlobFallback
+                            val decoded = if (canDecodeText) decodeUtf8IfPrintable(obj) else null
+                            if (decoded != null) {
+                                decodedTextInCol[colIdx] = true
+                                decoded
+                            } else {
+                                binaryCols.add(colIdx)
+                                hasTrueBinaryInCol[colIdx] = true
+                                if (obj.size <= MAX_BINARY_CELL_BYTES) {
+                                    if (binMap == null) binMap = mutableMapOf()
+                                    binMap!![colIdx] = obj
+                                    anyBinary = true
+                                }
+                                "<BLOB ${obj.size} bytes>"
                             }
-                            "<BLOB ${obj.size} bytes>"
                         }
                         obj is java.sql.Blob -> {
-                            binaryCols.add(i - 1)
                             val blobLen = obj.length()
-                            if (blobLen in 0..MAX_BINARY_CELL_BYTES.toLong()) {
-                                val bytes = obj.getBytes(1L, blobLen.toInt())
-                                if (binMap == null) binMap = mutableMapOf()
-                                binMap!![i - 1] = bytes
-                                anyBinary = true
+                            val canDecodeText = textLikeCols[colIdx] || allowUtf8BlobFallback
+                            val loadedBytes = if (canDecodeText && blobLen in 0..MAX_TEXT_FALLBACK_BYTES.toLong()) {
+                                obj.getBytes(1L, blobLen.toInt())
+                            } else {
+                                null
                             }
-                            "<BLOB $blobLen bytes>"
+                            val decoded = loadedBytes?.let { decodeUtf8IfPrintable(it) }
+                            if (decoded != null) {
+                                decodedTextInCol[colIdx] = true
+                                decoded
+                            } else {
+                                binaryCols.add(colIdx)
+                                hasTrueBinaryInCol[colIdx] = true
+                                val bytesForMap = loadedBytes?.takeIf { it.size <= MAX_BINARY_CELL_BYTES }
+                                    ?: if (loadedBytes == null && blobLen in 0..MAX_BINARY_CELL_BYTES.toLong()) {
+                                        obj.getBytes(1L, blobLen.toInt())
+                                    } else {
+                                        null
+                                    }
+                                if (bytesForMap != null) {
+                                    if (binMap == null) binMap = mutableMapOf()
+                                    binMap!![colIdx] = bytesForMap
+                                    anyBinary = true
+                                }
+                                "<BLOB $blobLen bytes>"
+                            }
                         }
                         else -> obj.toString()
                     }
@@ -1113,6 +1221,13 @@ class JdbcDatabaseSession(
             }
             rows.add(row)
             rowBinaries.add(binMap ?: emptyMap())
+        }
+        if (allowUtf8BlobFallback) {
+            for (c in 0 until colCount) {
+                if (decodedTextInCol[c] && !hasTrueBinaryInCol[c]) {
+                    binaryCols.remove(c)
+                }
+            }
         }
         return QueryResult(
             columns = cols,

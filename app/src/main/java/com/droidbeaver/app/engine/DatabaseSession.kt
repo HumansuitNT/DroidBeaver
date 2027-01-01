@@ -48,6 +48,12 @@ interface DatabaseSession {
         maxRows: Int = 500
     ): Result<QueryResult>
 
+    suspend fun executeQueryResults(
+        sql: String,
+        operationId: String? = null,
+        maxRows: Int = 500
+    ): Result<List<QueryResult>> = executeQuery(sql, operationId, maxRows).map { listOf(it) }
+
     suspend fun explainQuery(sql: String): Result<QueryResult>
     fun cancelCurrentQuery(operationId: String? = null)
     suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats>

@@ -802,7 +802,7 @@ fun LiquidFlowOverlayHost(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        if (activeAgslHolder != null && active != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && activeAgslHolder != null && active != null) {
                             // Subscribe to frameTick so RenderEffect updates smoothly every frame
                             @Suppress("UNUSED_EXPRESSION")
                             active.frameTick
