@@ -48,15 +48,22 @@ data class PreparedSqlResults(
 object SqlResultFormatter {
 
     private val NUMERIC_LITERAL_REGEX = Regex("""^-?\d+(?:\.\d+)?$""")
+    private val LEADING_ZERO_INT_REGEX = Regex("""^-?0\d+$""")
+    private val NUMERIC_TYPE_REGEX = Regex(
+        """\b(TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|INT2|INT4|INT8|SERIAL|SMALLSERIAL|BIGSERIAL|DECIMAL|NUMERIC|FLOAT|FLOAT4|FLOAT8|DOUBLE|REAL|NUMBER|MONEY|SMALLMONEY)\b"""
+    )
+    private val TEXT_TYPE_REGEX = Regex(
+        """\b(CHAR|VARCHAR|NCHAR|NVARCHAR|CHARACTER|TEXT|TINYTEXT|MEDIUMTEXT|LONGTEXT|NTEXT|CLOB|UUID|JSON|JSONB|XML|DATE|DATETIME|TIMESTAMP|TIME|ENUM|SET)\b"""
+    )
     private val LINE_SPLIT_REGEX = Regex("""\r?\n""")
 
     fun extractCommandTag(sql: String?, dialect: DatabaseType?): String {
         if (sql.isNullOrBlank()) return "SQL"
         if (dialect == DatabaseType.REDIS) {
-            val token = sql.trim()
-                .split(Regex("\\s+"), limit = 2)
-                .firstOrNull()
-                ?.trim('"', '\'')
+            val token = sql.lines()
+                .map { it.removePrefix("\uFEFF").trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                ?.let { DataImporter.tokenizeRedisCommand(it).firstOrNull() }
                 ?.uppercase(Locale.ROOT)
                 .orEmpty()
             return token.take(12).ifBlank { "CMD" }
@@ -267,10 +274,13 @@ object SqlResultFormatter {
         dbType: DatabaseType = DatabaseType.MYSQL,
         nullText: String = "NULL"
     ): String {
-        val targetRows = if (rowIndices != null) {
-            rowIndices.distinct().sorted().mapNotNull { result.rows.getOrNull(it) }
+        val selectedIndices = rowIndices?.distinct()?.sorted()?.filter { it in result.rows.indices }
+            ?: result.rows.indices.toList()
+        val targetRows = selectedIndices.map { result.rows[it] }
+        val targetBinaries = if (result.rowBinaryValues.isNotEmpty()) {
+            selectedIndices.map { result.rowBinaryValues.getOrNull(it) ?: emptyMap() }
         } else {
-            result.rows
+            emptyList()
         }
         val effectiveFormat = if (format == SqlCopyFormat.SMART_DEFAULT) {
             if (result.columns.size <= 1) SqlCopyFormat.PLAIN_TEXT else SqlCopyFormat.TSV
@@ -280,7 +290,7 @@ object SqlResultFormatter {
         if (result.columns.isEmpty()) {
             return result.message ?: ""
         }
-        val subset = result.copy(rows = targetRows)
+        val subset = result.copy(rows = targetRows, rowBinaryValues = targetBinaries)
         return when (effectiveFormat) {
             SqlCopyFormat.SMART_DEFAULT,
             SqlCopyFormat.PLAIN_TEXT -> {
@@ -366,8 +376,15 @@ object SqlResultFormatter {
             ColumnCopyFormat.COMMA -> rawValues.joinToString(", ") { it ?: nullText }
             ColumnCopyFormat.SQL_IN -> {
                 val nonNull = rawValues.filterNotNull()
-                if (nonNull.isEmpty()) return "IN ()"
-                val allNumeric = nonNull.all { NUMERIC_LITERAL_REGEX.matches(it.trim()) }
+                if (nonNull.isEmpty()) return "IN (NULL)"
+                val colType = result.columnTypes.getOrNull(colIndex)?.uppercase(Locale.ROOT).orEmpty()
+                val isTextType = TEXT_TYPE_REGEX.containsMatchIn(colType)
+                val isNumericType = NUMERIC_TYPE_REGEX.containsMatchIn(colType)
+                val canTreatAsNumeric = !isTextType && (isNumericType || colType.isBlank())
+                val allNumeric = canTreatAsNumeric && nonNull.all { raw ->
+                    val t = raw.trim()
+                    NUMERIC_LITERAL_REGEX.matches(t) && !LEADING_ZERO_INT_REGEX.matches(t)
+                }
                 val items = if (allNumeric) {
                     nonNull.map { it.trim() }
                 } else {
@@ -420,17 +437,13 @@ object SqlResultFormatter {
 
     private fun escapeMarkdownCell(value: String): String {
         return value
+            .replace("\\", "\\\\")
             .replace("|", "\\|")
             .replace("\r\n", "<br>")
             .replace("\n", "<br>")
             .replace("\r", "<br>")
     }
 
-    private fun escapeSqlLiteral(value: String, dbType: DatabaseType): String {
-        val escaped = when (dbType) {
-            DatabaseType.MYSQL, DatabaseType.MARIADB -> value.replace("\\", "\\\\").replace("'", "''")
-            else -> value.replace("'", "''")
-        }
-        return "'$escaped'"
-    }
+    private fun escapeSqlLiteral(value: String, dbType: DatabaseType): String =
+        DataExporter.escapeSqlLiteral(value, dbType)
 }

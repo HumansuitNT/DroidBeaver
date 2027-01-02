@@ -32,18 +32,18 @@ android {
     productFlavors {
         create("github") {
             dimension = "distribution"
-            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "true")
+            buildConfigField("boolean", "SELF_UPDATE_ENABLED", "true")
         }
         create("play") {
             dimension = "distribution"
-            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "false")
+            buildConfigField("boolean", "SELF_UPDATE_ENABLED", "false")
         }
     }
 
     signingConfigs {
         create("release") {
             val ksFile = file("droidbeaver-release.jks")
-            if (ksFile.exists()) {
+            if (ksFile.exists() && ksFile.length() > 0L) {
                 storeFile = ksFile
                 storePassword = System.getenv("SIGNING_STORE_PASSWORD")
                     ?: localProps.getProperty("signing.storePassword")
@@ -66,7 +66,7 @@ android {
             val releaseKs = file("droidbeaver-release.jks")
             val isCi = System.getenv("CI")?.equals("true", ignoreCase = true) == true
             signingConfig = when {
-                releaseKs.exists() -> signingConfigs.getByName("release")
+                releaseKs.exists() && releaseKs.length() > 0L -> signingConfigs.getByName("release")
                 isCi -> null // Fail closed in CI via taskGraph check below; never fall back to debug key
                 else -> signingConfigs.getByName("debug")
             }
@@ -107,7 +107,8 @@ android {
 
 gradle.taskGraph.whenReady {
     val isCi = System.getenv("CI")?.equals("true", ignoreCase = true) == true
-    if (isCi && !file("droidbeaver-release.jks").exists()) {
+    val releaseKs = file("droidbeaver-release.jks")
+    if (isCi && (!releaseKs.exists() || releaseKs.length() == 0L)) {
         val hasReleaseTask = allTasks.any { task ->
             task.project == project &&
                 task.name.contains("Release", ignoreCase = true) &&
@@ -123,7 +124,9 @@ gradle.taskGraph.whenReady {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.appcompat:appcompat:1.2.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-process:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
 
@@ -141,8 +144,9 @@ dependencies {
     implementation("org.mariadb.jdbc:mariadb-java-client:3.5.11")
     implementation("net.sourceforge.jtds:jtds:1.3.1")
 
-    // SSH Tunneling (pure Java, Android-compatible)
+    // SSH Tunneling (pure Java, Android-compatible) & modern algorithms provider
     implementation("com.github.mwiede:jsch:2.28.9")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.77")
 
     // Biometric authentication (Fingerprint / FaceID)
     implementation("androidx.biometric:biometric:1.1.0")

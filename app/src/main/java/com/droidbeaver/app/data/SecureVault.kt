@@ -22,6 +22,17 @@ object SecureVault {
     private const val KEY_ALIAS = "droidbeaver_master_aes_key_v1"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val PREFIX = "ENC_V1:"
+    private const val IV_BYTES = 12
+    private const val TAG_BYTES = 16
+    private const val MIN_COMBINED_BYTES = IV_BYTES + TAG_BYTES
+
+    private val keyLock = Any()
+
+    sealed class DecryptOutcome {
+        data class Plaintext(val value: String) : DecryptOutcome()
+        data class LegacyPlaintext(val value: String) : DecryptOutcome()
+        data object Failed : DecryptOutcome()
+    }
 
     @Volatile
     var keyResetDetected: Boolean = false
@@ -31,13 +42,24 @@ object SecureVault {
         keyResetDetected = false
     }
 
-    fun isEncrypted(value: String): Boolean = value.startsWith(PREFIX)
+    fun isEncryptedBlob(value: String): Boolean = value.startsWith(PREFIX)
 
-    private fun getOrCreateKey(): SecretKey {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+    fun isEncrypted(value: String): Boolean = isEncryptedBlob(value)
 
+    private fun handleCorruptKeyLocked(ks: KeyStore) {
+        runCatching { ks.deleteEntry(KEY_ALIAS) }
+        keyResetDetected = true
+    }
+
+    private fun deleteMasterKey() = synchronized(keyLock) {
+        runCatching {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            ks.deleteEntry(KEY_ALIAS)
+        }
+        keyResetDetected = true
+    }
+
+    private fun generateNewKey(): SecretKey {
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
@@ -51,48 +73,104 @@ object SecureVault {
         return generator.generateKey()
     }
 
+    private fun getOrCreateKey(allowReset: Boolean = true): SecretKey = synchronized(keyLock) {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = try {
+            ks.getKey(KEY_ALIAS, null) as? SecretKey
+        } catch (e: UnrecoverableKeyException) {
+            handleCorruptKeyLocked(ks)
+            if (!allowReset) throw e
+            null
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            handleCorruptKeyLocked(ks)
+            if (!allowReset) throw e
+            null
+        } catch (e: InvalidKeyException) {
+            handleCorruptKeyLocked(ks)
+            if (!allowReset) throw e
+            null
+        }
+        if (existing != null) return existing
+        if (!allowReset) {
+            throw UnrecoverableKeyException("Android Keystore master key is missing")
+        }
+        generateNewKey()
+    }
+
+    private fun encryptBytes(plainBytes: ByteArray, key: SecretKey): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        require(iv.size == IV_BYTES) { "Unexpected GCM IV length: ${iv.size}" }
+        val encrypted = cipher.doFinal(plainBytes)
+        val combined = ByteArray(iv.size + encrypted.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
+        return PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
     fun encrypt(plainText: String): String {
         if (plainText.isEmpty()) return ""
-        if (plainText.startsWith(PREFIX)) return plainText
+        val plainBytes = plainText.toByteArray(Charsets.UTF_8)
         return try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val iv = cipher.iv
-            val encrypted = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-            val combined = ByteArray(iv.size + encrypted.size)
-            System.arraycopy(iv, 0, combined, 0, iv.size)
-            System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
-            PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+            try {
+                encryptBytes(plainBytes, getOrCreateKey(allowReset = true))
+            } catch (_: UnrecoverableKeyException) {
+                deleteMasterKey()
+                encryptBytes(plainBytes, getOrCreateKey(allowReset = true))
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                deleteMasterKey()
+                encryptBytes(plainBytes, getOrCreateKey(allowReset = true))
+            } catch (_: InvalidKeyException) {
+                deleteMasterKey()
+                encryptBytes(plainBytes, getOrCreateKey(allowReset = true))
+            }
         } catch (e: Exception) {
             throw IllegalStateException("Android Keystore encryption failed; refusing to store plaintext secret", e)
+        } finally {
+            plainBytes.fill(0)
+        }
+    }
+
+    fun decryptDetailed(stored: String): DecryptOutcome {
+        if (stored.isEmpty()) return DecryptOutcome.Plaintext("")
+        if (!isEncryptedBlob(stored)) return DecryptOutcome.LegacyPlaintext(stored)
+        return try {
+            val raw = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
+            if (raw.size <= MIN_COMBINED_BYTES) return DecryptOutcome.Failed
+            val iv = raw.copyOfRange(0, IV_BYTES)
+            if (iv.size != IV_BYTES) return DecryptOutcome.Failed
+            val ciphertext = raw.copyOfRange(IV_BYTES, raw.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(allowReset = false), GCMParameterSpec(128, iv))
+            val plainBytes = cipher.doFinal(ciphertext)
+            try {
+                DecryptOutcome.Plaintext(String(plainBytes, Charsets.UTF_8))
+            } finally {
+                plainBytes.fill(0)
+            }
+        } catch (_: AEADBadTagException) {
+            keyResetDetected = true
+            DecryptOutcome.Failed
+        } catch (_: UnrecoverableKeyException) {
+            deleteMasterKey()
+            DecryptOutcome.Failed
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            deleteMasterKey()
+            DecryptOutcome.Failed
+        } catch (_: InvalidKeyException) {
+            deleteMasterKey()
+            DecryptOutcome.Failed
+        } catch (_: Exception) {
+            DecryptOutcome.Failed
         }
     }
 
     fun decrypt(stored: String): String {
-        if (stored.isEmpty()) return ""
-        if (!stored.startsWith(PREFIX)) return stored // Seamless migration from legacy plaintext
-        return try {
-            val raw = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
-            if (raw.size <= 12) return ""
-            val iv = raw.copyOfRange(0, 12)
-            val ciphertext = raw.copyOfRange(12, raw.size)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        } catch (e: AEADBadTagException) {
-            keyResetDetected = true
-            ""
-        } catch (e: UnrecoverableKeyException) {
-            keyResetDetected = true
-            ""
-        } catch (e: KeyPermanentlyInvalidatedException) {
-            keyResetDetected = true
-            ""
-        } catch (e: InvalidKeyException) {
-            keyResetDetected = true
-            ""
-        } catch (_: Exception) {
-            ""
+        return when (val outcome = decryptDetailed(stored)) {
+            is DecryptOutcome.Plaintext -> outcome.value
+            is DecryptOutcome.LegacyPlaintext -> outcome.value
+            DecryptOutcome.Failed -> ""
         }
     }
 }
@@ -105,14 +183,31 @@ object PinSecurityHelper {
     private const val KEY_BYTES = 32
     private const val KEY_BITS = KEY_BYTES * 8
 
+    private val PEM_PRIVATE_KEY_REGEX = Regex(
+        """-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"""
+    )
+    private val PEM_PRIVATE_KEY_TRUNCATED_REGEX = Regex(
+        """-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$"""
+    )
+    // Matches authority credentials up to the last '@' before path query/fragment/whitespace,
+    // covering empty-user URIs (redis://:secret@host) and passwords containing '@' or '/'.
     private val URI_CREDENTIALS_REGEX = Regex(
-        """(://)([^\s/@:]+):([^\s/@]+)@"""
+        """(://)([^\s?#"'<>)\]}]*@)"""
+    )
+    private val AUTH_HEADER_REGEX = Regex(
+        """(?i)\b(authorization)\s*:\s*(bearer|basic)\s+[^\s,;'"\])}]+"""
+    )
+    private val REDIS_AUTH_REGEX = Regex(
+        """(?i)\b(AUTH)[ \t]+(?!(?:failed|required|error|method|mode|type|header|token)\b)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&;,)\]}]+)(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&;,)\]}]+))?"""
+    )
+    private val JSON_SECRET_REGEX = Regex(
+        """(?i)"([a-z0-9_-]*(?:password|passwd|pwd|secret|token|passphrase|api[_-]?key|access[_-]?token|secret[_-]?key|private[_-]?key))"\s*:\s*(?:"(?:\\.|[^"\\])*"|[^,\s}\]]+)"""
     )
     private val SECRET_KV_REGEX = Regex(
-        """(?i)\b(password|passwd|pwd|secret|token|passphrase|api[_-]?key|access[_-]?token)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s&;,)\]}]+)"""
+        """(?i)\b([a-z0-9_-]*(?:password|passwd|pwd|secret|token|passphrase|api[_-]?key|access[_-]?token|secret[_-]?key|private[_-]?key))\s*([=:])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&;,)\]}]+)"""
     )
-    private val ANDROID_APP_FILES_PATH_REGEX = Regex(
-        """/data/(?:user/\d+|data)/[^/\s]+/files/[^\s"'`,;)\]}]*"""
+    private val ANDROID_APP_PATH_REGEX = Regex(
+        """/data/(?:user/\d+|data)/[^/\s]+/(files|cache|databases|shared_prefs|no_backup)(?:/[^\s"'`,;)\]}]*)?"""
     )
 
     fun isPinHash(value: String): Boolean = value.startsWith(HASH_PREFIX)
@@ -167,13 +262,33 @@ object PinSecurityHelper {
 
     fun redactSecrets(text: String): String {
         if (text.isEmpty()) return text
-        var out = URI_CREDENTIALS_REGEX.replace(text) { m ->
+        var out = PEM_PRIVATE_KEY_REGEX.replace(text, "<redacted-private-key>")
+        out = PEM_PRIVATE_KEY_TRUNCATED_REGEX.replace(out, "<redacted-private-key>")
+        out = URI_CREDENTIALS_REGEX.replace(out) { m ->
             "${m.groupValues[1]}***:***@"
+        }
+        out = AUTH_HEADER_REGEX.replace(out) { m ->
+            "${m.groupValues[1]}: ${m.groupValues[2]} ***"
+        }
+        out = REDIS_AUTH_REGEX.replace(out) { m ->
+            "${m.groupValues[1]} ***"
+        }
+        out = JSON_SECRET_REGEX.replace(out) { m ->
+            "\"${m.groupValues[1]}\": \"***\""
         }
         out = SECRET_KV_REGEX.replace(out) { m ->
             "${m.groupValues[1]}${m.groupValues[2]}***"
         }
-        out = ANDROID_APP_FILES_PATH_REGEX.replace(out, "<app-files>")
+        out = ANDROID_APP_PATH_REGEX.replace(out) { m ->
+            when (m.groupValues[1]) {
+                "files" -> "<app-files>"
+                "cache" -> "<app-cache>"
+                "databases" -> "<app-databases>"
+                "shared_prefs" -> "<app-shared-prefs>"
+                "no_backup" -> "<app-no-backup>"
+                else -> "<app-internal>"
+            }
+        }
         return out
     }
 }

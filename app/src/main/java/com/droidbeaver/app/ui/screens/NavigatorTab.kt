@@ -36,12 +36,15 @@ import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableType
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
+import com.droidbeaver.app.ui.LocalAppStrings
 import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.RuStrings
 import com.droidbeaver.app.ui.TableSubTab
 import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.LiquidFlowSearchButton
 import com.droidbeaver.app.ui.components.hyperTactile
+import com.droidbeaver.app.ui.components.secureDialogProperties
 import com.droidbeaver.app.ui.theme.IdeColors
 
 @Composable
@@ -50,8 +53,18 @@ fun NavigatorTab(
     viewModel: MainViewModel
 ) {
     val str = L10n
+    val isRu = LocalAppStrings.current == RuStrings
     var showCreateTableDialog by remember { mutableStateOf(false) }
     var showDiffDialog by remember { mutableStateOf(false) }
+
+    val filtered = remember(state.tables, state.tableSearchQuery) {
+        state.tables.filter {
+            state.tableSearchQuery.isBlank() || it.name.contains(state.tableSearchQuery, ignoreCase = true)
+        }
+    }
+    val onlyTables = remember(filtered) { filtered.filter { it.type == TableType.TABLE } }
+    val onlyViews = remember(filtered) { filtered.filter { it.type == TableType.VIEW } }
+    val activeTable = state.activeTableTab?.table
 
     Column(
         modifier = Modifier
@@ -93,7 +106,7 @@ fun NavigatorTab(
             if (state.tables.size >= 2) {
                 HyperIconButton(
                     icon = Icons.AutoMirrored.Filled.CompareArrows,
-                    contentDescription = "Schema Diff",
+                    contentDescription = if (isRu) "Сравнение схем (Schema Diff)" else "Schema Diff",
                     onClick = { showDiffDialog = true },
                     active = showDiffDialog,
                     activeColor = IdeColors.Primary,
@@ -177,13 +190,6 @@ fun NavigatorTab(
             }
         }
 
-        val filtered = state.tables.filter {
-            state.tableSearchQuery.isBlank() || it.name.contains(state.tableSearchQuery, ignoreCase = true)
-        }
-        val onlyTables = filtered.filter { it.type == TableType.TABLE }
-        val onlyViews = filtered.filter { it.type == TableType.VIEW }
-        val activeTableName = state.activeTableTab?.table?.name
-
         if (filtered.isEmpty() && !state.isLoadingSchema) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -205,7 +211,9 @@ fun NavigatorTab(
                     items(onlyTables, key = { "T_${it.schema}_${it.name}" }) { table ->
                         TableListCard(
                             table = table,
-                            isSelected = activeTableName == table.name,
+                            isSelected = activeTable != null &&
+                                activeTable.schema == table.schema &&
+                                activeTable.name == table.name,
                             onOpenData = { viewModel.openTable(table, TableSubTab.DATA) },
                             onOpenStructure = { viewModel.openTable(table, TableSubTab.STRUCTURE) },
                             onOpenSql = { viewModel.openTableInSql(table) }
@@ -221,7 +229,9 @@ fun NavigatorTab(
                     items(onlyViews, key = { "V_${it.schema}_${it.name}" }) { view ->
                         TableListCard(
                             table = view,
-                            isSelected = activeTableName == view.name,
+                            isSelected = activeTable != null &&
+                                activeTable.schema == view.schema &&
+                                activeTable.name == view.name,
                             onOpenData = { viewModel.openTable(view, TableSubTab.DATA) },
                             onOpenStructure = { viewModel.openTable(view, TableSubTab.STRUCTURE) },
                             onOpenSql = { viewModel.openTableInSql(view) }
@@ -240,7 +250,7 @@ fun NavigatorTab(
             onCreate = { sql, onError ->
                 viewModel.createTableFromGui(sql) { res ->
                     if (res.isSuccess) showCreateTableDialog = false
-                    else onError(res.exceptionOrNull()?.localizedMessage ?: "Ошибка")
+                    else onError(res.exceptionOrNull()?.localizedMessage ?: if (isRu) "Ошибка" else "Error")
                 }
             }
         )
@@ -261,16 +271,29 @@ private fun SchemaDiffDialog(
     viewModel: MainViewModel,
     onDismiss: () -> Unit
 ) {
-    var srcIdx by remember { mutableIntStateOf(0) }
-    var tgtIdx by remember { mutableIntStateOf(1.coerceAtMost(tables.lastIndex)) }
-    var diffResult by remember { mutableStateOf<SchemaDiffResult?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val str = L10n
+    val isRu = LocalAppStrings.current == RuStrings
+    var srcIdx by remember(tables) { mutableIntStateOf(0) }
+    var tgtIdx by remember(tables) { mutableIntStateOf(1.coerceAtMost(tables.lastIndex)) }
+    val safeSrcIdx = srcIdx.coerceIn(0, tables.lastIndex)
+    val safeTgtIdx = tgtIdx.coerceIn(0, tables.lastIndex)
+    val srcTable = tables.getOrNull(safeSrcIdx)
+    val tgtTable = tables.getOrNull(safeTgtIdx)
+    var diffResult by remember(tables) { mutableStateOf<SchemaDiffResult?>(null) }
+    var loading by remember(tables) { mutableStateOf(false) }
+    var errorMsg by remember(tables) { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = secureDialogProperties(),
         containerColor = IdeColors.Surface,
-        title = { Text("Сравнение таблиц (Schema Diff)", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        title = {
+            Text(
+                if (isRu) "Сравнение таблиц (Schema Diff)" else "Compare Tables (Schema Diff)",
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -279,27 +302,35 @@ private fun SchemaDiffDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Эталонная таблица (Source):", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+                Text(
+                    if (isRu) "Эталонная таблица (Source):" else "Source table:",
+                    fontSize = 11.sp,
+                    color = IdeColors.OnSurfaceMuted
+                )
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     tables.forEachIndexed { i, t ->
                         FilterChip(
-                            selected = srcIdx == i,
+                            selected = safeSrcIdx == i,
                             onClick = { srcIdx = i; diffResult = null },
                             label = { Text(t.name, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
                         )
                     }
                 }
-                Text("Целевая таблица (Target):", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+                Text(
+                    if (isRu) "Целевая таблица (Target):" else "Target table:",
+                    fontSize = 11.sp,
+                    color = IdeColors.OnSurfaceMuted
+                )
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     tables.forEachIndexed { i, t ->
                         FilterChip(
-                            selected = tgtIdx == i,
+                            selected = safeTgtIdx == i,
                             onClick = { tgtIdx = i; diffResult = null },
                             label = { Text(t.name, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
                         )
@@ -307,25 +338,37 @@ private fun SchemaDiffDialog(
                 }
 
                 Button(
-                    enabled = !loading && srcIdx != tgtIdx,
+                    enabled = !loading && srcTable != null && tgtTable != null && safeSrcIdx != safeTgtIdx,
                     onClick = {
-                        loading = true
-                        errorMsg = null
-                        viewModel.computeSchemaDiff(tables[srcIdx], tables[tgtIdx]) { res ->
-                            loading = false
-                            res.onSuccess { diffResult = it }.onFailure { errorMsg = it.localizedMessage }
+                        if (srcTable != null && tgtTable != null) {
+                            loading = true
+                            errorMsg = null
+                            viewModel.computeSchemaDiff(srcTable, tgtTable) { res ->
+                                loading = false
+                                res.onSuccess { diffResult = it }.onFailure { errorMsg = it.localizedMessage }
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(if (loading) "Сравнение..." else "Сравнить структуры", fontSize = 12.sp)
+                    val label = when {
+                        loading && isRu -> "Сравнение..."
+                        loading -> "Comparing..."
+                        isRu -> "Сравнить структуры"
+                        else -> "Compare structures"
+                    }
+                    Text(label, fontSize = 12.sp)
                 }
 
                 errorMsg?.let { Text(it, color = IdeColors.Error, fontSize = 12.sp) }
 
                 diffResult?.let { diff ->
                     Text(
-                        "Не хватает в ${diff.targetTable}: ${diff.missingInTarget.size} • Лишних: ${diff.extraInTarget.size} • Разные типы: ${diff.typeMismatches.size}",
+                        if (isRu) {
+                            "Не хватает в ${diff.targetTable}: ${diff.missingInTarget.size} • Лишних: ${diff.extraInTarget.size} • Разные типы: ${diff.typeMismatches.size}"
+                        } else {
+                            "Missing in ${diff.targetTable}: ${diff.missingInTarget.size} • Extra: ${diff.extraInTarget.size} • Type mismatches: ${diff.typeMismatches.size}"
+                        },
                         color = IdeColors.Primary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -355,11 +398,13 @@ private fun SchemaDiffDialog(
                         viewModel.addNewSqlTab(diff.alterSql)
                         onDismiss()
                     }
-                ) { Text("Открыть в SQL") }
-            } ?: TextButton(onClick = onDismiss) { Text("Закрыть") }
+                ) { Text(if (isRu) "Открыть в SQL" else "Open in SQL") }
+            } ?: TextButton(onClick = onDismiss) { Text(str.close) }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Отмена") }
+        dismissButton = if (diffResult != null) {
+            { TextButton(onClick = onDismiss) { Text(str.cancel) } }
+        } else {
+            null
         }
     )
 }
@@ -415,6 +460,8 @@ private fun CreateTableWizardDialog(
     onDismiss: () -> Unit,
     onCreate: (sql: String, onError: (String) -> Unit) -> Unit
 ) {
+    val str = L10n
+    val isRu = LocalAppStrings.current == RuStrings
     var tableName by remember { mutableStateOf("") }
     var columns by remember {
         mutableStateOf(
@@ -425,13 +472,21 @@ private fun CreateTableWizardDialog(
         )
     }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var isCreating by remember { mutableStateOf(false) }
 
     fun buildCreateSql(): String = buildCreateTableSql(dbType, schema, tableName, columns)
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isCreating) onDismiss() },
+        properties = secureDialogProperties(),
         containerColor = IdeColors.Surface,
-        title = { Text("Конструктор таблицы (CREATE TABLE)", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        title = {
+            Text(
+                if (isRu) "Конструктор таблицы (CREATE TABLE)" else "Table Builder (CREATE TABLE)",
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -443,12 +498,17 @@ private fun CreateTableWizardDialog(
                 OutlinedTextField(
                     value = tableName,
                     onValueChange = { tableName = it },
-                    label = { Text("Имя таблицы") },
+                    label = { Text(if (isRu) "Имя таблицы" else "Table name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Text("Колонки:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IdeColors.OnSurfaceMuted)
+                Text(
+                    if (isRu) "Колонки:" else "Columns:",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = IdeColors.OnSurfaceMuted
+                )
 
                 columns.forEachIndexed { idx, col ->
                     Surface(
@@ -458,57 +518,108 @@ private fun CreateTableWizardDialog(
                             .fillMaxWidth()
                             .border(1.dp, IdeColors.Border, RoundedCornerShape(8.dp))
                     ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                OutlinedTextField(
-                                    value = col.name,
-                                    onValueChange = { v ->
-                                        columns = columns.toMutableList().also { it[idx] = col.copy(name = v) }
-                                    },
-                                    label = { Text("Имя", fontSize = 10.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = col.type,
-                                    onValueChange = { v ->
-                                        columns = columns.toMutableList().also { it[idx] = col.copy(type = v) }
-                                    },
-                                    label = { Text("Тип", fontSize = 10.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (columns.size > 1) {
-                                    IconButton(
-                                        onClick = { columns = columns.toMutableList().also { it.removeAt(idx) } },
-                                        modifier = Modifier.size(28.dp)
+                        BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                            val isNarrow = maxWidth < 300.dp
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (isNarrow) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Убрать", tint = IdeColors.Error, modifier = Modifier.size(16.dp))
+                                        OutlinedTextField(
+                                            value = col.name,
+                                            onValueChange = { v ->
+                                                columns = columns.toMutableList().also { it[idx] = col.copy(name = v) }
+                                            },
+                                            label = { Text(if (isRu) "Имя" else "Name", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (columns.size > 1) {
+                                            IconButton(
+                                                onClick = { columns = columns.toMutableList().also { it.removeAt(idx) } },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.Delete,
+                                                    contentDescription = if (isRu) "Убрать" else "Remove",
+                                                    tint = IdeColors.Error,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    OutlinedTextField(
+                                        value = col.type,
+                                        onValueChange = { v ->
+                                            columns = columns.toMutableList().also { it[idx] = col.copy(type = v) }
+                                        },
+                                        label = { Text(if (isRu) "Тип" else "Type", fontSize = 10.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedTextField(
+                                            value = col.name,
+                                            onValueChange = { v ->
+                                                columns = columns.toMutableList().also { it[idx] = col.copy(name = v) }
+                                            },
+                                            label = { Text(if (isRu) "Имя" else "Name", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = col.type,
+                                            onValueChange = { v ->
+                                                columns = columns.toMutableList().also { it[idx] = col.copy(type = v) }
+                                            },
+                                            label = { Text(if (isRu) "Тип" else "Type", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1.2f)
+                                        )
+                                        if (columns.size > 1) {
+                                            IconButton(
+                                                onClick = { columns = columns.toMutableList().also { it.removeAt(idx) } },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.Delete,
+                                                    contentDescription = if (isRu) "Убрать" else "Remove",
+                                                    tint = IdeColors.Error,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(
-                                    checked = col.isPk,
-                                    onCheckedChange = { v ->
-                                        columns = columns.toMutableList().also { it[idx] = col.copy(isPk = v) }
-                                    }
-                                )
-                                Text("PK", fontSize = 11.sp)
-                                Spacer(Modifier.width(10.dp))
-                                Checkbox(
-                                    checked = col.notNull,
-                                    onCheckedChange = { v ->
-                                        columns = columns.toMutableList().also { it[idx] = col.copy(notNull = v) }
-                                    }
-                                )
-                                Text("NOT NULL", fontSize = 11.sp)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = col.isPk,
+                                        onCheckedChange = { v ->
+                                            columns = columns.toMutableList().also { it[idx] = col.copy(isPk = v) }
+                                        }
+                                    )
+                                    Text("PK", fontSize = 11.sp)
+                                    Spacer(Modifier.width(10.dp))
+                                    Checkbox(
+                                        checked = col.notNull,
+                                        onCheckedChange = { v ->
+                                            columns = columns.toMutableList().also { it[idx] = col.copy(notNull = v) }
+                                        }
+                                    )
+                                    Text("NOT NULL", fontSize = 11.sp)
+                                }
                             }
                         }
                     }
                 }
 
                 OutlinedButton(
+                    enabled = !isCreating,
                     onClick = {
                         columns = columns + DraftColumn("col_${columns.size + 1}", if (dbType == DatabaseType.SQLITE) "TEXT" else "VARCHAR(255)", false, false)
                     },
@@ -516,7 +627,7 @@ private fun CreateTableWizardDialog(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Добавить колонку", fontSize = 12.sp)
+                    Text(if (isRu) "Добавить колонку" else "Add column", fontSize = 12.sp)
                 }
 
                 errorMsg?.let { Text(it, color = IdeColors.Error, fontSize = 12.sp) }
@@ -524,20 +635,33 @@ private fun CreateTableWizardDialog(
         },
         confirmButton = {
             Button(
-                enabled = tableName.isNotBlank() && columns.any { it.name.isNotBlank() },
+                enabled = !isCreating && tableName.isNotBlank() && columns.any { it.name.isNotBlank() },
                 onClick = {
                     errorMsg = null
                     val sqlRes = runCatching { buildCreateSql() }
                     sqlRes.onSuccess { sql ->
-                        onCreate(sql) { err -> errorMsg = err }
+                        isCreating = true
+                        onCreate(sql) { err ->
+                            isCreating = false
+                            errorMsg = err
+                        }
                     }.onFailure { err ->
-                        errorMsg = err.localizedMessage ?: "Некорректные параметры таблицы"
+                        errorMsg = err.localizedMessage
+                            ?: if (isRu) "Некорректные параметры таблицы" else "Invalid table parameters"
                     }
                 }
-            ) { Text("Создать") }
+            ) {
+                val label = when {
+                    isCreating && isRu -> "Создание..."
+                    isCreating -> "Creating..."
+                    isRu -> "Создать"
+                    else -> "Create"
+                }
+                Text(label)
+            }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Отмена") }
+            TextButton(enabled = !isCreating, onClick = onDismiss) { Text(str.cancel) }
         }
     )
 }
@@ -562,6 +686,8 @@ private fun TableListCard(
     onOpenStructure: () -> Unit,
     onOpenSql: () -> Unit
 ) {
+    val str = L10n
+    val isRu = LocalAppStrings.current == RuStrings
     val borderColor = if (isSelected) IdeColors.Primary else IdeColors.Border
     Surface(
         color = IdeColors.Surface,
@@ -602,7 +728,7 @@ private fun TableListCard(
                 )
                 table.rowCount?.let { count ->
                     Text(
-                        text = "$count строк",
+                        text = "$count ${str.rowsWord}",
                         color = IdeColors.OnSurfaceMuted,
                         fontSize = 11.sp
                     )
@@ -611,7 +737,7 @@ private fun TableListCard(
 
             HyperIconButton(
                 icon = Icons.Default.Info,
-                contentDescription = "Структура",
+                contentDescription = str.tabStructure,
                 onClick = onOpenStructure,
                 inactiveTint = IdeColors.OnSurfaceMuted,
                 size = 32.dp,
@@ -619,7 +745,7 @@ private fun TableListCard(
             )
             HyperIconButton(
                 icon = Icons.Default.Code,
-                contentDescription = "SELECT в SQL",
+                contentDescription = if (isRu) "SELECT в SQL" else "SELECT in SQL",
                 onClick = onOpenSql,
                 active = true,
                 activeColor = IdeColors.Success,

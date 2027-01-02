@@ -62,25 +62,62 @@ import java.util.Locale
 @Composable
 fun WorkspaceScreen(
     state: AppUiState,
-    viewModel: MainViewModel
+    viewModel: MainViewModel,
+    isPreviewOnly: Boolean = false
 ) {
     val active = state.activeConnection ?: return
     val str = L10n
     var showAuditDialog by remember { mutableStateOf(false) }
     val auditAnchor = rememberHyperAnchor()
     val liquidController = LocalLiquidFlowController.current
-    var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(state.currentTab) {
-        liquidController?.dismissImmediate()
+    LaunchedEffect(state.currentTab, isPreviewOnly) {
+        if (!isPreviewOnly) {
+            liquidController?.dismissImmediate()
+        }
     }
 
-    BackHandler(enabled = state.currentTab != WorkspaceTab.NAVIGATOR) {
+    BackHandler(enabled = !isPreviewOnly && state.currentTab != WorkspaceTab.NAVIGATOR) {
         viewModel.selectWorkspaceSection(WorkspaceTab.NAVIGATOR)
     }
 
     Scaffold(
         containerColor = IdeColors.Background,
+        snackbarHost = {
+            state.statusBanner?.let { banner ->
+                val undoId = state.bannerUndoEntryId
+                Snackbar(
+                    modifier = Modifier.padding(12.dp),
+                    containerColor = IdeColors.SurfaceVariant,
+                    contentColor = IdeColors.OnSurface,
+                    action = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (undoId != null) {
+                                HyperButton(
+                                    onClick = { viewModel.undoAuditEntry(undoId) },
+                                    style = HyperButtonStyle.TONAL,
+                                    active = true,
+                                    accentColor = IdeColors.Warning,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(str.undo, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            HyperButton(
+                                onClick = { viewModel.clearBanner() },
+                                style = HyperButtonStyle.TONAL,
+                                accentColor = IdeColors.Primary,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(str.ok, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                ) {
+                    Text(banner, fontSize = 12.sp)
+                }
+            }
+        },
         topBar = {
             Column {
                 // Colored Environment Strip (PROD / STAGING / DEV / LOCAL / READ-ONLY)
@@ -185,34 +222,31 @@ fun WorkspaceScreen(
                                     size = 36.dp
                                 )
                             }
-                            HyperIconButton(
-                                onClick = { showAuditDialog = true },
-                                active = showAuditDialog || state.auditLog.isNotEmpty(),
-                                activeColor = IdeColors.Primary,
-                                size = 36.dp,
-                                modifier = Modifier.hyperAnchor(auditAnchor)
-                            ) {
-                                BadgedBox(
-                                    badge = {
-                                        if (state.auditLog.isNotEmpty()) {
-                                            Badge(
-                                                containerColor = IdeColors.Primary,
-                                                contentColor = Color.White
-                                            ) {
-                                                Text(
-                                                    text = if (state.auditLog.size > 99) "99+" else state.auditLog.size.toString(),
-                                                    fontSize = 9.sp
-                                                )
-                                            }
+                            BadgedBox(
+                                modifier = Modifier.hyperAnchor(auditAnchor),
+                                badge = {
+                                    if (state.auditLog.isNotEmpty()) {
+                                        Badge(
+                                            containerColor = IdeColors.Primary,
+                                            contentColor = Color.White
+                                        ) {
+                                            Text(
+                                                text = if (state.auditLog.size > 99) "99+" else state.auditLog.size.toString(),
+                                                fontSize = 9.sp
+                                            )
                                         }
                                     }
-                                ) {
-                                    Icon(
-                                        Icons.Default.History,
-                                        contentDescription = str.auditLogTitle,
-                                        modifier = Modifier.size(19.dp)
-                                    )
                                 }
+                            ) {
+                                HyperIconButton(
+                                    icon = Icons.Default.History,
+                                    contentDescription = str.auditLogTitle,
+                                    onClick = { showAuditDialog = true },
+                                    active = showAuditDialog || state.auditLog.isNotEmpty(),
+                                    activeColor = IdeColors.Primary,
+                                    size = 36.dp,
+                                    iconSize = 19.dp
+                                )
                             }
                             val settingsAnchor = rememberHyperAnchor()
                             HyperIconButton(
@@ -256,52 +290,62 @@ fun WorkspaceScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         state.openTabs.forEach { tab ->
-                            val isSelected = tab.id == state.activeTabId &&
-                                (state.currentTab == WorkspaceTab.DATA || state.currentTab == WorkspaceTab.SQL)
-                            val bg by animateColorAsState(
-                                targetValue = if (isSelected) IdeColors.PrimaryContainer else IdeColors.Surface,
-                                animationSpec = tween(200),
-                                label = "tabBg"
-                            )
-                            val border by animateColorAsState(
-                                targetValue = if (isSelected) IdeColors.Primary else IdeColors.Border,
-                                animationSpec = tween(200),
-                                label = "tabBorder"
-                            )
-                            val tabShape = RoundedCornerShape(10.dp)
-                            Row(
-                                modifier = Modifier
-                                    .hyperTactile(pressedScale = 0.95f, maxTiltDeg = 10f, glowShape = tabShape)
-                                    .background(bg, tabShape)
-                                    .border(if (isSelected) 1.25.dp else 1.dp, border, tabShape)
-                                    .clip(tabShape)
-                                    .clickable { viewModel.selectOpenTab(tab.id) }
-                                    .padding(start = 9.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = if (tab is OpenWorkspaceTab.TableTab) Icons.Default.TableChart else Icons.Default.Code,
-                                    contentDescription = null,
-                                    tint = if (tab is OpenWorkspaceTab.TableTab) IdeColors.Primary else IdeColors.Success,
-                                    modifier = Modifier.size(13.dp)
+                            key(tab.id) {
+                                val isSelected = tab.id == state.activeTabId &&
+                                    (state.currentTab == WorkspaceTab.DATA || state.currentTab == WorkspaceTab.SQL)
+                                val bg by animateColorAsState(
+                                    targetValue = if (isSelected) IdeColors.PrimaryContainer else IdeColors.Surface,
+                                    animationSpec = tween(200),
+                                    label = "tabBg"
                                 )
-                                Spacer(Modifier.width(5.dp))
-                                Text(
-                                    text = tab.title,
-                                    color = IdeColors.OnSurface,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1
+                                val border by animateColorAsState(
+                                    targetValue = if (isSelected) IdeColors.Primary else IdeColors.Border,
+                                    animationSpec = tween(200),
+                                    label = "tabBorder"
                                 )
-                                Spacer(Modifier.width(4.dp))
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = str.close,
-                                    tint = IdeColors.OnSurfaceMuted,
+                                val tabShape = RoundedCornerShape(10.dp)
+                                Row(
                                     modifier = Modifier
-                                        .size(15.dp)
-                                        .clickable { viewModel.closeOpenTab(tab.id) }
-                                )
+                                        .heightIn(min = 32.dp)
+                                        .hyperTactile(pressedScale = 0.95f, maxTiltDeg = 10f, glowShape = tabShape)
+                                        .background(bg, tabShape)
+                                        .border(if (isSelected) 1.25.dp else 1.dp, border, tabShape)
+                                        .clip(tabShape)
+                                        .clickable { viewModel.selectOpenTab(tab.id) }
+                                        .padding(start = 9.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (tab is OpenWorkspaceTab.TableTab) Icons.Default.TableChart else Icons.Default.Code,
+                                        contentDescription = null,
+                                        tint = if (tab is OpenWorkspaceTab.TableTab) IdeColors.Primary else IdeColors.Success,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = tab.title,
+                                        color = IdeColors.OnSurface,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 140.dp)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .clickable { viewModel.closeOpenTab(tab.id) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = str.close,
+                                            tint = IdeColors.OnSurfaceMuted,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -382,42 +426,6 @@ fun WorkspaceScreen(
                 WorkspaceTab.SQL -> SqlEditorTab(state = state, viewModel = viewModel)
                 WorkspaceTab.ER_DIAGRAM -> ErDiagramTab(state = state, viewModel = viewModel)
                 WorkspaceTab.MONITOR -> ServerMonitorTab(state = state, viewModel = viewModel)
-            }
-
-            state.statusBanner?.let { banner ->
-                val undoId = state.bannerUndoEntryId
-                Snackbar(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(12.dp),
-                    containerColor = IdeColors.SurfaceVariant,
-                    contentColor = IdeColors.OnSurface,
-                    action = {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (undoId != null) {
-                                HyperButton(
-                                    onClick = { viewModel.undoAuditEntry(undoId) },
-                                    style = HyperButtonStyle.TONAL,
-                                    active = true,
-                                    accentColor = IdeColors.Warning,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-                                ) {
-                                    Text(str.undo, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                            HyperButton(
-                                onClick = { viewModel.clearBanner() },
-                                style = HyperButtonStyle.TONAL,
-                                accentColor = IdeColors.Primary,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-                            ) {
-                                Text(str.ok, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                ) {
-                    Text(banner, fontSize = 12.sp)
-                }
             }
         }
     }

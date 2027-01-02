@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -21,24 +22,46 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.SshHostKeyPrompt
 import com.droidbeaver.app.ui.theme.IdeColors
 
+val LocalScreenProtection = staticCompositionLocalOf { false }
+
+@Composable
+fun secureDialogProperties(
+    dismissOnBackPress: Boolean = true,
+    dismissOnClickOutside: Boolean = true,
+    usePlatformDefaultWidth: Boolean = true,
+    decorFitsSystemWindows: Boolean = true,
+    screenProtection: Boolean = LocalScreenProtection.current
+): DialogProperties = DialogProperties(
+    dismissOnBackPress = dismissOnBackPress,
+    dismissOnClickOutside = dismissOnClickOutside,
+    securePolicy = if (screenProtection) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
+    usePlatformDefaultWidth = usePlatformDefaultWidth,
+    decorFitsSystemWindows = decorFitsSystemWindows
+)
+
 /**
- * Sets or clears FLAG_SECURE on the current AlertDialog / Dialog window so sensitive dialogs
+ * Sets FLAG_SECURE on the current AlertDialog / Dialog window so sensitive dialogs
  * (passwords, SSH keys, PINs, encrypted backups) are also protected against screenshots.
+ * Never clears FLAG_SECURE when [LocalScreenProtection] is active.
  */
 @Composable
-fun SecureDialogWindow(enabled: Boolean) {
+fun SecureDialogWindow(enabled: Boolean = LocalScreenProtection.current) {
     val view = LocalView.current
-    DisposableEffect(view, enabled) {
+    val globalProtected = LocalScreenProtection.current
+    val effectiveEnabled = enabled || globalProtected
+    DisposableEffect(view, effectiveEnabled, globalProtected) {
         val window = (view.parent as? DialogWindowProvider)?.window
         if (window != null) {
-            if (enabled) {
+            if (effectiveEnabled) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            } else {
+            } else if (!globalProtected) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
         }
@@ -59,12 +82,14 @@ fun SshHostKeyPromptDialog(
     val str = L10n
     val isMismatch = prompt.isMismatch
     val accent = if (isMismatch) IdeColors.Error else IdeColors.Warning
+    val effectiveProtection = screenProtection || LocalScreenProtection.current
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = secureDialogProperties(screenProtection = effectiveProtection),
         containerColor = IdeColors.Surface,
         title = {
-            SecureDialogWindow(screenProtection)
+            SecureDialogWindow(effectiveProtection)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(
                     imageVector = if (isMismatch) Icons.Default.Warning else Icons.Default.Security,

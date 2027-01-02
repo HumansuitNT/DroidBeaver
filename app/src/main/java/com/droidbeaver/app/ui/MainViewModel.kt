@@ -1,6 +1,7 @@
 package com.droidbeaver.app.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -16,6 +17,7 @@ import com.droidbeaver.app.data.ExportFormat
 import com.droidbeaver.app.data.NetworkDiagnostics
 import com.droidbeaver.app.data.PinSecurityHelper
 import com.droidbeaver.app.data.SecureVault
+import com.droidbeaver.app.data.SqlLexer
 import com.droidbeaver.app.data.SqlResultFormatter
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -50,13 +52,18 @@ import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableUndoSafety
 import com.droidbeaver.app.model.ThemeMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
@@ -203,57 +210,136 @@ data class AppUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val storage = ConnectionStorage(application)
+    private val storageMutex = Mutex()
     private var session: DatabaseSession? = null
     @Volatile
     private var sessionGeneration: Long = 0L
     private var sqlTabCounter = 1
     private val sqlJobs = mutableMapOf<String, Job>()
     private val sqlRunIds = mutableMapOf<String, String>()
+    private val tableLoadJobs = mutableMapOf<String, Job>()
+    private var schemaLoadJob: Job? = null
+    private var erJob: Job? = null
+    private var monitorJob: Job? = null
+    private var testConnectionJob: Job? = null
+    private var bannerDismissJob: Job? = null
+    private val inFlightUndoIds = mutableSetOf<String>()
     private var lastDataTabId: String? = null
     private var lastSqlTabId: String? = null
     private var pendingTestCallback: ((Result<String>) -> Unit)? = null
     private var backgroundTimestamp: Long = 0L
+    private var suppressAutoLockUntilMs: Long = 0L
+    private var autoUpdateChecked = false
 
-    private val _uiState = MutableStateFlow(AppUiState())
+    private val startupPrefs = application.getSharedPreferences("droidbeaver_prefs", Context.MODE_PRIVATE)
+    private val initialLockEnabled = startupPrefs.getBoolean("settings_lock_enabled", false)
+    private val initialScreenProtection = startupPrefs.getBoolean("settings_screen_protection", false)
+
+    private val _uiState = MutableStateFlow(
+        AppUiState(
+            settings = AppSettings(
+                lockEnabled = initialLockEnabled,
+                screenProtection = initialScreenProtection
+            ),
+            isAppLocked = initialLockEnabled
+        )
+    )
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     init {
-        refreshSavedData()
         viewModelScope.launch(Dispatchers.IO) {
             DataExporter.cleanupStaleCacheFiles(getApplication())
         }
-        if (BuildConfig.SELF_UPDATE_ENABLED && _uiState.value.settings.autoCheckUpdates) {
-            checkForUpdates(manual = false)
+        viewModelScope.launch(Dispatchers.IO) {
+            val loadedSettings = refreshSavedData()
+            if (BuildConfig.SELF_UPDATE_ENABLED &&
+                loadedSettings != null &&
+                loadedSettings.autoCheckUpdates &&
+                !loadedSettings.lockEnabled &&
+                !autoUpdateChecked
+            ) {
+                autoUpdateChecked = true
+                withContext(Dispatchers.Main) {
+                    checkForUpdates(manual = false)
+                }
+            }
         }
     }
 
     private fun isRu(): Boolean = _uiState.value.settings.language == AppLanguage.RU
 
+    private fun redactErr(err: Throwable?, fallback: String): String =
+        PinSecurityHelper.redactSecrets(err?.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback)
+
+    private fun persistAsync(block: () -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = storageMutex.withLock { runCatching(block) }
+            res.onFailure { err ->
+                val msg = redactErr(err, if (isRu()) "Ошибка сохранения" else "Save failed")
+                withContext(Dispatchers.Main) { showBanner(msg) }
+            }
+        }
+    }
+
+    private fun cancelSessionJobs() {
+        bannerDismissJob?.cancel()
+        bannerDismissJob = null
+        sqlJobs.values.forEach { it.cancel() }
+        sqlJobs.clear()
+        sqlRunIds.clear()
+        tableLoadJobs.values.forEach { it.cancel() }
+        tableLoadJobs.clear()
+        schemaLoadJob?.cancel()
+        schemaLoadJob = null
+        erJob?.cancel()
+        erJob = null
+        monitorJob?.cancel()
+        monitorJob = null
+        testConnectionJob?.cancel()
+        testConnectionJob = null
+    }
+
+    private fun maybeCheckUpdatesAfterUnlock() {
+        if (!autoUpdateChecked && BuildConfig.SELF_UPDATE_ENABLED && _uiState.value.settings.autoCheckUpdates) {
+            autoUpdateChecked = true
+            checkForUpdates(manual = false)
+        }
+    }
+
     private fun remainingMsToSec(ms: Long): Int =
         if (ms <= 0L) 0 else ((ms + 999L) / 1000L).toInt()
 
-    private fun refreshSavedData() {
-        val loadedSettings = storage.loadSettings()
-        val loadedConns = storage.loadConnections()
-        val loadedHosts = storage.getAllKnownHosts()
-        val failedAttempts = storage.getPinFailedAttempts()
+    private suspend fun refreshSavedData(): AppSettings? = storageMutex.withLock {
+        val loadedSettings = runCatching { storage.loadSettings() }.getOrNull()
+        val loadedConns = runCatching { storage.loadConnections() }.getOrDefault(emptyList())
+        val loadedHistory = runCatching { storage.loadHistory() }.getOrDefault(emptyList())
+        val loadedScripts = runCatching { storage.loadSavedScripts() }.getOrDefault(emptyList())
+        val loadedPresets = runCatching { storage.loadFilterPresets() }.getOrDefault(emptyList())
+        val loadedHosts = runCatching { storage.getAllKnownHosts() }.getOrDefault(emptyList())
+        val failedAttempts = runCatching { storage.getPinFailedAttempts() }.getOrDefault(0)
         val lockoutRemainingSec = remainingMsToSec(
-            storage.getPinLockoutRemainingMs(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+            runCatching {
+                storage.getPinLockoutRemainingMs(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+            }.getOrDefault(0L)
         )
-        _uiState.update {
-            it.copy(
-                settings = loadedSettings,
-                isAppLocked = loadedSettings.lockEnabled,
+        // Evaluate keyResetDetected only AFTER connections and vault-backed secrets are loaded
+        val keyResetWarning = SecureVault.keyResetDetected
+        _uiState.update { state ->
+            val effectiveSettings = loadedSettings ?: state.settings
+            state.copy(
+                settings = effectiveSettings,
+                isAppLocked = effectiveSettings.lockEnabled,
                 pinFailedAttempts = failedAttempts,
                 pinLockoutRemainingSec = lockoutRemainingSec,
-                vaultKeyResetWarning = SecureVault.keyResetDetected,
+                vaultKeyResetWarning = keyResetWarning,
                 connections = loadedConns,
                 knownHosts = loadedHosts,
-                queryHistory = storage.loadHistory(),
-                savedScripts = storage.loadSavedScripts(),
-                filterPresets = storage.loadFilterPresets()
+                queryHistory = loadedHistory,
+                savedScripts = loadedScripts,
+                filterPresets = loadedPresets
             )
         }
+        loadedSettings
     }
 
     fun dismissVaultKeyResetWarning() {
@@ -266,32 +352,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeKnownHost(host: String, port: Int) {
-        storage.removeKnownHostFingerprint(host, port)
-        _uiState.update { it.copy(knownHosts = storage.getAllKnownHosts()) }
-        showBanner(if (isRu()) "SSH-хост $host:$port удалён" else "SSH host $host:$port removed")
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                storageMutex.withLock {
+                    runCatching {
+                        storage.removeKnownHostFingerprint(host, port)
+                        storage.getAllKnownHosts()
+                    }
+                }
+            }
+            res.onSuccess { hosts ->
+                _uiState.update { it.copy(knownHosts = hosts) }
+                showBanner(if (isRu()) "SSH-хост $host:$port удалён" else "SSH host $host:$port removed")
+            }.onFailure { err ->
+                showBanner(redactErr(err, if (isRu()) "Ошибка удаления SSH-хоста" else "Failed to remove SSH host"))
+            }
+        }
+    }
+
+    /** Suppresses auto-lock for a single upcoming foreground transition (e.g., file picker / share sheet). */
+    fun suppressNextAutoLockOnce() {
+        suppressAutoLockUntilMs = SystemClock.elapsedRealtime() + 120_000L
     }
 
     fun onAppBackgrounded() {
-        if (!_uiState.value.isAppLocked && backgroundTimestamp == 0L) {
+        val state = _uiState.value
+        if (state.settings.lockEnabled && !state.isAppLocked && backgroundTimestamp == 0L) {
             backgroundTimestamp = SystemClock.elapsedRealtime()
         }
     }
 
     fun onAppForegrounded() {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (suppressAutoLockUntilMs > 0L) {
+            val suppressed = nowElapsed <= suppressAutoLockUntilMs
+            suppressAutoLockUntilMs = 0L
+            if (suppressed) {
+                backgroundTimestamp = 0L
+                return
+            }
+        }
         val s = _uiState.value.settings
         if (s.lockEnabled && s.autoLockSeconds >= 0 && backgroundTimestamp > 0L) {
-            val elapsedMs = SystemClock.elapsedRealtime() - backgroundTimestamp
+            val elapsedMs = nowElapsed - backgroundTimestamp
             if (elapsedMs < 0L || elapsedMs / 1000L >= s.autoLockSeconds) {
-                val lockoutRemainingSec = remainingMsToSec(
-                    storage.getPinLockoutRemainingMs(SystemClock.elapsedRealtime(), System.currentTimeMillis())
-                )
-                _uiState.update {
-                    it.copy(
-                        isAppLocked = true,
-                        pinFailedAttempts = storage.getPinFailedAttempts(),
-                        pinLockoutRemainingSec = lockoutRemainingSec
-                    )
+                backgroundTimestamp = 0L
+                // Lock synchronously first so no unlocked frame renders while lockout counters load
+                _uiState.update { it.copy(isAppLocked = true) }
+                viewModelScope.launch {
+                    val (failed, lockoutMs) = withContext(Dispatchers.IO) {
+                        storageMutex.withLock {
+                            runCatching {
+                                storage.getPinFailedAttempts() to
+                                    storage.getPinLockoutRemainingMs(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+                            }.getOrDefault(0 to 0L)
+                        }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            pinFailedAttempts = failed,
+                            pinLockoutRemainingSec = remainingMsToSec(lockoutMs)
+                        )
+                    }
                 }
+                return
             }
         }
         backgroundTimestamp = 0L
@@ -302,7 +426,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSettings() {
-        _uiState.update { it.copy(showSettingsScreen = true, knownHosts = storage.getAllKnownHosts()) }
+        _uiState.update { it.copy(showSettingsScreen = true) }
+        viewModelScope.launch {
+            val hosts = withContext(Dispatchers.IO) {
+                storageMutex.withLock {
+                    runCatching { storage.getAllKnownHosts() }.getOrNull()
+                }
+            }
+            if (hosts != null) {
+                _uiState.update { it.copy(knownHosts = hosts) }
+            }
+        }
     }
 
     fun closeSettings() {
@@ -310,15 +444,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_uiState.value.settings).copy(pinCode = "")
-        storage.saveSettings(next)
+        val next = _uiState.updateAndGet { state ->
+            state.copy(settings = transform(state.settings))
+        }.settings
         session?.applyRuntimeSettings(next.connectTimeoutSec, next.queryTimeoutSec, next.sqlMaxRows)
-        _uiState.update { it.copy(settings = next) }
+        persistAsync { storage.saveSettings(next) }
+    }
+
+    private suspend fun persistSettings(transform: (AppSettings) -> AppSettings): AppSettings {
+        val next = _uiState.updateAndGet { state ->
+            state.copy(settings = transform(state.settings))
+        }.settings
+        session?.applyRuntimeSettings(next.connectTimeoutSec, next.queryTimeoutSec, next.sqlMaxRows)
+        withContext(Dispatchers.IO) {
+            storageMutex.withLock {
+                runCatching { storage.saveSettings(next) }
+            }
+        }
+        return next
     }
 
     fun clearQueryHistory() {
-        storage.clearHistory()
         _uiState.update { it.copy(queryHistory = emptyList()) }
+        persistAsync { storage.clearHistory() }
         showBanner(if (isRu()) "История запросов очищена" else "Query history cleared")
     }
 
@@ -335,7 +483,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res.isSuccess) {
                 showBanner(if (isRu()) "Зашифрованный бэкап готов к сохранению" else "Encrypted backup ready to share")
             } else {
-                val errMsg = PinSecurityHelper.redactSecrets(res.exceptionOrNull()?.localizedMessage.orEmpty())
+                val errMsg = redactErr(res.exceptionOrNull(), "")
                 showBanner(if (isRu()) "Ошибка бэкапа: $errMsg" else "Backup error: $errMsg")
             }
         }
@@ -347,7 +495,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 readUriTextWithName(uri, maxBytes = 10L * 1024L * 1024L)
             }
             if (contentRes.isFailure) {
-                val errMsg = PinSecurityHelper.redactSecrets(contentRes.exceptionOrNull()?.localizedMessage.orEmpty())
+                val errMsg = redactErr(contentRes.exceptionOrNull(), "")
                 showBanner(
                     if (isRu()) "Не удалось прочитать файл бэкапа${if (errMsg.isNotBlank()) ": $errMsg" else ""}"
                     else "Failed to read backup file${if (errMsg.isNotBlank()) ": $errMsg" else ""}"
@@ -358,29 +506,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 BackupManager.decryptBackup(contentRes.getOrThrow().second, masterPassword, getApplication())
             }
             dec.onSuccess { (conns, scripts) ->
-                val summary = BackupManager.mergeBackup(
-                    existingConnections = _uiState.value.connections,
-                    existingScripts = _uiState.value.savedScripts,
-                    importedConnections = conns,
-                    importedScripts = scripts,
-                    overwriteExisting = false
-                )
-                storage.saveConnections(summary.mergedConnections)
-                storage.saveScripts(summary.mergedScripts)
-                val bannerMsg = if (isRu()) {
-                    "Бэкап: +${summary.connectionsAdded} подкл. (пропущено ${summary.connectionsSkipped}), +${summary.scriptsAdded} скриптов (пропущено ${summary.scriptsSkipped})"
-                } else {
-                    "Backup: +${summary.connectionsAdded} connections (skipped ${summary.connectionsSkipped}), +${summary.scriptsAdded} scripts (skipped ${summary.scriptsSkipped})"
-                }
-                _uiState.update {
-                    it.copy(
-                        connections = summary.mergedConnections,
-                        savedScripts = summary.mergedScripts
+                val summary = withContext(Dispatchers.Default) {
+                    BackupManager.mergeBackup(
+                        existingConnections = _uiState.value.connections,
+                        existingScripts = _uiState.value.savedScripts,
+                        importedConnections = conns,
+                        importedScripts = scripts,
+                        overwriteExisting = false
                     )
                 }
-                showBanner(bannerMsg)
+                val saveRes = withContext(Dispatchers.IO) {
+                    storageMutex.withLock {
+                        runCatching {
+                            storage.saveConnections(summary.mergedConnections)
+                            storage.saveScripts(summary.mergedScripts)
+                        }
+                    }
+                }
+                saveRes.onSuccess {
+                    val bannerMsg = if (isRu()) {
+                        "Бэкап: +${summary.connectionsAdded} подкл. (пропущено ${summary.connectionsSkipped}), +${summary.scriptsAdded} скриптов (пропущено ${summary.scriptsSkipped})"
+                    } else {
+                        "Backup: +${summary.connectionsAdded} connections (skipped ${summary.connectionsSkipped}), +${summary.scriptsAdded} scripts (skipped ${summary.scriptsSkipped})"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            connections = summary.mergedConnections,
+                            savedScripts = summary.mergedScripts
+                        )
+                    }
+                    showBanner(bannerMsg)
+                }.onFailure { err ->
+                    val errMsg = redactErr(err, if (isRu()) "Ошибка сохранения" else "Save failed")
+                    showBanner(if (isRu()) "Ошибка сохранения бэкапа: $errMsg" else "Backup save error: $errMsg")
+                }
             }.onFailure { err ->
-                val errMsg = PinSecurityHelper.redactSecrets(err.localizedMessage.orEmpty())
+                val errMsg = redactErr(err, "")
                 showBanner(
                     if (isRu()) "Неверный мастер-пароль или файл: $errMsg"
                     else "Invalid master password or file: $errMsg"
@@ -399,7 +560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             isCheckingUpdate = false,
-                            updateCheckMessage = "✕ $networkIssue",
+                            updateCheckMessage = "✕ ${PinSecurityHelper.redactSecrets(networkIssue)}",
                             updateCheckIsError = true
                         )
                     }
@@ -415,7 +576,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
-            val res = AppUpdater.checkForUpdate(getApplication(), storage.getLastInstalledReleaseTag())
+            val lastTag = withContext(Dispatchers.IO) {
+                storageMutex.withLock {
+                    runCatching { storage.getLastInstalledReleaseTag() }.getOrDefault("")
+                }
+            }
+            val res = AppUpdater.checkForUpdate(getApplication(), lastTag)
             res.onSuccess { info ->
                 val msg = when {
                     info != null -> if (isRu()) "⬆ Найдено обновление: ${info.tagName}" else "⬆ Update available: ${info.tagName}"
@@ -431,12 +597,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }.onFailure { err ->
-                val friendlyErr = NetworkDiagnostics.describeError(
-                    context = getApplication(),
-                    error = err,
-                    host = "github.com",
-                    port = 443,
-                    isRu = isRu()
+                val friendlyErr = PinSecurityHelper.redactSecrets(
+                    NetworkDiagnostics.describeError(
+                        context = getApplication(),
+                        error = err,
+                        host = "github.com",
+                        port = 443,
+                        isRu = isRu()
+                    )
                 )
                 _uiState.update {
                     it.copy(
@@ -458,17 +626,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun installAvailableUpdate() {
         if (!BuildConfig.SELF_UPDATE_ENABLED) return
+        if (_uiState.value.updateDownloadProgress != null) return
         val info = _uiState.value.availableUpdate ?: return
         val networkIssue = NetworkDiagnostics.checkInternetForUpdates(getApplication(), isRu())
         if (networkIssue != null) {
+            val safeIssue = PinSecurityHelper.redactSecrets(networkIssue)
             showBanner(
-                if (isRu()) "Невозможно скачать обновление: $networkIssue"
-                else "Cannot download update: $networkIssue"
+                if (isRu()) "Невозможно скачать обновление: $safeIssue"
+                else "Cannot download update: $safeIssue"
             )
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(updateDownloadProgress = 0) }
+            _uiState.update { it.copy(updateDownloadProgress = -1) }
             val res = AppUpdater.downloadAndInstallApk(
                 context = getApplication(),
                 downloadUrl = info.apkDownloadUrl,
@@ -482,12 +652,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(updateDownloadProgress = null) }
             } else {
                 _uiState.update { it.copy(updateDownloadProgress = null) }
-                val friendlyErr = NetworkDiagnostics.describeError(
-                    context = getApplication(),
-                    error = res.exceptionOrNull(),
-                    host = "github.com",
-                    port = 443,
-                    isRu = isRu()
+                val friendlyErr = PinSecurityHelper.redactSecrets(
+                    NetworkDiagnostics.describeError(
+                        context = getApplication(),
+                        error = res.exceptionOrNull(),
+                        host = "github.com",
+                        port = 443,
+                        isRu = isRu()
+                    )
                 )
                 showBanner(
                     if (isRu()) "Ошибка загрузки обновления: $friendlyErr"
@@ -499,25 +671,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun unlockApp() {
         backgroundTimestamp = 0L
-        _uiState.update { it.copy(isAppLocked = false) }
+        _uiState.update {
+            it.copy(
+                isAppLocked = false,
+                pinFailedAttempts = 0,
+                pinLockoutRemainingSec = 0
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            storageMutex.withLock {
+                runCatching { storage.resetPinFailures() }
+            }
+        }
+        maybeCheckUpdatesAfterUnlock()
     }
 
-    fun verifyPinAttempt(pin: CharArray): Boolean {
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val nowWall = System.currentTimeMillis()
-        val remainingMs = storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
-        if (remainingMs > 0L) {
-            _uiState.update {
-                it.copy(
-                    pinFailedAttempts = storage.getPinFailedAttempts(),
-                    pinLockoutRemainingSec = remainingMsToSec(remainingMs)
-                )
+    suspend fun verifyPinAttempt(pin: CharArray): Boolean {
+        val result = withContext(Dispatchers.IO) {
+            storageMutex.withLock {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val nowWall = System.currentTimeMillis()
+                val remainingMs = runCatching {
+                    storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
+                }.getOrDefault(0L)
+                if (remainingMs > 0L) {
+                    val attempts = runCatching { storage.getPinFailedAttempts() }.getOrDefault(0)
+                    return@withLock Triple(false, attempts, remainingMs)
+                }
+                val ok = runCatching { storage.verifyPin(pin) }.getOrDefault(false)
+                if (ok) {
+                    runCatching { storage.resetPinFailures() }
+                    Triple(true, 0, 0L)
+                } else {
+                    val lockoutMs = runCatching { storage.recordPinFailure(nowElapsed, nowWall) }.getOrDefault(0L)
+                    val effectiveRemainingMs = maxOf(
+                        lockoutMs,
+                        runCatching { storage.getPinLockoutRemainingMs(nowElapsed, nowWall) }.getOrDefault(0L)
+                    )
+                    val attempts = runCatching { storage.getPinFailedAttempts() }.getOrDefault(0)
+                    Triple(false, attempts, effectiveRemainingMs)
+                }
             }
-            return false
         }
-        val ok = storage.verifyPin(pin)
+        val (ok, attempts, remainingMs) = result
         if (ok) {
-            storage.resetPinFailures()
             backgroundTimestamp = 0L
             _uiState.update {
                 it.copy(
@@ -526,100 +723,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pinLockoutRemainingSec = 0
                 )
             }
-            return true
+            maybeCheckUpdatesAfterUnlock()
         } else {
-            val lockoutMs = storage.recordPinFailure(nowElapsed, nowWall)
-            val effectiveRemainingMs = maxOf(
-                lockoutMs,
-                storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
-            )
             _uiState.update {
                 it.copy(
-                    pinFailedAttempts = storage.getPinFailedAttempts(),
-                    pinLockoutRemainingSec = remainingMsToSec(effectiveRemainingMs)
+                    pinFailedAttempts = attempts,
+                    pinLockoutRemainingSec = remainingMsToSec(remainingMs)
                 )
             }
-            return false
         }
+        return ok
     }
 
     fun refreshPinLockoutRemaining() {
-        val remainingMs = storage.getPinLockoutRemainingMs(
-            SystemClock.elapsedRealtime(),
-            System.currentTimeMillis()
-        )
-        _uiState.update {
-            it.copy(
-                pinFailedAttempts = storage.getPinFailedAttempts(),
-                pinLockoutRemainingSec = remainingMsToSec(remainingMs)
-            )
+        viewModelScope.launch {
+            val (attempts, remainingMs) = withContext(Dispatchers.IO) {
+                storageMutex.withLock {
+                    runCatching {
+                        val ms = storage.getPinLockoutRemainingMs(
+                            SystemClock.elapsedRealtime(),
+                            System.currentTimeMillis()
+                        )
+                        storage.getPinFailedAttempts() to ms
+                    }.getOrDefault(0 to 0L)
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    pinFailedAttempts = attempts,
+                    pinLockoutRemainingSec = remainingMsToSec(remainingMs)
+                )
+            }
         }
     }
 
-    fun updatePinSecure(
+    suspend fun updatePinSecure(
         currentPin: CharArray?,
         newPin: CharArray?,
         enableLock: Boolean? = null
     ): Result<Unit> {
-        val hasExistingPin = storage.hasPin()
-        val requiresCurrentAuth = hasExistingPin && (newPin != null || enableLock == false)
-        if (requiresCurrentAuth) {
-            val nowElapsed = SystemClock.elapsedRealtime()
-            val nowWall = System.currentTimeMillis()
-            val remainingMs = storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
-            if (remainingMs > 0L) {
-                val sec = remainingMsToSec(remainingMs)
-                _uiState.update {
-                    it.copy(
-                        pinFailedAttempts = storage.getPinFailedAttempts(),
-                        pinLockoutRemainingSec = sec
-                    )
-                }
-                return Result.failure(
-                    SecurityException(
-                        if (isRu()) "Слишком много попыток. Подождите ${sec}с"
-                        else "Too many attempts. Wait ${sec}s"
-                    )
-                )
-            }
-            if (currentPin == null || currentPin.isEmpty() || !storage.verifyPin(currentPin)) {
-                val lockoutMs = storage.recordPinFailure(nowElapsed, nowWall)
-                val effectiveRemainingMs = maxOf(
-                    lockoutMs,
-                    storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
-                )
-                _uiState.update {
-                    it.copy(
-                        pinFailedAttempts = storage.getPinFailedAttempts(),
-                        pinLockoutRemainingSec = remainingMsToSec(effectiveRemainingMs)
-                    )
-                }
-                return Result.failure(
-                    SecurityException(if (isRu()) "Неверный текущий PIN-код" else "Invalid current PIN")
-                )
-            }
-            storage.resetPinFailures()
-        }
-
-        if (newPin != null) {
-            if (newPin.isEmpty()) {
-                storage.clearPin()
-            } else {
-                if (newPin.size !in 6..8 || !newPin.all { it.isDigit() }) {
-                    return Result.failure(
-                        IllegalArgumentException(
-                            if (isRu()) "PIN-код должен содержать от 6 до 8 цифр"
-                            else "PIN must be 6 to 8 digits"
+        val opResult = withContext(Dispatchers.IO) {
+            storageMutex.withLock {
+                val hasExistingPin = runCatching { storage.hasPin() }.getOrDefault(false)
+                val requiresCurrentAuth = hasExistingPin && (newPin != null || enableLock == false)
+                if (requiresCurrentAuth) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val nowWall = System.currentTimeMillis()
+                    val remainingMs = runCatching {
+                        storage.getPinLockoutRemainingMs(nowElapsed, nowWall)
+                    }.getOrDefault(0L)
+                    if (remainingMs > 0L) {
+                        val sec = remainingMsToSec(remainingMs)
+                        val attempts = runCatching { storage.getPinFailedAttempts() }.getOrDefault(0)
+                        _uiState.update {
+                            it.copy(
+                                pinFailedAttempts = attempts,
+                                pinLockoutRemainingSec = sec
+                            )
+                        }
+                        return@withLock Result.failure(
+                            SecurityException(
+                                if (isRu()) "Слишком много попыток. Подождите ${sec}с"
+                                else "Too many attempts. Wait ${sec}s"
+                            )
                         )
-                    )
+                    }
+                    val verified = currentPin != null &&
+                        currentPin.isNotEmpty() &&
+                        runCatching { storage.verifyPin(currentPin) }.getOrDefault(false)
+                    if (!verified) {
+                        val lockoutMs = runCatching { storage.recordPinFailure(nowElapsed, nowWall) }.getOrDefault(0L)
+                        val effectiveRemainingMs = maxOf(
+                            lockoutMs,
+                            runCatching { storage.getPinLockoutRemainingMs(nowElapsed, nowWall) }.getOrDefault(0L)
+                        )
+                        val attempts = runCatching { storage.getPinFailedAttempts() }.getOrDefault(0)
+                        _uiState.update {
+                            it.copy(
+                                pinFailedAttempts = attempts,
+                                pinLockoutRemainingSec = remainingMsToSec(effectiveRemainingMs)
+                            )
+                        }
+                        return@withLock Result.failure(
+                            SecurityException(if (isRu()) "Неверный текущий PIN-код" else "Invalid current PIN")
+                        )
+                    }
+                    runCatching { storage.resetPinFailures() }
                 }
-                storage.savePinHash(newPin)
+
+                if (newPin != null) {
+                    if (newPin.isEmpty()) {
+                        runCatching { storage.clearPin() }.getOrElse { return@withLock Result.failure(it) }
+                    } else {
+                        if (newPin.size !in 6..8 || !newPin.all { it in '0'..'9' }) {
+                            return@withLock Result.failure(
+                                IllegalArgumentException(
+                                    if (isRu()) "PIN-код должен содержать от 6 до 8 цифр"
+                                    else "PIN must be 6 to 8 digits"
+                                )
+                            )
+                        }
+                        runCatching { storage.savePinHash(newPin) }.getOrElse { return@withLock Result.failure(it) }
+                    }
+                }
+
+                val updatedHasPin = runCatching { storage.hasPin() }.getOrDefault(false)
+                Result.success(updatedHasPin)
             }
         }
-
-        val updatedHasPin = storage.hasPin()
+        val updatedHasPin = opResult.getOrElse { return Result.failure(it) }
         val targetLockEnabled = enableLock ?: _uiState.value.settings.lockEnabled
-        updateSettings { it.copy(lockEnabled = targetLockEnabled, hasPin = updatedHasPin, pinCode = "") }
+        persistSettings { it.copy(lockEnabled = targetLockEnabled, hasPin = updatedHasPin) }
         _uiState.update { it.copy(pinFailedAttempts = 0, pinLockoutRemainingSec = 0) }
         showBanner(
             when {
@@ -636,15 +850,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return Result.success(Unit)
     }
 
-    fun toggleAppLock(
+    suspend fun toggleAppLock(
         enabled: Boolean,
         currentPin: CharArray? = null,
         biometricsAvailable: Boolean = true
     ): Result<Unit> {
-        if (!enabled && storage.hasPin()) {
+        val hasPin = withContext(Dispatchers.IO) {
+            storageMutex.withLock { runCatching { storage.hasPin() }.getOrDefault(false) }
+        }
+        if (!enabled && hasPin) {
             return updatePinSecure(currentPin = currentPin, newPin = null, enableLock = false)
         }
-        if (enabled && !storage.hasPin() && !biometricsAvailable) {
+        if (enabled && !hasPin && !biometricsAvailable) {
             return Result.failure(
                 IllegalStateException(
                     if (isRu()) "Сначала задайте PIN (от 6 цифр) или настройте биометрию"
@@ -652,7 +869,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
         }
-        updateSettings { it.copy(lockEnabled = enabled, hasPin = storage.hasPin(), pinCode = "") }
+        persistSettings { it.copy(lockEnabled = enabled, hasPin = hasPin) }
         showBanner(
             if (enabled) (if (isRu()) "Защита при входе включена" else "App lock enabled")
             else (if (isRu()) "Защита при входе отключена" else "App lock disabled")
@@ -670,8 +887,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setFontSize(sp: Int) {
         updateSettings { it.copy(tableFontSizeSp = sp.coerceIn(10, 18), sqlFontSizeSp = sp.coerceIn(10, 20)) }
     }
-
-    private var bannerDismissJob: Job? = null
 
     fun clearBanner() {
         bannerDismissJob?.cancel()
@@ -699,16 +914,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _uiState.value.connections.toMutableList()
         val idx = current.indexOfFirst { it.id == config.id }
         if (idx >= 0) current[idx] = config else current.add(0, config)
-        storage.saveConnections(current)
         _uiState.update { it.copy(connections = current) }
+        persistAsync { storage.saveConnections(current) }
         showBanner(if (isRu()) "Подключение «${config.name}» сохранено" else "Connection '${config.name}' saved")
     }
 
     fun deleteConnection(id: String) {
         if (_uiState.value.activeConnection?.id == id) disconnect()
         val updated = _uiState.value.connections.filterNot { it.id == id }
-        storage.saveConnections(updated)
         _uiState.update { it.copy(connections = updated) }
+        persistAsync { storage.saveConnections(updated) }
         showBanner(if (isRu()) "Подключение удалено" else "Connection deleted")
     }
 
@@ -750,19 +965,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun acceptSshHostKey() {
         val prompt = _uiState.value.pendingSshHostKeyPrompt ?: return
-        storage.saveKnownHostFingerprint(prompt.host, prompt.port, prompt.keyType, prompt.fingerprint)
         val savedCallback = pendingTestCallback
         pendingTestCallback = null
-        _uiState.update {
-            it.copy(
-                pendingSshHostKeyPrompt = null,
-                knownHosts = storage.getAllKnownHosts()
-            )
-        }
-        if (prompt.isTestOnly && savedCallback != null) {
-            testConnection(prompt.targetConfig, savedCallback)
-        } else {
-            connect(prompt.targetConfig)
+        _uiState.update { it.copy(pendingSshHostKeyPrompt = null) }
+        viewModelScope.launch {
+            val saveRes = withContext(Dispatchers.IO) {
+                storageMutex.withLock {
+                    runCatching {
+                        storage.saveKnownHostFingerprint(prompt.host, prompt.port, prompt.keyType, prompt.fingerprint)
+                        storage.getAllKnownHosts()
+                    }
+                }
+            }
+            saveRes.onSuccess { hosts ->
+                _uiState.update { it.copy(knownHosts = hosts) }
+                if (prompt.isTestOnly) {
+                    if (savedCallback != null) {
+                        testConnection(prompt.targetConfig, savedCallback)
+                    }
+                } else {
+                    connect(prompt.targetConfig)
+                }
+            }.onFailure { err ->
+                val safeErr = redactErr(err, if (isRu()) "Не удалось сохранить ключ SSH-хоста" else "Failed to save SSH host key")
+                showBanner(safeErr)
+                savedCallback?.invoke(Result.failure(Exception(safeErr)))
+            }
         }
     }
 
@@ -778,36 +1006,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun testConnection(config: ConnectionConfig, onResult: (Result<String>) -> Unit) {
-        viewModelScope.launch {
-            val networkIssue = NetworkDiagnostics.checkConnectionConfig(getApplication(), config, isRu())
-            if (networkIssue != null) {
-                onResult(Result.failure(Exception(networkIssue)))
-                return@launch
-            }
-            val s = _uiState.value.settings
-            val tempSession = SessionFactory.create(config, knownHostStore = storage).also {
-                it.applyRuntimeSettings(s.connectTimeoutSec, s.queryTimeoutSec, s.sqlMaxRows)
-            }
-            val res = tempSession.testConnection()
-            val sshEx = findSshHostKeyException(res.exceptionOrNull())
-            if (sshEx != null) {
-                pendingTestCallback = onResult
-                _uiState.update { it.copy(pendingSshHostKeyPrompt = toSshPrompt(sshEx, config, isTestOnly = true)) }
-            } else {
-                val safeRes = if (res.isFailure) {
-                    val friendly = NetworkDiagnostics.describeConnectionError(
-                        context = getApplication(),
-                        config = config,
-                        error = res.exceptionOrNull(),
-                        isRu = isRu()
-                    )
-                    Result.failure(Exception(friendly))
-                } else {
-                    res
+        testConnectionJob?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val networkIssue = NetworkDiagnostics.checkConnectionConfig(getApplication(), config, isRu())
+                if (networkIssue != null) {
+                    onResult(Result.failure(Exception(PinSecurityHelper.redactSecrets(networkIssue))))
+                    return@launch
                 }
-                onResult(safeRes)
+                val s = _uiState.value.settings
+                val tempSession = SessionFactory.create(config, knownHostStore = storage).also {
+                    it.applyRuntimeSettings(s.connectTimeoutSec, s.queryTimeoutSec, s.sqlMaxRows)
+                }
+                val res = tempSession.testConnection()
+                val sshEx = findSshHostKeyException(res.exceptionOrNull())
+                if (sshEx != null) {
+                    pendingTestCallback = onResult
+                    _uiState.update { it.copy(pendingSshHostKeyPrompt = toSshPrompt(sshEx, config, isTestOnly = true)) }
+                } else {
+                    val safeRes = if (res.isFailure) {
+                        val friendly = PinSecurityHelper.redactSecrets(
+                            NetworkDiagnostics.describeConnectionError(
+                                context = getApplication(),
+                                config = config,
+                                error = res.exceptionOrNull(),
+                                isRu = isRu()
+                            )
+                        )
+                        Result.failure(Exception(friendly))
+                    } else {
+                        res
+                    }
+                    onResult(safeRes)
+                }
+            } finally {
+                if (testConnectionJob === job) {
+                    testConnectionJob = null
+                }
             }
         }
+        testConnectionJob = job
+        job.start()
     }
 
     fun importSqliteFile(uri: Uri, onImported: (Result<String>) -> Unit) {
@@ -825,11 +1065,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun createDemoSqliteFile(): String =
         DemoDatabaseSeeder.ensureDemoDatabase(getApplication()).absolutePath
 
+    private fun AppUiState.withClearedSession(): AppUiState = copy(
+        activeConnection = null,
+        pendingSshHostKeyPrompt = null,
+        schemas = emptyList(),
+        selectedSchema = null,
+        tables = emptyList(),
+        isLoadingSchema = false,
+        tableSearchQuery = "",
+        allKnownColumns = emptyList(),
+        openTabs = emptyList(),
+        activeTabId = null,
+        auditLog = emptyList(),
+        erNodes = emptyList(),
+        erRelations = emptyList(),
+        isLoadingEr = false,
+        serverMonitor = null,
+        isLoadingMonitor = false,
+        monitorAutoRefreshSec = 0,
+        statusBanner = null,
+        bannerUndoEntryId = null,
+        importProgress = null
+    )
+
     fun connect(config: ConnectionConfig) {
         val gen = ++sessionGeneration
-        sqlJobs.values.forEach { it.cancel() }
-        sqlJobs.clear()
-        sqlRunIds.clear()
+        cancelSessionJobs()
+        pendingTestCallback = null
+        synchronized(inFlightUndoIds) { inFlightUndoIds.clear() }
         lastDataTabId = null
         lastSqlTabId = null
         viewModelScope.launch {
@@ -842,23 +1105,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val networkIssue = NetworkDiagnostics.checkConnectionConfig(getApplication(), config, isRu())
             if (networkIssue != null) {
                 _uiState.update {
-                    it.copy(
+                    it.withClearedSession().copy(
                         isConnecting = false,
-                        connectionError = networkIssue,
-                        statusBanner = null,
-                        bannerUndoEntryId = null,
-                        importProgress = null
+                        connectionError = PinSecurityHelper.redactSecrets(networkIssue)
                     )
                 }
                 return@launch
             }
             _uiState.update {
-                it.copy(
+                it.withClearedSession().copy(
                     isConnecting = true,
-                    connectionError = null,
-                    statusBanner = null,
-                    bannerUndoEntryId = null,
-                    importProgress = null
+                    connectionError = null
                 )
             }
             val newSession = SessionFactory.create(config, knownHostStore = storage).also {
@@ -884,15 +1141,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastSqlTabId = initialSqlTab.id
                 lastDataTabId = null
                 _uiState.update {
-                    it.copy(
+                    it.withClearedSession().copy(
                         activeConnection = config,
                         isConnecting = false,
                         currentTab = WorkspaceTab.NAVIGATOR,
                         openTabs = listOf(initialSqlTab),
-                        activeTabId = initialSqlTab.id,
-                        auditLog = emptyList(),
-                        erNodes = emptyList(),
-                        erRelations = emptyList()
+                        activeTabId = initialSqlTab.id
                     )
                 }
                 loadSchemasAndTables()
@@ -901,31 +1155,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val sshEx = findSshHostKeyException(ex)
                 if (sshEx != null) {
                     _uiState.update {
-                        it.copy(
+                        it.withClearedSession().copy(
                             isConnecting = false,
                             pendingSshHostKeyPrompt = toSshPrompt(sshEx, config, isTestOnly = false)
                         )
                     }
                     return@launch
                 }
-                val detailed = NetworkDiagnostics.describeConnectionError(
-                    context = getApplication(),
-                    config = config,
-                    error = ex,
-                    isRu = isRu()
+                val detailed = PinSecurityHelper.redactSecrets(
+                    NetworkDiagnostics.describeConnectionError(
+                        context = getApplication(),
+                        config = config,
+                        error = ex,
+                        isRu = isRu()
+                    )
                 )
-                _uiState.update { it.copy(isConnecting = false, connectionError = detailed) }
+                _uiState.update {
+                    it.withClearedSession().copy(
+                        isConnecting = false,
+                        connectionError = detailed
+                    )
+                }
             }
         }
     }
 
     fun disconnect() {
         sessionGeneration++
-        bannerDismissJob?.cancel()
-        bannerDismissJob = null
-        sqlJobs.values.forEach { it.cancel() }
-        sqlJobs.clear()
-        sqlRunIds.clear()
+        cancelSessionJobs()
+        pendingTestCallback = null
+        synchronized(inFlightUndoIds) { inFlightUndoIds.clear() }
         lastDataTabId = null
         lastSqlTabId = null
         val closingSession = session
@@ -937,19 +1196,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             DataExporter.cleanupStaleCacheFiles(getApplication())
         }
         _uiState.update {
-            it.copy(
-                activeConnection = null,
-                schemas = emptyList(),
-                selectedSchema = null,
-                tables = emptyList(),
-                openTabs = emptyList(),
-                activeTabId = null,
-                auditLog = emptyList(),
-                erNodes = emptyList(),
-                erRelations = emptyList(),
-                statusBanner = null,
-                bannerUndoEntryId = null,
-                importProgress = null
+            it.withClearedSession().copy(
+                isConnecting = false
             )
         }
     }
@@ -1004,20 +1252,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         session?.cancelCurrentQuery(tabId)
         sqlJobs.remove(tabId)?.cancel()
         sqlRunIds.remove(tabId)
-        if (lastDataTabId == tabId) lastDataTabId = null
-        if (lastSqlTabId == tabId) lastSqlTabId = null
-        val remaining = _uiState.value.openTabs.filterNot { it.id == tabId }
-        val newActive = if (_uiState.value.activeTabId == tabId) remaining.lastOrNull()?.id else _uiState.value.activeTabId
-        val nextSection = when (remaining.firstOrNull { it.id == newActive }) {
-            is OpenWorkspaceTab.TableTab -> {
-                lastDataTabId = newActive
-                WorkspaceTab.DATA
+        tableLoadJobs.remove(tabId)?.cancel()
+        val state = _uiState.value
+        val closingActive = state.activeTabId == tabId
+        val remaining = state.openTabs.filterNot { it.id == tabId }
+        if (lastDataTabId == tabId) {
+            lastDataTabId = remaining.filterIsInstance<OpenWorkspaceTab.TableTab>().lastOrNull()?.id
+        }
+        if (lastSqlTabId == tabId) {
+            lastSqlTabId = remaining.filterIsInstance<OpenWorkspaceTab.SqlTab>().lastOrNull()?.id
+        }
+        val newActive = if (closingActive) remaining.lastOrNull()?.id else state.activeTabId
+        val nextSection = if (!closingActive) {
+            state.currentTab
+        } else {
+            when (remaining.firstOrNull { it.id == newActive }) {
+                is OpenWorkspaceTab.TableTab -> {
+                    lastDataTabId = newActive
+                    WorkspaceTab.DATA
+                }
+                is OpenWorkspaceTab.SqlTab -> {
+                    lastSqlTabId = newActive
+                    if (state.currentTab == WorkspaceTab.DATA) WorkspaceTab.NAVIGATOR else state.currentTab
+                }
+                null -> WorkspaceTab.NAVIGATOR
             }
-            is OpenWorkspaceTab.SqlTab -> {
-                lastSqlTabId = newActive
-                if (_uiState.value.currentTab == WorkspaceTab.DATA) WorkspaceTab.NAVIGATOR else _uiState.value.currentTab
-            }
-            null -> WorkspaceTab.NAVIGATOR
         }
         _uiState.update { it.copy(openTabs = remaining, activeTabId = newActive, currentTab = nextSection) }
     }
@@ -1038,58 +1297,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadSchemasAndTables() {
         val activeSession = session ?: return
         val gen = sessionGeneration
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingSchema = true, connectionError = null) }
-            val schemasRes = activeSession.getSchemas()
-            if (gen != sessionGeneration) return@launch
-            val schemas = schemasRes.getOrElse { emptyList() }
-            val chosenSchema = _uiState.value.selectedSchema?.takeIf { it in schemas } ?: schemas.firstOrNull()
-            val tablesRes = activeSession.getTables(chosenSchema)
-            if (gen != sessionGeneration) return@launch
-            val rawErr = schemasRes.exceptionOrNull() ?: tablesRes.exceptionOrNull()
-            val formattedErr = rawErr?.let { err ->
-                NetworkDiagnostics.describeIfNetworkError(
-                    context = getApplication(),
-                    config = _uiState.value.activeConnection,
-                    error = err,
-                    isRu = isRu()
-                ) ?: err.localizedMessage
-            }
-            _uiState.update {
-                it.copy(
-                    schemas = schemas,
-                    selectedSchema = chosenSchema,
-                    tables = tablesRes.getOrElse { emptyList() },
-                    isLoadingSchema = false,
-                    connectionError = formattedErr
-                )
+        schemaLoadJob?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                _uiState.update { it.copy(isLoadingSchema = true, connectionError = null) }
+                val schemasRes = activeSession.getSchemas()
+                if (gen != sessionGeneration) return@launch
+                val schemas = schemasRes.getOrElse { emptyList() }
+                val chosenSchema = _uiState.value.selectedSchema?.takeIf { it in schemas } ?: schemas.firstOrNull()
+                val tablesRes = activeSession.getTables(chosenSchema)
+                if (gen != sessionGeneration) return@launch
+                val rawErr = schemasRes.exceptionOrNull() ?: tablesRes.exceptionOrNull()
+                val formattedErr = rawErr?.let { err ->
+                    NetworkDiagnostics.describeIfNetworkError(
+                        context = getApplication(),
+                        config = _uiState.value.activeConnection,
+                        error = err,
+                        isRu = isRu()
+                    )?.let { PinSecurityHelper.redactSecrets(it) }
+                        ?: redactErr(err, if (isRu()) "Ошибка загрузки схемы" else "Schema load error")
+                }
+                _uiState.update {
+                    it.copy(
+                        schemas = schemas,
+                        selectedSchema = chosenSchema,
+                        tables = tablesRes.getOrElse { emptyList() },
+                        isLoadingSchema = false,
+                        connectionError = formattedErr
+                    )
+                }
+            } finally {
+                if (schemaLoadJob === job) {
+                    schemaLoadJob = null
+                }
             }
         }
+        schemaLoadJob = job
+        job.start()
     }
 
     fun selectSchema(schema: String) {
         val activeSession = session ?: return
         val gen = sessionGeneration
-        viewModelScope.launch {
-            _uiState.update { it.copy(selectedSchema = schema, isLoadingSchema = true, connectionError = null, erNodes = emptyList(), erRelations = emptyList()) }
-            val tablesRes = activeSession.getTables(schema)
-            if (gen != sessionGeneration) return@launch
-            val formattedErr = tablesRes.exceptionOrNull()?.let { err ->
-                NetworkDiagnostics.describeIfNetworkError(
-                    context = getApplication(),
-                    config = _uiState.value.activeConnection,
-                    error = err,
-                    isRu = isRu()
-                ) ?: err.localizedMessage
-            }
-            _uiState.update {
-                it.copy(
-                    tables = tablesRes.getOrElse { emptyList() },
-                    isLoadingSchema = false,
-                    connectionError = formattedErr
-                )
+        schemaLoadJob?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                _uiState.update {
+                    it.copy(
+                        selectedSchema = schema,
+                        isLoadingSchema = true,
+                        connectionError = null,
+                        erNodes = emptyList(),
+                        erRelations = emptyList()
+                    )
+                }
+                val tablesRes = activeSession.getTables(schema)
+                if (gen != sessionGeneration) return@launch
+                val formattedErr = tablesRes.exceptionOrNull()?.let { err ->
+                    NetworkDiagnostics.describeIfNetworkError(
+                        context = getApplication(),
+                        config = _uiState.value.activeConnection,
+                        error = err,
+                        isRu = isRu()
+                    )?.let { PinSecurityHelper.redactSecrets(it) }
+                        ?: redactErr(err, if (isRu()) "Ошибка загрузки таблиц" else "Tables load error")
+                }
+                _uiState.update {
+                    it.copy(
+                        tables = tablesRes.getOrElse { emptyList() },
+                        isLoadingSchema = false,
+                        connectionError = formattedErr
+                    )
+                }
+            } finally {
+                if (schemaLoadJob === job) {
+                    schemaLoadJob = null
+                }
             }
         }
+        schemaLoadJob = job
+        job.start()
     }
 
     fun openTable(table: TableInfo, subTab: TableSubTab = TableSubTab.DATA) {
@@ -1172,94 +1461,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val activeSession = session ?: return
         val gen = sessionGeneration
         val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
-        viewModelScope.launch {
-            updateTableTab(tabId) { it.copy(isLoading = true, error = null, selectedRowIndices = emptySet()) }
-            val cols = activeSession.getTableColumns(tab.table.schema, tab.table.name).getOrElse { emptyList() }
-            if (gen != sessionGeneration) return@launch
-            val idxs = activeSession.getTableIndexes(tab.table.schema, tab.table.name).getOrElse { emptyList() }
-            val ddl = activeSession.getTableDdl(tab.table.schema, tab.table.name).getOrElse { "-- DDL недоступен" }
-            val safety = activeSession.getTableUndoSafety(tab.table.schema, tab.table.name).getOrNull()
-            if (gen != sessionGeneration) return@launch
+        tableLoadJobs.remove(tabId)?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                updateTableTab(tabId) { it.copy(isLoading = true, error = null, selectedRowIndices = emptySet()) }
+                val cols = activeSession.getTableColumns(tab.table.schema, tab.table.name).getOrElse { emptyList() }
+                if (gen != sessionGeneration) return@launch
+                val idxs = activeSession.getTableIndexes(tab.table.schema, tab.table.name).getOrElse { emptyList() }
+                val ddlFallback = if (isRu()) "-- DDL недоступен" else "-- DDL unavailable"
+                val ddl = activeSession.getTableDdl(tab.table.schema, tab.table.name).getOrElse { ddlFallback }
+                val safety = activeSession.getTableUndoSafety(tab.table.schema, tab.table.name).getOrNull()
+                if (gen != sessionGeneration) return@launch
 
-            if (cols.isNotEmpty()) {
-                _uiState.update { s ->
-                    s.copy(allKnownColumns = (s.allKnownColumns + cols.map { it.name }).distinct())
+                if (cols.isNotEmpty()) {
+                    _uiState.update { s ->
+                        s.copy(allKnownColumns = (s.allKnownColumns + cols.map { it.name }).distinct())
+                    }
+                }
+
+                val currentTab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: tab
+                val searchableCols = resolveSearchColumns(currentTab, cols)
+                val dataRes = activeSession.getTableData(
+                    schema = currentTab.table.schema,
+                    table = currentTab.table.name,
+                    limit = currentTab.pageSize,
+                    offset = currentTab.pageOffset,
+                    orderBy = currentTab.sortColumn,
+                    ascending = currentTab.sortAscending,
+                    filterWhere = currentTab.filterWhere.ifBlank { null },
+                    searchQuery = currentTab.searchText.ifBlank { null },
+                    searchColumns = searchableCols,
+                    searchOperator = currentTab.searchOperator
+                )
+                if (gen != sessionGeneration) return@launch
+                val formattedErr = dataRes.exceptionOrNull()?.let { err ->
+                    NetworkDiagnostics.describeIfNetworkError(
+                        context = getApplication(),
+                        config = _uiState.value.activeConnection,
+                        error = err,
+                        isRu = isRu()
+                    )?.let { PinSecurityHelper.redactSecrets(it) }
+                        ?: redactErr(err, if (isRu()) "Ошибка загрузки данных" else "Data load error")
+                }
+                updateTableTab(tabId) {
+                    it.copy(
+                        columns = cols,
+                        indexes = idxs,
+                        ddl = ddl,
+                        undoSafety = safety,
+                        data = dataRes.getOrNull() ?: it.data,
+                        error = formattedErr,
+                        isLoading = false
+                    )
+                }
+            } finally {
+                if (tableLoadJobs[tabId] === job) {
+                    tableLoadJobs.remove(tabId)
                 }
             }
-
-            val currentTab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: tab
-            val searchableCols = resolveSearchColumns(currentTab, cols)
-            val dataRes = activeSession.getTableData(
-                schema = currentTab.table.schema,
-                table = currentTab.table.name,
-                limit = currentTab.pageSize,
-                offset = currentTab.pageOffset,
-                orderBy = currentTab.sortColumn,
-                ascending = currentTab.sortAscending,
-                filterWhere = currentTab.filterWhere.ifBlank { null },
-                searchQuery = currentTab.searchText.ifBlank { null },
-                searchColumns = searchableCols,
-                searchOperator = currentTab.searchOperator
-            )
-            if (gen != sessionGeneration) return@launch
-            val formattedErr = dataRes.exceptionOrNull()?.let { err ->
-                NetworkDiagnostics.describeIfNetworkError(
-                    context = getApplication(),
-                    config = _uiState.value.activeConnection,
-                    error = err,
-                    isRu = isRu()
-                ) ?: err.localizedMessage
-            }
-            updateTableTab(tabId) {
-                it.copy(
-                    columns = cols,
-                    indexes = idxs,
-                    ddl = ddl,
-                    undoSafety = safety,
-                    data = dataRes.getOrNull(),
-                    error = formattedErr,
-                    isLoading = false
-                )
-            }
         }
+        tableLoadJobs[tabId] = job
+        job.start()
     }
 
     private fun loadTableTabDataOnly(tabId: String) {
         val activeSession = session ?: return
         val gen = sessionGeneration
         val tab = _uiState.value.openTabs.firstOrNull { it.id == tabId } as? OpenWorkspaceTab.TableTab ?: return
-        viewModelScope.launch {
-            updateTableTab(tabId) { it.copy(isLoading = true, error = null, selectedRowIndices = emptySet()) }
-            val searchableCols = resolveSearchColumns(tab, tab.columns)
-            val dataRes = activeSession.getTableData(
-                schema = tab.table.schema,
-                table = tab.table.name,
-                limit = tab.pageSize,
-                offset = tab.pageOffset,
-                orderBy = tab.sortColumn,
-                ascending = tab.sortAscending,
-                filterWhere = tab.filterWhere.ifBlank { null },
-                searchQuery = tab.searchText.ifBlank { null },
-                searchColumns = searchableCols,
-                searchOperator = tab.searchOperator
-            )
-            if (gen != sessionGeneration) return@launch
-            val formattedErr = dataRes.exceptionOrNull()?.let { err ->
-                NetworkDiagnostics.describeIfNetworkError(
-                    context = getApplication(),
-                    config = _uiState.value.activeConnection,
-                    error = err,
-                    isRu = isRu()
-                ) ?: err.localizedMessage
-            }
-            updateTableTab(tabId) {
-                it.copy(
-                    data = dataRes.getOrNull() ?: it.data,
-                    error = formattedErr,
-                    isLoading = false
+        tableLoadJobs.remove(tabId)?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                updateTableTab(tabId) { it.copy(isLoading = true, error = null, selectedRowIndices = emptySet()) }
+                val searchableCols = resolveSearchColumns(tab, tab.columns)
+                val dataRes = activeSession.getTableData(
+                    schema = tab.table.schema,
+                    table = tab.table.name,
+                    limit = tab.pageSize,
+                    offset = tab.pageOffset,
+                    orderBy = tab.sortColumn,
+                    ascending = tab.sortAscending,
+                    filterWhere = tab.filterWhere.ifBlank { null },
+                    searchQuery = tab.searchText.ifBlank { null },
+                    searchColumns = searchableCols,
+                    searchOperator = tab.searchOperator
                 )
+                if (gen != sessionGeneration) return@launch
+                val formattedErr = dataRes.exceptionOrNull()?.let { err ->
+                    NetworkDiagnostics.describeIfNetworkError(
+                        context = getApplication(),
+                        config = _uiState.value.activeConnection,
+                        error = err,
+                        isRu = isRu()
+                    )?.let { PinSecurityHelper.redactSecrets(it) }
+                        ?: redactErr(err, if (isRu()) "Ошибка загрузки данных" else "Data load error")
+                }
+                updateTableTab(tabId) {
+                    it.copy(
+                        data = dataRes.getOrNull() ?: it.data,
+                        error = formattedErr,
+                        isLoading = false
+                    )
+                }
+            } finally {
+                if (tableLoadJobs[tabId] === job) {
+                    tableLoadJobs.remove(tabId)
+                }
             }
         }
+        tableLoadJobs[tabId] = job
+        job.start()
     }
 
     fun toggleSort(columnName: String) {
@@ -1324,7 +1636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // 1-Tap Foreign Key Jump (e.g. foreignKeyRef = "schema.products(id)" or "products(id)", value = "6")
     fun jumpToForeignKey(foreignKeyRef: String, value: String) {
         val rawTarget = foreignKeyRef.substringBefore("(").trim()
-        val refColName = foreignKeyRef.substringAfter("(", "").substringBefore(")").trim()
+        val refColName = foreignKeyRef.substringAfter("(", "").substringBefore(")").trim().trim('"', '`', '[', ']')
         if (rawTarget.isBlank() || refColName.isBlank()) return
 
         val refSchema: String?
@@ -1380,24 +1692,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         loadTableTabAll(targetTabId)
         val displayTarget = if (!matchedTable.schema.isNullOrBlank()) "${matchedTable.schema}.${matchedTable.name}" else matchedTable.name
-        showBanner("Переход по FK → $displayTarget($refColName = $value)")
+        showBanner(
+            if (isRu()) "Переход по FK → $displayTarget($refColName = $value)"
+            else "FK jump → $displayTarget($refColName = $value)"
+        )
     }
 
     // Filter Presets
     fun saveCurrentFilterPreset(title: String) {
         val tab = _uiState.value.activeTableTab ?: return
+        val fallbackTitle = if (isRu()) "Пресет" else "Preset"
         val preset = SavedFilterPreset(
             tableName = tab.table.name,
-            title = title.ifBlank { tab.searchText.ifBlank { tab.filterWhere.ifBlank { "Пресет" } } },
+            title = title.ifBlank { tab.searchText.ifBlank { tab.filterWhere.ifBlank { fallbackTitle } } },
             searchText = tab.searchText,
             searchColumns = tab.searchColumns.toList(),
             searchOperator = tab.searchOperator,
             filterWhere = tab.filterWhere
         )
         val updated = listOf(preset) + _uiState.value.filterPresets
-        storage.saveFilterPresets(updated)
         _uiState.update { it.copy(filterPresets = updated) }
-        showBanner("Пресет «${preset.title}» сохранён")
+        persistAsync { storage.saveFilterPresets(updated) }
+        showBanner(if (isRu()) "Пресет «${preset.title}» сохранён" else "Preset '${preset.title}' saved")
     }
 
     fun applyFilterPreset(preset: SavedFilterPreset) {
@@ -1416,8 +1732,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteFilterPreset(presetId: String) {
         val updated = _uiState.value.filterPresets.filterNot { it.id == presetId }
-        storage.saveFilterPresets(updated)
         _uiState.update { it.copy(filterPresets = updated) }
+        persistAsync { storage.saveFilterPresets(updated) }
     }
 
     // GUI ALTER TABLE (Add / Rename / Drop Column)
@@ -1441,7 +1757,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun alterAddColumn(name: String, dataType: String, notNull: Boolean, defaultValue: String) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — изменение структуры заблокировано")
+            showBanner(
+                if (isRu()) "Режим «Только чтение» — изменение структуры заблокировано"
+                else "Read-only mode — schema modification blocked"
+            )
             return
         }
         val activeSession = session ?: return
@@ -1459,7 +1778,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 defaultValue = defaultValue
             )
         }.getOrElse { err ->
-            val msg = err.localizedMessage ?: "Некорректные параметры колонки"
+            val msg = redactErr(
+                err,
+                if (isRu()) "Некорректные параметры колонки" else "Invalid column parameters"
+            )
             updateTableTab(tab.id) { it.copy(error = msg) }
             showBanner(msg)
             return
@@ -1469,10 +1791,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
                 _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
-                showBanner("Колонка «${name.trim()}» добавлена")
+                showBanner(
+                    if (isRu()) "Колонка «${name.trim()}» добавлена"
+                    else "Column '${name.trim()}' added"
+                )
                 loadTableTabAll(tab.id)
             } else {
-                val safeErr = PinSecurityHelper.redactSecrets(res.exceptionOrNull()?.localizedMessage ?: "Ошибка ALTER TABLE")
+                val safeErr = redactErr(
+                    res.exceptionOrNull(),
+                    if (isRu()) "Ошибка ALTER TABLE" else "ALTER TABLE error"
+                )
                 updateTableTab(tab.id) { it.copy(error = safeErr) }
             }
         }
@@ -1480,30 +1808,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun alterRenameColumn(oldName: String, newName: String) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — изменение структуры заблокировано")
+            showBanner(
+                if (isRu()) "Режим «Только чтение» — изменение структуры заблокировано"
+                else "Read-only mode — schema modification blocked"
+            )
             return
         }
+        val trimmedNew = newName.trim()
+        if (trimmedNew.isEmpty()) return
         val activeSession = session ?: return
         val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.SQLITE
-        val sql = buildRenameColumnSql(dbType, tab.table.schema, tab.table.name, oldName, newName)
+        val sql = buildRenameColumnSql(dbType, tab.table.schema, tab.table.name, oldName, trimmedNew)
         viewModelScope.launch {
             val res = activeSession.executeQuery(sql)
             if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
-                _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
-                showBanner("Колонка переименована: $oldName → ${newName.trim()}")
+                _uiState.update { state ->
+                    state.copy(
+                        erNodes = emptyList(),
+                        erRelations = emptyList(),
+                        allKnownColumns = (state.allKnownColumns + trimmedNew).distinct(),
+                        openTabs = state.openTabs.map { openTab ->
+                            if (openTab is OpenWorkspaceTab.TableTab &&
+                                openTab.table.name == tab.table.name &&
+                                openTab.table.schema == tab.table.schema
+                            ) {
+                                openTab.copy(
+                                    sortColumn = if (openTab.sortColumn == oldName) trimmedNew else openTab.sortColumn,
+                                    searchColumns = if (oldName in openTab.searchColumns) {
+                                        (openTab.searchColumns - oldName) + trimmedNew
+                                    } else {
+                                        openTab.searchColumns
+                                    },
+                                    hiddenColumns = if (oldName in openTab.hiddenColumns) {
+                                        (openTab.hiddenColumns - oldName) + trimmedNew
+                                    } else {
+                                        openTab.hiddenColumns
+                                    }
+                                )
+                            } else {
+                                openTab
+                            }
+                        }
+                    )
+                }
+                showBanner(
+                    if (isRu()) "Колонка переименована: $oldName → $trimmedNew"
+                    else "Column renamed: $oldName → $trimmedNew"
+                )
                 loadTableTabAll(tab.id)
             } else {
-                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка переименования") }
+                updateTableTab(tab.id) {
+                    it.copy(
+                        error = redactErr(
+                            res.exceptionOrNull(),
+                            if (isRu()) "Ошибка переименования" else "Rename error"
+                        )
+                    )
+                }
             }
         }
     }
 
     fun alterDropColumn(colName: String) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — удаление колонки заблокировано")
+            showBanner(
+                if (isRu()) "Режим «Только чтение» — удаление колонки заблокировано"
+                else "Read-only mode — drop column blocked"
+            )
             return
         }
         val activeSession = session ?: return
@@ -1514,11 +1888,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = activeSession.executeQuery(sql)
             if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
-                _uiState.update { it.copy(erNodes = emptyList(), erRelations = emptyList()) }
-                showBanner("Колонка «$colName» удалена")
+                _uiState.update { state ->
+                    state.copy(
+                        erNodes = emptyList(),
+                        erRelations = emptyList(),
+                        openTabs = state.openTabs.map { openTab ->
+                            if (openTab is OpenWorkspaceTab.TableTab &&
+                                openTab.table.name == tab.table.name &&
+                                openTab.table.schema == tab.table.schema
+                            ) {
+                                openTab.copy(
+                                    sortColumn = if (openTab.sortColumn == colName) null else openTab.sortColumn,
+                                    searchColumns = openTab.searchColumns - colName,
+                                    hiddenColumns = openTab.hiddenColumns - colName
+                                )
+                            } else {
+                                openTab
+                            }
+                        }
+                    )
+                }
+                showBanner(
+                    if (isRu()) "Колонка «$colName» удалена"
+                    else "Column '$colName' dropped"
+                )
                 loadTableTabAll(tab.id)
             } else {
-                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка удаления колонки") }
+                updateTableTab(tab.id) {
+                    it.copy(
+                        error = redactErr(
+                            res.exceptionOrNull(),
+                            if (isRu()) "Ошибка удаления колонки" else "Drop column error"
+                        )
+                    )
+                }
             }
         }
     }
@@ -1526,23 +1929,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadServerMonitor() {
         val activeSession = session ?: return
         val gen = sessionGeneration
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingMonitor = true) }
-            val res = activeSession.getServerMonitorData()
-            if (gen != sessionGeneration) return@launch
-            _uiState.update {
-                it.copy(
-                    serverMonitor = res.getOrNull(),
-                    isLoadingMonitor = false
-                )
+        monitorJob?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                _uiState.update { it.copy(isLoadingMonitor = true) }
+                val res = activeSession.getServerMonitorData()
+                if (gen != sessionGeneration) return@launch
+                _uiState.update {
+                    it.copy(
+                        serverMonitor = res.getOrNull() ?: it.serverMonitor,
+                        isLoadingMonitor = false
+                    )
+                }
+                res.exceptionOrNull()?.let { err ->
+                    showBanner(
+                        redactErr(err, if (isRu()) "Ошибка монитора сервера" else "Server monitor error")
+                    )
+                }
+            } finally {
+                if (monitorJob === job) {
+                    monitorJob = null
+                }
             }
-            res.exceptionOrNull()?.localizedMessage?.let { showBanner(it) }
         }
+        monitorJob = job
+        job.start()
     }
 
     fun killServerProcess(processId: String) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — KILL заблокирован")
+            showBanner(
+                if (isRu()) "Режим «Только чтение» — KILL заблокирован"
+                else "Read-only mode — KILL blocked"
+            )
             return
         }
         val activeSession = session ?: return
@@ -1551,10 +1971,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = activeSession.killProcess(processId)
             if (gen != sessionGeneration) return@launch
             if (res.isSuccess) {
-                showBanner("Процесс #$processId завершён (KILL)")
+                showBanner(
+                    if (isRu()) "Процесс #$processId завершён (KILL)"
+                    else "Process #$processId terminated (KILL)"
+                )
                 loadServerMonitor()
             } else {
-                showBanner("Ошибка KILL: ${res.exceptionOrNull()?.localizedMessage}")
+                val safeErr = redactErr(res.exceptionOrNull(), if (isRu()) "Ошибка KILL" else "KILL error")
+                showBanner(if (isRu()) "Ошибка KILL: $safeErr" else "KILL error: $safeErr")
             }
         }
     }
@@ -1565,16 +1989,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult: (Result<SchemaDiffResult>) -> Unit
     ) {
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val dbType = _uiState.value.activeConnection?.type ?: DatabaseType.SQLITE
+        val addKeyword = if (dbType == DatabaseType.MSSQL) "ADD" else "ADD COLUMN"
         viewModelScope.launch {
             val res = runCatching {
                 val srcCols = activeSession.getTableColumns(sourceTable.schema, sourceTable.name).getOrThrow()
                 val tgtCols = activeSession.getTableColumns(targetTable.schema, targetTable.name).getOrThrow()
-                val srcMap = srcCols.associateBy { it.name.lowercase() }
-                val tgtMap = tgtCols.associateBy { it.name.lowercase() }
+                val srcMap = srcCols.associateBy { it.name.lowercase(Locale.ROOT) }
+                val tgtMap = tgtCols.associateBy { it.name.lowercase(Locale.ROOT) }
 
-                val missingInTarget = srcCols.filter { it.name.lowercase() !in tgtMap }
-                val extraInTarget = tgtCols.filter { it.name.lowercase() !in srcMap }
+                val missingInTarget = srcCols.filter { it.name.lowercase(Locale.ROOT) !in tgtMap }
+                val extraInTarget = tgtCols.filter { it.name.lowercase(Locale.ROOT) !in srcMap }
                 val mismatches = mutableListOf<Triple<String, String, String>>()
                 fun columnSignature(col: ColumnInfo): String {
                     val t = col.typeDetails.ifBlank { col.dataType }
@@ -1584,7 +2010,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return "$t $nn$pk$def"
                 }
                 srcCols.forEach { sc ->
-                    val tc = tgtMap[sc.name.lowercase()]
+                    val tc = tgtMap[sc.name.lowercase(Locale.ROOT)]
                     if (tc != null) {
                         val sType = sc.typeDetails.ifBlank { sc.dataType }
                         val tType = tc.typeDetails.ifBlank { tc.dataType }
@@ -1611,7 +2037,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else -> " /* unsafe DEFAULT omitted */"
                     }
                     if (DataImporter.isValidSqlColumnType(rawType)) {
-                        statements.add("ALTER TABLE $tblIdent ADD COLUMN $qCol $rawType$nn$def;")
+                        statements.add("ALTER TABLE $tblIdent $addKeyword $qCol $rawType$nn$def;")
                     } else {
                         statements.add("-- Небезопасный тип колонки $qCol пропущен: ${DataImporter.sanitizeSqlComment(rawType)}")
                     }
@@ -1619,7 +2045,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mismatches.forEach { (colName, srcSig, _) ->
                     val qCol = quoteSqlIdentifier(colName, dbType)
                     val safeSig = DataImporter.sanitizeSqlComment(srcSig)
-                    val sc = srcMap[colName.lowercase()]
+                    val sc = srcMap[colName.lowercase(Locale.ROOT)]
                     val rawSrcType = (sc?.let { it.typeDetails.ifBlank { it.dataType } } ?: srcSig).trim()
                     if (!DataImporter.isValidSqlColumnType(rawSrcType)) {
                         statements.add("-- Небезопасный тип колонки $qCol пропущен: ${DataImporter.sanitizeSqlComment(rawSrcType)}")
@@ -1659,6 +2085,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     alterSql = alterSql
                 )
             }
+            if (gen != sessionGeneration) return@launch
             onResult(res)
         }
     }
@@ -1671,8 +2098,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun nextPage() {
         val tab = _uiState.value.activeTableTab ?: return
+        if (tab.isLoading) return
         val rowCount = tab.data?.rows?.size ?: 0
         if (rowCount < tab.pageSize) return
+        val total = tab.data?.totalCount
+        if (total != null && tab.pageOffset + tab.pageSize >= total) return
         updateTableTab(tab.id) { it.copy(pageOffset = it.pageOffset + it.pageSize) }
         loadTableTabDataOnly(tab.id)
     }
@@ -1728,10 +2158,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             res.onFailure {
-                showBanner(
-                    if (isRu()) "Ошибка экспорта: ${it.localizedMessage}"
-                    else "Export error: ${it.localizedMessage}"
-                )
+                val safeErr = redactErr(it, if (isRu()) "Ошибка экспорта" else "Export error")
+                showBanner(if (isRu()) "Ошибка экспорта: $safeErr" else "Export error: $safeErr")
             }
         }
     }
@@ -1760,7 +2188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var truncatedAtCap = false
 
                 while (allRows.size < maxExportRows) {
-                    if (gen != sessionGeneration) return@launch
+                    if (gen != sessionGeneration || !coroutineContext.isActive) return@launch
                     val page = withContext(Dispatchers.IO) {
                         activeSession.getTableData(
                             schema = tab.table.schema,
@@ -1775,7 +2203,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             searchOperator = tab.searchOperator
                         ).getOrThrow()
                     }
-                    if (gen != sessionGeneration) return@launch
+                    if (gen != sessionGeneration || !coroutineContext.isActive) return@launch
                     if (columns.isEmpty() && page.columns.isNotEmpty()) {
                         columns = page.columns
                         columnTypes = page.columnTypes
@@ -1840,10 +2268,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 showBanner(bannerMsg)
             }.onFailure { err ->
-                showBanner(
-                    if (isRu()) "Ошибка экспорта: ${err.localizedMessage}"
-                    else "Export error: ${err.localizedMessage}"
-                )
+                val safeErr = redactErr(err, if (isRu()) "Ошибка экспорта" else "Export error")
+                showBanner(if (isRu()) "Ошибка экспорта: $safeErr" else "Export error: $safeErr")
             }
         }
     }
@@ -1893,6 +2319,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     buildRedisDeleteMeta(activeSession, tab, fullRowMap)
                 }
+                if (redisMeta?.keyType == "string" && fullRowMap.containsKey("value") && fullRowMap["value"] == null) {
+                    fullRowMap["value"] = ""
+                }
                 if (gen != sessionGeneration) return@launch
                 val res = activeSession.deleteRow(tab.table.schema, tab.table.name, pkValues)
                 if (gen != sessionGeneration) return@launch
@@ -1900,11 +2329,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val affected = res.getOrDefault(0)
                     if (affected > 0) {
                         deleted += affected
+                        val pkSummary = pkValues.entries.joinToString { "${it.key}=${it.value}" }
                         val entry = AuditLogEntry(
                             schema = tab.table.schema,
                             tableName = tab.table.name,
                             action = AuditActionType.DELETE,
-                            summary = "Удалена строка из ${tab.table.name} (${pkValues.entries.joinToString { "${it.key}=${it.value}" }})",
+                            summary = if (isRu()) "Удалена строка из ${tab.table.name} ($pkSummary)"
+                            else "Deleted row from ${tab.table.name} ($pkSummary)",
                             pkValues = pkValues,
                             oldRowValues = fullRowMap,
                             redisKeyMeta = redisMeta,
@@ -1916,7 +2347,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         notFoundCount++
                     }
                 } else {
-                    errorMessages.add(res.exceptionOrNull()?.localizedMessage ?: "Delete error")
+                    errorMessages.add(
+                        redactErr(res.exceptionOrNull(), if (isRu()) "Ошибка удаления" else "Delete error")
+                    )
                 }
             }
             if (gen != sessionGeneration) return@launch
@@ -1943,15 +2376,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Column Statistics
     fun loadColumnStats(columnName: String, onResult: (Result<ColumnStats>) -> Unit) {
         val activeSession = session ?: return
+        val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         viewModelScope.launch {
-            onResult(activeSession.getColumnStats(tab.table.schema, tab.table.name, columnName))
+            val res = activeSession.getColumnStats(tab.table.schema, tab.table.name, columnName)
+            if (gen != sessionGeneration) return@launch
+            onResult(res)
         }
     }
 
     // CRUD + Audit/Undo
     private fun recordAudit(entry: AuditLogEntry) {
-        _uiState.update { it.copy(auditLog = (listOf(entry) + it.auditLog).take(100)) }
+        val maxTotalBinBytes = 4L * 1024L * 1024L
+        _uiState.update { state ->
+            val combined = (listOf(entry) + state.auditLog).take(100)
+            var usedBinBytes = 0L
+            val trimmed = combined.map { e ->
+                if (e.oldBinaryValues.isEmpty()) {
+                    e
+                } else {
+                    val entryBytes = e.oldBinaryValues.values.sumOf { it?.size?.toLong() ?: 0L }
+                    if (usedBinBytes + entryBytes <= maxTotalBinBytes) {
+                        usedBinBytes += entryBytes
+                        e
+                    } else {
+                        e.copy(oldBinaryValues = emptyMap())
+                    }
+                }
+            }
+            state.copy(auditLog = trimmed)
+        }
+    }
+
+    private fun isRedisStringTab(tab: OpenWorkspaceTab.TableTab, pkValues: Map<String, String?>): Boolean {
+        if (_uiState.value.activeConnection?.type != DatabaseType.REDIS) return false
+        val colType = tab.columns.firstOrNull { it.name == "type" }?.defaultValue
+        if (colType != null) return colType.equals("string", ignoreCase = true)
+        return pkValues.containsKey("key") &&
+            !pkValues.containsKey("field") &&
+            !pkValues.containsKey("member") &&
+            !pkValues.containsKey("index")
     }
 
     private fun captureRowBinaryValues(data: QueryResult, rowIndex: Int): Map<String, ByteArray?> {
@@ -2083,25 +2547,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     loadTableTabDataOnly(tab.id)
                     return@launch
                 }
+                val isRedisStr = isRedisStringTab(tab, primaryKeys) && columnName == "value"
+                val normOld = if (isRedisStr && oldValue == null) "" else oldValue
+                val normNew = if (isRedisStr && newValue == null) "" else newValue
                 val updatedPk = primaryKeys.toMutableMap().apply {
-                    if (containsKey(columnName)) put(columnName, newValue)
+                    if (containsKey(columnName)) put(columnName, normNew)
                 }
                 val oldBinMap = if (oldBinaryValue != null) mapOf(columnName to oldBinaryValue) else emptyMap()
+                val redisMeta = if (isRedisStr) buildRedisDeleteMeta(activeSession, tab, updatedPk) else null
                 val entry = AuditLogEntry(
                     schema = tab.table.schema,
                     tableName = tab.table.name,
                     action = AuditActionType.UPDATE,
-                    summary = "${tab.table.name}.$columnName: ${oldValue ?: "NULL"} → ${newValue ?: "NULL"}",
+                    summary = "${tab.table.name}.$columnName: ${normOld ?: "NULL"} → ${normNew ?: "NULL"}",
                     pkValues = updatedPk,
-                    oldRowValues = mapOf(columnName to oldValue),
-                    newValues = mapOf(columnName to newValue),
+                    oldRowValues = mapOf(columnName to normOld),
+                    newValues = mapOf(columnName to normNew),
+                    redisKeyMeta = redisMeta,
                     oldBinaryValues = oldBinMap
                 )
                 recordAudit(entry)
                 showBanner(if (isRu()) "Обновлено" else "Updated", undoEntryId = entry.id)
                 loadTableTabDataOnly(tab.id)
             } else {
-                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка обновления") }
+                updateTableTab(tab.id) {
+                    it.copy(
+                        error = redactErr(
+                            res.exceptionOrNull(),
+                            if (isRu()) "Ошибка обновления" else "Update error"
+                        )
+                    )
+                }
             }
         }
     }
@@ -2149,6 +2625,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val oldChanged = linkedMapOf<String, String?>()
         val newChanged = linkedMapOf<String, String?>()
         val oldBinChanged = linkedMapOf<String, ByteArray?>()
+        val isRedisStr = isRedisStringTab(tab, primaryKeys)
         updatedValues.forEach { (col, newVal) ->
             val oldVal = originalRowValues[col]
             if (oldVal != newVal) {
@@ -2160,8 +2637,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     return
                 }
-                oldChanged[col] = oldVal
-                newChanged[col] = newVal
+                val normOld = if (isRedisStr && col == "value" && oldVal == null) "" else oldVal
+                val normNew = if (isRedisStr && col == "value" && newVal == null) "" else newVal
+                oldChanged[col] = normOld
+                newChanged[col] = normNew
                 if (originalBinaryValues.containsKey(col)) {
                     oldBinChanged[col] = originalBinaryValues[col]
                 }
@@ -2190,14 +2669,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (containsKey(col)) put(col, newVal)
                     }
                 }
+                val redisMeta = if (isRedisStr) buildRedisDeleteMeta(activeSession, tab, updatedPk) else null
                 val entry = AuditLogEntry(
                     schema = tab.table.schema,
                     tableName = tab.table.name,
                     action = AuditActionType.UPDATE,
-                    summary = "Изменено ${oldChanged.size} полей в ${tab.table.name}",
+                    summary = if (isRu()) "Изменено ${oldChanged.size} полей в ${tab.table.name}"
+                    else "Updated ${oldChanged.size} fields in ${tab.table.name}",
                     pkValues = updatedPk,
                     oldRowValues = oldChanged,
                     newValues = newChanged,
+                    redisKeyMeta = redisMeta,
                     oldBinaryValues = oldBinChanged
                 )
                 recordAudit(entry)
@@ -2207,7 +2689,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 loadTableTabDataOnly(tab.id)
             } else {
-                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка обновления") }
+                updateTableTab(tab.id) {
+                    it.copy(
+                        error = redactErr(
+                            res.exceptionOrNull(),
+                            if (isRu()) "Ошибка обновления" else "Update error"
+                        )
+                    )
+                }
             }
         }
     }
@@ -2263,13 +2752,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else -> verifiedPk.isNotEmpty()
                 }
                 val entryId = if (hasFullVerifiedPk && (verifiedPk.isNotEmpty() || insertRes.redisKeyMeta != null)) {
+                    val normNewValues = if (isRedis && insertRes.redisKeyMeta?.keyType == "string" && values.containsKey("value") && values["value"] == null) {
+                        values.toMutableMap().apply { put("value", "") }
+                    } else {
+                        values
+                    }
                     val entry = AuditLogEntry(
                         schema = tab.table.schema,
                         tableName = tab.table.name,
                         action = AuditActionType.INSERT,
-                        summary = "Добавлена строка в ${tab.table.name}",
+                        summary = if (isRu()) "Добавлена строка в ${tab.table.name}"
+                        else "Inserted row into ${tab.table.name}",
                         pkValues = verifiedPk,
-                        newValues = values,
+                        newValues = normNewValues,
                         redisKeyMeta = insertRes.redisKeyMeta
                     )
                     recordAudit(entry)
@@ -2287,7 +2782,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadTableTabDataOnly(tab.id)
                 loadSchemasAndTables()
             } else {
-                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка вставки") }
+                updateTableTab(tab.id) {
+                    it.copy(
+                        error = redactErr(
+                            res.exceptionOrNull(),
+                            if (isRu()) "Ошибка вставки" else "Insert error"
+                        )
+                    )
+                }
             }
         }
     }
@@ -2358,13 +2860,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     loadTableTabDataOnly(tab.id)
                     return@launch
                 }
+                val normOldRow = if (resolvedRedisMeta?.keyType == "string" && originalRowValues.containsKey("value") && originalRowValues["value"] == null) {
+                    originalRowValues.toMutableMap().apply { put("value", "") }
+                } else {
+                    originalRowValues
+                }
+                val pkSummary = primaryKeys.entries.joinToString { "${it.key}=${it.value}" }
                 val entry = AuditLogEntry(
                     schema = tab.table.schema,
                     tableName = tab.table.name,
                     action = AuditActionType.DELETE,
-                    summary = "Удалена строка из ${tab.table.name} (${primaryKeys.entries.joinToString { "${it.key}=${it.value}" }})",
+                    summary = if (isRu()) "Удалена строка из ${tab.table.name} ($pkSummary)"
+                    else "Deleted row from ${tab.table.name} ($pkSummary)",
                     pkValues = primaryKeys,
-                    oldRowValues = originalRowValues,
+                    oldRowValues = normOldRow,
                     redisKeyMeta = resolvedRedisMeta,
                     oldBinaryValues = originalBinaryValues
                 )
@@ -2373,7 +2882,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadTableTabDataOnly(tab.id)
                 loadSchemasAndTables()
             } else {
-                updateTableTab(tab.id) { it.copy(error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка удаления") }
+                updateTableTab(tab.id) {
+                    it.copy(
+                        error = redactErr(
+                            res.exceptionOrNull(),
+                            if (isRu()) "Ошибка удаления" else "Delete error"
+                        )
+                    )
+                }
             }
         }
     }
@@ -2413,135 +2929,242 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val gen = sessionGeneration
         val entry = _uiState.value.auditLog.firstOrNull { it.id == entryId } ?: return
         if (entry.reverted) return
+        if (!synchronized(inFlightUndoIds) { inFlightUndoIds.add(entryId) }) return
         val isRedis = _uiState.value.activeConnection?.type == DatabaseType.REDIS
 
         viewModelScope.launch {
-            val matchingTabs = _uiState.value.openTabs
-                .filterIsInstance<OpenWorkspaceTab.TableTab>()
-                .filter { it.table.name == entry.tableName && it.table.schema == entry.schema }
-            val primaryMatchingTab = matchingTabs.firstOrNull()
+            try {
+                val matchingTabs = _uiState.value.openTabs
+                    .filterIsInstance<OpenWorkspaceTab.TableTab>()
+                    .filter { it.table.name == entry.tableName && it.table.schema == entry.schema }
+                val primaryMatchingTab = matchingTabs.firstOrNull()
 
-            val res: Result<Int> = when (entry.action) {
-                AuditActionType.DELETE -> {
-                    if (isRedis) {
-                        val meta = entry.redisKeyMeta
-                        if (meta == null) {
-                            Result.failure(
-                                IllegalStateException(
-                                    if (isRu()) "Восстановление невозможно: отсутствуют метаданные ключа Redis"
-                                    else "Restore blocked: Redis key metadata is missing"
-                                )
-                            )
-                        } else {
-                            val remainingPttl = if (meta.pttlMs > 0L) {
-                                val elapsed = (System.currentTimeMillis() - entry.timestamp).coerceAtLeast(0L)
-                                meta.pttlMs - elapsed
-                            } else {
-                                meta.pttlMs
-                            }
-                            if (meta.pttlMs > 0L && remainingPttl <= 0L) {
+                val res: Result<Int> = when (entry.action) {
+                    AuditActionType.DELETE -> {
+                        if (isRedis) {
+                            val meta = entry.redisKeyMeta
+                            if (meta == null) {
                                 Result.failure(
                                     IllegalStateException(
-                                        if (isRu()) "Восстановление отменено: срок жизни ключа Redis (TTL) уже истёк"
-                                        else "Restore cancelled: Redis key TTL has already expired"
+                                        if (isRu()) "Восстановление невозможно: отсутствуют метаданные ключа Redis"
+                                        else "Restore blocked: Redis key metadata is missing"
                                     )
                                 )
                             } else {
-                                val restoreMap = linkedMapOf<String, String?>().apply {
-                                    putAll(entry.oldRowValues)
-                                    put("__redis_type", meta.keyType)
-                                    put("key", meta.key)
-                                    if (meta.member != null) {
-                                        when (meta.keyType) {
-                                            "hash" -> putIfAbsent("field", meta.member)
-                                            else -> putIfAbsent("member", meta.member)
+                                val remainingPttl = if (meta.pttlMs > 0L) {
+                                    val elapsed = (System.currentTimeMillis() - entry.timestamp).coerceAtLeast(0L)
+                                    meta.pttlMs - elapsed
+                                } else {
+                                    meta.pttlMs
+                                }
+                                if (meta.pttlMs > 0L && remainingPttl <= 0L) {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            if (isRu()) "Восстановление отменено: срок жизни ключа Redis (TTL) уже истёк"
+                                            else "Restore cancelled: Redis key TTL has already expired"
+                                        )
+                                    )
+                                } else {
+                                    val restoreMap = linkedMapOf<String, String?>().apply {
+                                        putAll(entry.oldRowValues)
+                                        if (meta.keyType == "string" && get("value") == null) {
+                                            put("value", "")
+                                        }
+                                        put("__redis_type", meta.keyType)
+                                        put("key", meta.key)
+                                        if (meta.member != null) {
+                                            when (meta.keyType) {
+                                                "hash" -> putIfAbsent("field", meta.member)
+                                                else -> putIfAbsent("member", meta.member)
+                                            }
+                                        }
+                                        if (meta.score != null) putIfAbsent("score", meta.score.toString())
+                                        if (remainingPttl > 0L) {
+                                            put("__redis_pttl_ms", remainingPttl.toString())
+                                        } else {
+                                            remove("__redis_pttl_ms")
                                         }
                                     }
-                                    if (meta.score != null) putIfAbsent("score", meta.score.toString())
-                                    if (remainingPttl > 0L) put("__redis_pttl_ms", remainingPttl.toString())
+                                    activeSession.insertRowReturningKeys(
+                                        schema = "db${meta.dbIndex}",
+                                        table = meta.key,
+                                        values = restoreMap
+                                    ).map { it.affectedRows }
                                 }
-                                activeSession.insertRowReturningKeys(
-                                    schema = "db${meta.dbIndex}",
-                                    table = meta.key,
-                                    values = restoreMap
-                                ).map { it.affectedRows }
                             }
-                        }
-                    } else {
-                        val rawBins = entry.oldBinaryValues.filterValues { it != null }.mapValues { it.value!! }
-                        val unresolvedBlobCols = entry.oldRowValues
-                            .filterValues { isBlobPlaceholder(it) }
-                            .keys
-                            .filterNot { it in rawBins }
-                        if (unresolvedBlobCols.isNotEmpty()) {
-                            Result.failure(
-                                IllegalStateException(
-                                    if (isRu()) "Восстановление невозможно: строка содержит BLOB-колонки (${unresolvedBlobCols.joinToString(", ")})"
-                                    else "Restore blocked: row contains BLOB columns (${unresolvedBlobCols.joinToString(", ")})"
-                                )
-                            )
                         } else {
-                            // Exclude generated columns BEFORE the first write attempt (#24)
-                            val cols = primaryMatchingTab?.columns?.takeIf { it.isNotEmpty() }
-                                ?: activeSession.getTableColumns(entry.schema, entry.tableName).getOrElse { emptyList() }
-                            if (gen != sessionGeneration) return@launch
-                            val generatedNames = cols
-                                .filter { it.isGenerated && !it.isPrimaryKey }
-                                .map { it.name }
-                                .toSet()
-                            val insertValues = if (generatedNames.isNotEmpty()) {
-                                entry.oldRowValues.filterKeys { it !in generatedNames }
-                            } else {
-                                entry.oldRowValues
-                            }
-                            val firstRes = if (rawBins.isNotEmpty()) {
-                                activeSession.insertRowReturningKeys(
-                                    schema = entry.schema,
-                                    table = entry.tableName,
-                                    values = insertValues.filterKeys { it !in rawBins },
-                                    binaryValues = rawBins
-                                ).map { it.affectedRows }
-                            } else {
-                                activeSession.insertRow(entry.schema, entry.tableName, insertValues)
-                            }
-                            if (firstRes.isFailure && isPrimaryKeyConflict(firstRes.exceptionOrNull())) {
+                            val rawBins = entry.oldBinaryValues.filterValues { it != null }.mapValues { it.value!! }
+                            val unresolvedBlobCols = entry.oldRowValues
+                                .filterValues { isBlobPlaceholder(it) }
+                                .keys
+                                .filterNot { it in rawBins }
+                            if (unresolvedBlobCols.isNotEmpty()) {
                                 Result.failure(
                                     IllegalStateException(
-                                        if (isRu()) "Конфликт ключа: строка с таким ID уже существует"
-                                        else "Key conflict: a row with this ID already exists"
+                                        if (isRu()) "Восстановление невозможно: строка содержит BLOB-колонки (${unresolvedBlobCols.joinToString(", ")})"
+                                        else "Restore blocked: row contains BLOB columns (${unresolvedBlobCols.joinToString(", ")})"
                                     )
                                 )
                             } else {
-                                firstRes
+                                // Exclude generated columns BEFORE the first write attempt (#24)
+                                val cols = primaryMatchingTab?.columns?.takeIf { it.isNotEmpty() }
+                                    ?: activeSession.getTableColumns(entry.schema, entry.tableName).getOrElse { emptyList() }
+                                if (gen != sessionGeneration) return@launch
+                                val generatedNames = cols
+                                    .filter { it.isGenerated && !it.isPrimaryKey }
+                                    .map { it.name }
+                                    .toSet()
+                                val insertValues = if (generatedNames.isNotEmpty()) {
+                                    entry.oldRowValues.filterKeys { it !in generatedNames }
+                                } else {
+                                    entry.oldRowValues
+                                }
+                                val firstRes = if (rawBins.isNotEmpty()) {
+                                    activeSession.insertRowReturningKeys(
+                                        schema = entry.schema,
+                                        table = entry.tableName,
+                                        values = insertValues.filterKeys { it !in rawBins },
+                                        binaryValues = rawBins
+                                    ).map { it.affectedRows }
+                                } else {
+                                    activeSession.insertRow(entry.schema, entry.tableName, insertValues)
+                                }
+                                if (firstRes.isFailure && isPrimaryKeyConflict(firstRes.exceptionOrNull())) {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            if (isRu()) "Конфликт ключа: строка с таким ID уже существует"
+                                            else "Key conflict: a row with this ID already exists"
+                                        )
+                                    )
+                                } else {
+                                    firstRes
+                                }
                             }
                         }
                     }
-                }
-                AuditActionType.UPDATE -> {
-                    if (entry.oldRowValues.isEmpty() && entry.oldBinaryValues.isEmpty()) {
-                        Result.failure(IllegalStateException(if (isRu()) "Нет данных для отката" else "No data to revert"))
-                    } else {
-                        val binUpdates = entry.oldBinaryValues
-                        val textUpdates = entry.oldRowValues.filterKeys { it !in binUpdates }
-                        val unresolvedBlobs = textUpdates.filterValues { isBlobPlaceholder(it) }.keys
-                        if (unresolvedBlobs.isNotEmpty()) {
+                    AuditActionType.UPDATE -> {
+                        if (entry.oldRowValues.isEmpty() && entry.oldBinaryValues.isEmpty()) {
+                            Result.failure(IllegalStateException(if (isRu()) "Нет данных для отката" else "No data to revert"))
+                        } else {
+                            val binUpdates = entry.oldBinaryValues
+                            val rawTextUpdates = entry.oldRowValues.filterKeys { it !in binUpdates }
+                            val textUpdates = if (isRedis && entry.redisKeyMeta?.keyType == "string" && rawTextUpdates.containsKey("value") && rawTextUpdates["value"] == null) {
+                                rawTextUpdates.toMutableMap().apply { put("value", "") }
+                            } else {
+                                rawTextUpdates
+                            }
+                            val unresolvedBlobs = textUpdates.filterValues { isBlobPlaceholder(it) }.keys
+                            if (unresolvedBlobs.isNotEmpty()) {
+                                Result.failure(
+                                    IllegalStateException(
+                                        if (isRu()) "Откат заблокирован: отсутствуют исходные бинарные данные для BLOB-колонок (${unresolvedBlobs.joinToString(", ")})"
+                                        else "Undo blocked: raw binary data missing for BLOB columns (${unresolvedBlobs.joinToString(", ")})"
+                                    )
+                                )
+                            } else {
+                                val updateRes = activeSession.updateRow(
+                                    schema = entry.schema,
+                                    table = entry.tableName,
+                                    primaryKeys = entry.pkValues,
+                                    updates = textUpdates,
+                                    expectedValues = entry.newValues.takeIf { it.isNotEmpty() },
+                                    binaryUpdates = binUpdates
+                                )
+                                if (gen != sessionGeneration) return@launch
+                                if (updateRes.isSuccess && updateRes.getOrDefault(0) == 0) {
+                                    matchingTabs.forEach { loadTableTabDataOnly(it.id) }
+                                    Result.failure(
+                                        IllegalStateException(
+                                            if (isRu()) "Конфликт: строка была изменена другим запросом"
+                                            else "Conflict: row was modified by another query"
+                                        )
+                                    )
+                                } else {
+                                    updateRes
+                                }
+                            }
+                        }
+                    }
+                    AuditActionType.INSERT -> {
+                        if (isRedis) {
+                            val meta = entry.redisKeyMeta
+                            when {
+                                meta == null -> {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            if (isRu()) "Невозможно откатить вставку Redis: метаданные ключа не сохранены"
+                                            else "Cannot undo Redis insert: key metadata was not captured"
+                                        )
+                                    )
+                                }
+                                meta.keyType == "list" -> {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            if (isRu()) "Откат добавления элемента в Redis List (RPUSH) не поддерживается"
+                                            else "Undo for Redis List append (RPUSH) is not supported"
+                                        )
+                                    )
+                                }
+                                meta.keyType in setOf("hash", "set", "zset", "string") -> {
+                                    val redisPk = linkedMapOf<String, String?>()
+                                    when (meta.keyType) {
+                                        "hash" -> if (meta.member != null) redisPk["field"] = meta.member
+                                        "set", "zset" -> if (meta.member != null) redisPk["member"] = meta.member
+                                        "string" -> redisPk["key"] = meta.key
+                                    }
+                                    if (redisPk.isEmpty()) {
+                                        Result.failure(
+                                            IllegalStateException(
+                                                if (isRu()) "Невозможно откатить вставку Redis: не указан целевой элемент ключа"
+                                                else "Cannot undo Redis insert: target field/member is missing"
+                                            )
+                                        )
+                                    } else {
+                                        val delRes = activeSession.deleteRow(
+                                            schema = "db${meta.dbIndex}",
+                                            table = meta.key,
+                                            pkValues = redisPk,
+                                            expectedValues = entry.newValues.takeIf { it.isNotEmpty() }
+                                        )
+                                        if (gen != sessionGeneration) return@launch
+                                        if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
+                                            matchingTabs.forEach { loadTableTabDataOnly(it.id) }
+                                            Result.failure(
+                                                IllegalStateException(
+                                                    if (isRu()) "Конфликт: строка была изменена другим запросом"
+                                                    else "Conflict: row was modified by another query"
+                                                )
+                                            )
+                                        } else {
+                                            delRes
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            if (isRu()) "Откат вставки не поддерживается для Redis типа «${meta.keyType}»"
+                                            else "Undo insert is not supported for Redis type '${meta.keyType}'"
+                                        )
+                                    )
+                                }
+                            }
+                        } else if (entry.pkValues.isEmpty()) {
                             Result.failure(
                                 IllegalStateException(
-                                    if (isRu()) "Откат заблокирован: отсутствуют исходные бинарные данные для BLOB-колонок (${unresolvedBlobs.joinToString(", ")})"
-                                    else "Undo blocked: raw binary data missing for BLOB columns (${unresolvedBlobs.joinToString(", ")})"
+                                    if (isRu()) "Невозможно откатить вставку: не известен первичный ключ строки"
+                                    else "Cannot undo insert: primary key is unknown"
                                 )
                             )
                         } else {
-                            val updateRes = activeSession.updateRow(
+                            val delRes = activeSession.deleteRow(
                                 schema = entry.schema,
                                 table = entry.tableName,
-                                primaryKeys = entry.pkValues,
-                                updates = textUpdates,
-                                expectedValues = entry.newValues.takeIf { it.isNotEmpty() },
-                                binaryUpdates = binUpdates
+                                pkValues = entry.pkValues,
+                                expectedValues = entry.newValues.takeIf { it.isNotEmpty() }
                             )
                             if (gen != sessionGeneration) return@launch
-                            if (updateRes.isSuccess && updateRes.getOrDefault(0) == 0) {
+                            if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
                                 matchingTabs.forEach { loadTableTabDataOnly(it.id) }
                                 Result.failure(
                                     IllegalStateException(
@@ -2550,131 +3173,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     )
                                 )
                             } else {
-                                updateRes
+                                delRes
                             }
                         }
                     }
                 }
-                AuditActionType.INSERT -> {
-                    if (isRedis) {
-                        val meta = entry.redisKeyMeta
-                        when {
-                            meta == null -> {
-                                Result.failure(
-                                    IllegalStateException(
-                                        if (isRu()) "Невозможно откатить вставку Redis: метаданные ключа не сохранены"
-                                        else "Cannot undo Redis insert: key metadata was not captured"
-                                    )
-                                )
-                            }
-                            meta.keyType == "list" -> {
-                                Result.failure(
-                                    IllegalStateException(
-                                        if (isRu()) "Откат добавления элемента в Redis List (RPUSH) не поддерживается"
-                                        else "Undo for Redis List append (RPUSH) is not supported"
-                                    )
-                                )
-                            }
-                            meta.keyType in setOf("hash", "set", "zset", "string") -> {
-                                val redisPk = linkedMapOf<String, String?>()
-                                when (meta.keyType) {
-                                    "hash" -> if (meta.member != null) redisPk["field"] = meta.member
-                                    "set", "zset" -> if (meta.member != null) redisPk["member"] = meta.member
-                                    "string" -> redisPk["key"] = meta.key
-                                }
-                                if (redisPk.isEmpty()) {
-                                    Result.failure(
-                                        IllegalStateException(
-                                            if (isRu()) "Невозможно откатить вставку Redis: не указан целевой элемент ключа"
-                                            else "Cannot undo Redis insert: target field/member is missing"
-                                        )
+
+                if (gen != sessionGeneration) return@launch
+                if (res.isSuccess) {
+                    val hasCascadeOrTriggers = primaryMatchingTab?.undoSafety?.hasCascadeDeleteOrTriggers == true
+                    val successBanner = if (entry.action == AuditActionType.DELETE && hasCascadeOrTriggers) {
+                        if (isRu()) "Строка восстановлена (каскадные дочерние записи могут требовать проверки)"
+                        else "Row restored (cascaded child records may need verification)"
+                    } else {
+                        if (isRu()) "Откат выполнен: ${entry.summary}" else "Reverted: ${entry.summary}"
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            auditLog = state.auditLog.map {
+                                if (it.id == entryId) {
+                                    it.copy(
+                                        reverted = true,
+                                        oldRowValues = emptyMap(),
+                                        newValues = emptyMap(),
+                                        oldBinaryValues = emptyMap(),
+                                        redisKeyMeta = null
                                     )
                                 } else {
-                                    val delRes = activeSession.deleteRow(
-                                        schema = "db${meta.dbIndex}",
-                                        table = meta.key,
-                                        pkValues = redisPk,
-                                        expectedValues = entry.newValues.takeIf { it.isNotEmpty() }
-                                    )
-                                    if (gen != sessionGeneration) return@launch
-                                    if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
-                                        matchingTabs.forEach { loadTableTabDataOnly(it.id) }
-                                        Result.failure(
-                                            IllegalStateException(
-                                                if (isRu()) "Конфликт: строка была изменена другим запросом"
-                                                else "Conflict: row was modified by another query"
-                                            )
-                                        )
-                                    } else {
-                                        delRes
-                                    }
+                                    it
                                 }
                             }
-                            else -> {
-                                Result.failure(
-                                    IllegalStateException(
-                                        if (isRu()) "Откат вставки не поддерживается для Redis типа «${meta.keyType}»"
-                                        else "Undo insert is not supported for Redis type '${meta.keyType}'"
-                                    )
-                                )
-                            }
-                        }
-                    } else if (entry.pkValues.isEmpty()) {
-                        Result.failure(
-                            IllegalStateException(
-                                if (isRu()) "Невозможно откатить вставку: не известен первичный ключ строки"
-                                else "Cannot undo insert: primary key is unknown"
-                            )
                         )
-                    } else {
-                        val delRes = activeSession.deleteRow(
-                            schema = entry.schema,
-                            table = entry.tableName,
-                            pkValues = entry.pkValues,
-                            expectedValues = entry.newValues.takeIf { it.isNotEmpty() }
-                        )
-                        if (gen != sessionGeneration) return@launch
-                        if (delRes.isSuccess && delRes.getOrDefault(0) == 0) {
-                            matchingTabs.forEach { loadTableTabDataOnly(it.id) }
-                            Result.failure(
-                                IllegalStateException(
-                                    if (isRu()) "Конфликт: строка была изменена другим запросом"
-                                    else "Conflict: row was modified by another query"
-                                )
-                            )
-                        } else {
-                            delRes
-                        }
                     }
-                }
-            }
-
-            if (gen != sessionGeneration) return@launch
-            if (res.isSuccess) {
-                val hasCascadeOrTriggers = primaryMatchingTab?.undoSafety?.hasCascadeDeleteOrTriggers == true
-                val successBanner = if (entry.action == AuditActionType.DELETE && hasCascadeOrTriggers) {
-                    if (isRu()) "Строка восстановлена (каскадные дочерние записи могут требовать проверки)"
-                    else "Row restored (cascaded child records may need verification)"
+                    showBanner(successBanner)
+                    if (matchingTabs.isNotEmpty()) {
+                        matchingTabs.forEach { loadTableTabDataOnly(it.id) }
+                    } else {
+                        _uiState.value.activeTableTab?.let { loadTableTabDataOnly(it.id) }
+                    }
+                    loadSchemasAndTables()
                 } else {
-                    if (isRu()) "Откат выполнен: ${entry.summary}" else "Reverted: ${entry.summary}"
+                    val errMsg = redactErr(res.exceptionOrNull(), if (isRu()) "Ошибка отката" else "Undo error")
+                    showBanner(if (isRu()) "Не удалось откатить: $errMsg" else "Undo failed: $errMsg")
                 }
-                _uiState.update { state ->
-                    state.copy(
-                        auditLog = state.auditLog.map { if (it.id == entryId) it.copy(reverted = true) else it }
-                    )
-                }
-                showBanner(successBanner)
-                if (matchingTabs.isNotEmpty()) {
-                    matchingTabs.forEach { loadTableTabDataOnly(it.id) }
-                } else {
-                    _uiState.value.activeTableTab?.let { loadTableTabDataOnly(it.id) }
-                }
-                loadSchemasAndTables()
-            } else {
-                showBanner(
-                    if (isRu()) "Не удалось откатить: ${res.exceptionOrNull()?.localizedMessage}"
-                    else "Undo failed: ${res.exceptionOrNull()?.localizedMessage}"
-                )
+            } finally {
+                synchronized(inFlightUndoIds) { inFlightUndoIds.remove(entryId) }
             }
         }
     }
@@ -2682,20 +3225,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Import CSV / JSON into active table
     fun importDataFileIntoActiveTable(uri: Uri) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — импорт заблокирован")
+            showBanner(
+                if (isRu()) "Режим «Только чтение» — импорт заблокирован"
+                else "Read-only mode — import blocked"
+            )
             return
         }
         val activeSession = session ?: return
         val gen = sessionGeneration
         val tab = _uiState.value.activeTableTab ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(importProgress = "Чтение файла...") }
+            _uiState.update { it.copy(importProgress = if (isRu()) "Чтение файла..." else "Reading file...") }
             val contentRes = withContext(Dispatchers.IO) { readUriTextWithName(uri) }
             if (gen != sessionGeneration) return@launch
             if (contentRes.isFailure) {
                 _uiState.update { it.copy(importProgress = null) }
-                val err = contentRes.exceptionOrNull()?.localizedMessage
-                showBanner(if (!err.isNullOrBlank()) "Ошибка чтения файла: $err" else "Ошибка чтения файла")
+                val err = redactErr(contentRes.exceptionOrNull(), "")
+                showBanner(
+                    if (isRu()) {
+                        if (err.isNotBlank()) "Ошибка чтения файла: $err" else "Ошибка чтения файла"
+                    } else {
+                        if (err.isNotBlank()) "File read error: $err" else "File read error"
+                    }
+                )
                 return@launch
             }
             val (fileName, text) = contentRes.getOrThrow()
@@ -2717,28 +3269,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (gen != sessionGeneration) return@launch
             if (parsedMaps.isFailure) {
                 _uiState.update { it.copy(importProgress = null) }
-                showBanner("Ошибка парсинга: ${parsedMaps.exceptionOrNull()?.localizedMessage}")
+                val err = redactErr(parsedMaps.exceptionOrNull(), if (isRu()) "Некорректный формат" else "Invalid format")
+                showBanner(if (isRu()) "Ошибка парсинга: $err" else "Parse error: $err")
                 return@launch
             }
             val rowMaps = parsedMaps.getOrThrow()
             if (rowMaps.isEmpty()) {
                 _uiState.update { it.copy(importProgress = null) }
-                showBanner("Файл пуст")
+                showBanner(if (isRu()) "Файл пуст" else "File is empty")
                 return@launch
             }
             var inserted = 0
             var failed = 0
-            rowMaps.forEachIndexed { idx, map ->
-                if (gen != sessionGeneration) return@launch
+            val sampleErrors = mutableListOf<String>()
+            for ((idx, map) in rowMaps.withIndex()) {
+                if (gen != sessionGeneration || !coroutineContext.isActive) return@launch
                 if (idx % 5 == 0) {
-                    _uiState.update { it.copy(importProgress = "Импорт в ${tab.table.name}: ${idx + 1} / ${rowMaps.size}") }
+                    _uiState.update {
+                        it.copy(
+                            importProgress = if (isRu()) "Импорт в ${tab.table.name}: ${idx + 1} / ${rowMaps.size}"
+                            else "Importing into ${tab.table.name}: ${idx + 1} / ${rowMaps.size}"
+                        )
+                    }
                 }
                 val r = activeSession.insertRow(tab.table.schema, tab.table.name, map)
-                if (r.isSuccess) inserted++ else failed++
+                if (r.isSuccess && r.getOrDefault(0) > 0) {
+                    inserted++
+                } else {
+                    failed++
+                    if (sampleErrors.size < 3) {
+                        val errMsg = redactErr(
+                            r.exceptionOrNull(),
+                            if (isRu()) "0 строк добавлено" else "0 rows inserted"
+                        )
+                        sampleErrors.add("#${idx + 1}: $errMsg")
+                    }
+                }
             }
             if (gen != sessionGeneration) return@launch
             _uiState.update { it.copy(importProgress = null) }
-            showBanner("Импорт завершён: добавлено $inserted, ошибок $failed")
+            val errSuffix = if (sampleErrors.isNotEmpty()) " (${sampleErrors.joinToString("; ")})" else ""
+            showBanner(
+                if (isRu()) "Импорт завершён: добавлено $inserted, ошибок $failed$errSuffix"
+                else "Import complete: $inserted inserted, $failed failed$errSuffix"
+            )
             loadTableTabDataOnly(tab.id)
             loadSchemasAndTables()
         }
@@ -2747,20 +3321,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Import & execute .sql dump file
     fun importSqlDumpFile(uri: Uri) {
         if (_uiState.value.isReadOnly) {
-            showBanner("Режим «Только чтение» — выполнение SQL-дампа заблокировано")
+            showBanner(
+                if (isRu()) "Режим «Только чтение» — выполнение SQL-дампа заблокировано"
+                else "Read-only mode — SQL dump execution blocked"
+            )
             return
         }
         val activeSession = session ?: return
         val gen = sessionGeneration
         val dialect = _uiState.value.activeConnection?.type
         viewModelScope.launch {
-            _uiState.update { it.copy(importProgress = "Чтение SQL-дампа...") }
+            _uiState.update { it.copy(importProgress = if (isRu()) "Чтение SQL-дампа..." else "Reading SQL dump...") }
             val contentRes = withContext(Dispatchers.IO) { readUriTextWithName(uri) }
             if (gen != sessionGeneration) return@launch
             if (contentRes.isFailure) {
                 _uiState.update { it.copy(importProgress = null) }
-                val err = contentRes.exceptionOrNull()?.localizedMessage
-                showBanner(if (!err.isNullOrBlank()) "Ошибка чтения SQL-файла: $err" else "Ошибка чтения SQL-файла")
+                val err = redactErr(contentRes.exceptionOrNull(), "")
+                showBanner(
+                    if (isRu()) {
+                        if (err.isNotBlank()) "Ошибка чтения SQL-файла: $err" else "Ошибка чтения SQL-файла"
+                    } else {
+                        if (err.isNotBlank()) "SQL file read error: $err" else "SQL file read error"
+                    }
+                )
                 return@launch
             }
             val (_, text) = contentRes.getOrThrow()
@@ -2770,23 +3353,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (gen != sessionGeneration) return@launch
             if (statements.isEmpty()) {
                 _uiState.update { it.copy(importProgress = null) }
-                showBanner("SQL-файл не содержит запросов")
+                showBanner(if (isRu()) "SQL-файл не содержит запросов" else "SQL file contains no statements")
                 return@launch
             }
             var ok = 0
             var failedIndex: Int? = null
             var failedMessage: String? = null
             for ((idx, stmt) in statements.withIndex()) {
-                if (gen != sessionGeneration) return@launch
+                if (gen != sessionGeneration || !coroutineContext.isActive) return@launch
                 if (idx % 3 == 0) {
-                    _uiState.update { it.copy(importProgress = "Выполнение SQL: ${idx + 1} / ${statements.size}") }
+                    _uiState.update {
+                        it.copy(
+                            importProgress = if (isRu()) "Выполнение SQL: ${idx + 1} / ${statements.size}"
+                            else "Executing SQL: ${idx + 1} / ${statements.size}"
+                        )
+                    }
                 }
                 val r = activeSession.executeQuery(stmt)
                 if (r.isSuccess) {
                     ok++
                 } else {
                     failedIndex = idx + 1
-                    failedMessage = PinSecurityHelper.redactSecrets(r.exceptionOrNull()?.localizedMessage ?: "SQL error")
+                    failedMessage = redactErr(r.exceptionOrNull(), if (isRu()) "Ошибка SQL" else "SQL error")
                     break
                 }
             }
@@ -2837,7 +3425,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var total = 0L
             while (true) {
                 val read = input.read(buf)
-                if (read <= 0) break
+                if (read < 0) break
                 total += read
                 if (total > maxBytes) {
                     throw IOException(
@@ -2868,10 +3456,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             res.onFailure {
-                showBanner(
-                    if (isRu()) "Ошибка экспорта: ${it.localizedMessage}"
-                    else "Export error: ${it.localizedMessage}"
-                )
+                val safeErr = redactErr(it, if (isRu()) "Ошибка экспорта" else "Export error")
+                showBanner(if (isRu()) "Ошибка экспорта: $safeErr" else "Export error: $safeErr")
             }
         }
     }
@@ -2891,10 +3477,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             res.onFailure {
-                showBanner(
-                    if (isRu()) "Ошибка экспорта: ${it.localizedMessage}"
-                    else "Export error: ${it.localizedMessage}"
-                )
+                val safeErr = redactErr(it, if (isRu()) "Ошибка экспорта" else "Export error")
+                showBanner(if (isRu()) "Ошибка экспорта: $safeErr" else "Export error: $safeErr")
             }
         }
     }
@@ -2933,7 +3517,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun beautifySql() {
         val tab = _uiState.value.activeSqlTab ?: return
         val dialect = _uiState.value.activeConnection?.type
-        updateSqlTab(tab.id) { it.copy(sqlText = DataImporter.formatSqlBeautify(it.sqlText, dialect = dialect)) }
+        val original = tab.sqlText
+        viewModelScope.launch {
+            val formatted = withContext(Dispatchers.Default) {
+                DataImporter.formatSqlBeautify(original, dialect = dialect)
+            }
+            updateSqlTab(tab.id) { current ->
+                if (current.sqlText == original) current.copy(sqlText = formatted) else current
+            }
+        }
     }
 
     fun cancelSql() {
@@ -2955,15 +3547,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val dialect = _uiState.value.activeConnection?.type
         val sqlTab = _uiState.value.activeSqlTab ?: return
         val raw = (sqlOverride ?: sqlTab.sqlText).trim()
-        val firstStmt = DataImporter.splitSqlStatements(raw, dialect = dialect).firstOrNull() ?: return
+        if (raw.isEmpty()) return
 
         sqlJobs.remove(sqlTab.id)?.cancel()
         val runId = UUID.randomUUID().toString()
         sqlRunIds[sqlTab.id] = runId
-        val job = viewModelScope.launch {
-            updateSqlTab(sqlTab.id) { it.copy(isRunning = true, error = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val res = activeSession.explainQuery(firstStmt)
+                val firstStmt = withContext(Dispatchers.Default) {
+                    DataImporter.splitSqlStatements(raw, dialect = dialect).firstOrNull()
+                }
+                if (gen != sessionGeneration || sqlRunIds[sqlTab.id] != runId) return@launch
+                if (firstStmt == null) return@launch
+                updateSqlTab(sqlTab.id) { it.copy(isRunning = true, error = null) }
+                val res = activeSession.explainQuery(firstStmt, sqlTab.id)
                 if (gen != sessionGeneration || sqlRunIds[sqlTab.id] != runId) return@launch
                 if (res.isSuccess) {
                     val r = res.getOrThrow().copy(
@@ -2989,7 +3586,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             selectedResultIndex = 0,
                             executionLog = emptyList(),
                             showLogTab = false,
-                            error = res.exceptionOrNull()?.localizedMessage ?: "Ошибка EXPLAIN",
+                            error = redactErr(
+                                res.exceptionOrNull(),
+                                if (isRu()) "Ошибка EXPLAIN" else "EXPLAIN error"
+                            ),
                             isRunning = false
                         )
                     }
@@ -3008,6 +3608,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         sqlJobs[sqlTab.id] = job
+        job.start()
     }
 
     fun findStatementAtCursor(sql: String, cursorPos: Int, dialect: DatabaseType? = _uiState.value.activeConnection?.type): String? {
@@ -3027,43 +3628,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val connId = activeConn.id
         val dialect = activeConn.type
         val isRedis = dialect == DatabaseType.REDIS
+        val readOnly = _uiState.value.isReadOnly
         val sqlTab = _uiState.value.activeSqlTab ?: return
         val rawQuery = (sqlOverride ?: sqlTab.sqlText).trim()
         if (rawQuery.isEmpty()) return
 
-        val statements = if (isRedis) {
-            rawQuery.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
-        } else {
-            DataImporter.splitSqlStatements(rawQuery, dialect = dialect)
-        }
-        if (statements.isEmpty()) return
-
-        if (_uiState.value.isReadOnly) {
-            val blocked = if (isRedis) {
-                statements.any { DataImporter.isWriteRedisCommand(it) }
-            } else {
-                DataImporter.isWriteSql(rawQuery, dialect = dialect)
-            }
-            if (blocked) {
-                updateSqlTab(sqlTab.id) {
-                    it.copy(
-                        error = if (isRu()) {
-                            "Режим «Только чтение» (Read-Only): запросы на изменение данных заблокированы."
-                        } else {
-                            "Read-Only mode: write/mutation statements are blocked."
-                        }
-                    )
-                }
-                return
-            }
-        }
-
         val maxRows = _uiState.value.settings.sqlMaxRows
+        val historyLimit = _uiState.value.settings.historyLimit
         sqlJobs.remove(sqlTab.id)?.cancel()
         val runId = UUID.randomUUID().toString()
         sqlRunIds[sqlTab.id] = runId
-        val job = viewModelScope.launch {
-            updateSqlTab(sqlTab.id) { it.copy(isRunning = true, error = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val collectedResults = mutableListOf<QueryResult>()
             var schemaChanged = false
             var failedError: String? = null
@@ -3071,6 +3646,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var failedStmtSql: String? = null
 
             try {
+                val (statements, blocked) = withContext(Dispatchers.Default) {
+                    val stmts = if (isRedis) {
+                        rawQuery.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+                    } else {
+                        DataImporter.splitSqlStatements(rawQuery, dialect = dialect)
+                    }
+                    val isBlocked = readOnly && stmts.isNotEmpty() && if (isRedis) {
+                        stmts.any { DataImporter.isWriteRedisCommand(it) }
+                    } else {
+                        DataImporter.isWriteSql(rawQuery, dialect = dialect)
+                    }
+                    stmts to isBlocked
+                }
+                if (gen != sessionGeneration || sqlRunIds[sqlTab.id] != runId) return@launch
+                if (statements.isEmpty()) return@launch
+                if (blocked) {
+                    updateSqlTab(sqlTab.id) {
+                        it.copy(
+                            error = if (isRu()) {
+                                "Режим «Только чтение» (Read-Only): запросы на изменение данных заблокированы."
+                            } else {
+                                "Read-Only mode: write/mutation statements are blocked."
+                            }
+                        )
+                    }
+                    return@launch
+                }
+
+                updateSqlTab(sqlTab.id) { it.copy(isRunning = true, error = null) }
+
                 for ((idx, stmt) in statements.withIndex()) {
                     val res = activeSession.executeQueryResults(
                         sql = stmt,
@@ -3095,7 +3700,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             )
                         }
-                        val up = DataImporter.stripCommentsAndLiterals(stmt, dialect = dialect).trim().uppercase(Locale.ROOT)
+                        val up = withContext(Dispatchers.Default) {
+                            DataImporter.stripCommentsAndLiterals(stmt, dialect = dialect).trim().uppercase(Locale.ROOT)
+                        }
                         if (up.startsWith("CREATE") || up.startsWith("DROP") || up.startsWith("ALTER")) {
                             schemaChanged = true
                         }
@@ -3107,8 +3714,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             error = err,
                             isRu = isRu()
                         )
-                        val rawErr = networkErr ?: PinSecurityHelper.redactSecrets(
-                            err?.localizedMessage ?: if (isRu()) "Ошибка SQL" else "SQL Error"
+                        val rawErr = networkErr?.let { PinSecurityHelper.redactSecrets(it) } ?: redactErr(
+                            err,
+                            if (isRu()) "Ошибка SQL" else "SQL Error"
                         )
                         failedStmtIdx = idx + 1
                         failedStmtSql = stmt
@@ -3136,27 +3744,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (gen != sessionGeneration) return@launch
 
-            val prepared = SqlResultFormatter.prepareExecutionResults(
-                rawResults = collectedResults,
-                dialect = dialect,
-                isRu = isRu(),
-                failedStatementIndex = failedStmtIdx,
-                failedSql = failedStmtSql,
-                failedError = failedError
-            )
+            val prepared = withContext(Dispatchers.Default) {
+                SqlResultFormatter.prepareExecutionResults(
+                    rawResults = collectedResults,
+                    dialect = dialect,
+                    isRu = isRu(),
+                    failedStatementIndex = failedStmtIdx,
+                    failedSql = failedStmtSql,
+                    failedError = failedError
+                )
+            }
+            if (gen != sessionGeneration) return@launch
             val totalMs = collectedResults.sumOf { it.executionTimeMs }
             val rawSummary = failedError?.take(80) ?: (collectedResults.lastOrNull()?.message ?: "OK (${collectedResults.size})")
-            val updatedHistory = storage.addHistoryItem(
-                QueryHistoryItem(
-                    connectionId = connId,
-                    sql = rawQuery,
-                    executionTimeMs = totalMs,
-                    success = failedError == null,
-                    summary = PinSecurityHelper.redactSecrets(rawSummary)
-                ),
-                limit = _uiState.value.settings.historyLimit
-            )
 
+            // Publish results to the UI before persisting history asynchronously on IO
             updateSqlTab(sqlTab.id) {
                 it.copy(
                     results = if (failedError != null && prepared.visibleResults.isEmpty() && prepared.logEntries.isEmpty()) {
@@ -3172,36 +3774,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isRunning = false
                 )
             }
-            _uiState.update { state ->
-                state.copy(
-                    queryHistory = updatedHistory,
-                    erNodes = if (schemaChanged) emptyList() else state.erNodes,
-                    erRelations = if (schemaChanged) emptyList() else state.erRelations
-                )
+            if (schemaChanged) {
+                _uiState.update { state ->
+                    state.copy(erNodes = emptyList(), erRelations = emptyList())
+                }
+                loadSchemasAndTables()
             }
-            if (schemaChanged) loadSchemasAndTables()
+            val historyItem = QueryHistoryItem(
+                connectionId = connId,
+                sql = rawQuery,
+                executionTimeMs = totalMs,
+                success = failedError == null,
+                summary = PinSecurityHelper.redactSecrets(rawSummary)
+            )
+            viewModelScope.launch(Dispatchers.IO) {
+                val updatedHistory = storageMutex.withLock {
+                    runCatching { storage.addHistoryItem(historyItem, limit = historyLimit) }.getOrNull()
+                }
+                if (updatedHistory != null) {
+                    _uiState.update { state -> state.copy(queryHistory = updatedHistory) }
+                }
+            }
         }
         sqlJobs[sqlTab.id] = job
+        job.start()
     }
 
     fun saveScript(title: String, sql: String) {
-        val script = SavedScript(title = title.ifBlank { "Скрипт" }, sql = sql)
+        val fallbackTitle = if (isRu()) "Скрипт" else "Script"
+        val script = SavedScript(title = title.ifBlank { fallbackTitle }, sql = sql)
         val updated = listOf(script) + _uiState.value.savedScripts
-        storage.saveScripts(updated)
         _uiState.update { it.copy(savedScripts = updated) }
+        persistAsync { storage.saveScripts(updated) }
         showBanner(if (isRu()) "Скрипт «${script.title}» сохранён" else "Script '${script.title}' saved")
     }
 
     fun deleteScript(id: String) {
         val updated = _uiState.value.savedScripts.filterNot { it.id == id }
-        storage.saveScripts(updated)
         _uiState.update { it.copy(savedScripts = updated) }
+        persistAsync { storage.saveScripts(updated) }
         showBanner(if (isRu()) "Скрипт удалён" else "Script deleted")
     }
 
     fun createTableFromGui(createSql: String, onDone: (Result<Unit>) -> Unit) {
         if (_uiState.value.isReadOnly) {
-            onDone(Result.failure(IllegalStateException("Режим «Только чтение» — создание таблиц заблокировано")))
+            onDone(
+                Result.failure(
+                    IllegalStateException(
+                        if (isRu()) "Режим «Только чтение» — создание таблиц заблокировано"
+                        else "Read-only mode — table creation blocked"
+                    )
+                )
+            )
             return
         }
         val activeSession = session ?: return
@@ -3215,7 +3839,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadSchemasAndTables()
                 onDone(Result.success(Unit))
             } else {
-                onDone(Result.failure(res.exceptionOrNull() ?: Exception("Ошибка создания таблицы")))
+                val safeMsg = redactErr(
+                    res.exceptionOrNull(),
+                    if (isRu()) "Ошибка создания таблицы" else "Table creation failed"
+                )
+                onDone(Result.failure(Exception(safeMsg)))
             }
         }
     }
@@ -3224,44 +3852,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val activeSession = session ?: return
         val gen = sessionGeneration
         val tables = _uiState.value.tables.take(30)
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingEr = true) }
-            val nodes = mutableListOf<ErTableNode>()
-            val relations = mutableListOf<ErRelation>()
-            val allCols = mutableSetOf<String>()
+        erJob?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                _uiState.update { it.copy(isLoadingEr = true) }
+                val nodes = mutableListOf<ErTableNode>()
+                val relations = mutableListOf<ErRelation>()
+                val allCols = mutableSetOf<String>()
 
-            tables.forEach { t ->
-                val cols = activeSession.getTableColumns(t.schema, t.name).getOrElse { emptyList() }
-                if (gen != sessionGeneration) return@launch
-                nodes.add(ErTableNode(tableName = t.name, columns = cols))
-                cols.forEach { col ->
-                    allCols.add(col.name)
-                    val fk = col.foreignKeyRef
-                    if (!fk.isNullOrBlank()) {
-                        val refTable = normalizeErRefTableName(fk)
-                        val refCol = fk.substringAfter("(", "").substringBefore(")").trim().trim('"', '`', '[', ']')
-                        if (refTable.isNotBlank()) {
-                            relations.add(ErRelation(t.name, col.name, refTable, refCol))
+                tables.forEach { t ->
+                    val cols = activeSession.getTableColumns(t.schema, t.name).getOrElse { emptyList() }
+                    if (gen != sessionGeneration) return@launch
+                    nodes.add(ErTableNode(tableName = t.name, columns = cols))
+                    cols.forEach { col ->
+                        allCols.add(col.name)
+                        val fk = col.foreignKeyRef
+                        if (!fk.isNullOrBlank()) {
+                            val refTable = normalizeErRefTableName(fk)
+                            val refCol = fk.substringAfter("(", "").substringBefore(")").trim().trim('"', '`', '[', ']')
+                            if (refTable.isNotBlank()) {
+                                relations.add(ErRelation(t.name, col.name, refTable, refCol))
+                            }
                         }
                     }
                 }
-            }
-            if (gen != sessionGeneration) return@launch
-            _uiState.update {
-                it.copy(
-                    erNodes = nodes,
-                    erRelations = relations,
-                    isLoadingEr = false,
-                    allKnownColumns = (it.allKnownColumns + allCols).distinct()
-                )
+                if (gen != sessionGeneration) return@launch
+                _uiState.update {
+                    it.copy(
+                        erNodes = nodes,
+                        erRelations = relations,
+                        isLoadingEr = false,
+                        allKnownColumns = (it.allKnownColumns + allCols).distinct()
+                    )
+                }
+            } finally {
+                if (erJob === job) {
+                    erJob = null
+                }
             }
         }
+        erJob = job
+        job.start()
     }
 
     override fun onCleared() {
         super.onCleared()
-        sqlJobs.values.forEach { it.cancel() }
-        sqlJobs.clear()
+        sessionGeneration++
+        cancelSessionJobs()
+        pendingTestCallback = null
+        synchronized(inFlightUndoIds) { inFlightUndoIds.clear() }
         val closingSession = session
         session = null
         if (closingSession != null) {
@@ -3344,7 +3984,8 @@ internal fun buildAlterAddColumnSql(
     val nn = if (notNull) " NOT NULL" else ""
     val formattedDefault = formatSafeSqlDefault(defaultValue, dbType)
     val def = if (formattedDefault != null) " DEFAULT $formattedDefault" else ""
-    return "ALTER TABLE $qualified ADD COLUMN ${quoteSqlIdentifier(cleanName, dbType)} $cleanType$nn$def;"
+    val addKeyword = if (dbType == DatabaseType.MSSQL) "ADD" else "ADD COLUMN"
+    return "ALTER TABLE $qualified $addKeyword ${quoteSqlIdentifier(cleanName, dbType)} $cleanType$nn$def;"
 }
 
 internal fun buildRenameColumnSql(
@@ -3392,133 +4033,12 @@ internal fun findSqlStatementAtCursor(
     dialect: DatabaseType? = null
 ): String? {
     if (sql.isBlank()) return null
-    val safeCursor = cursorPos.coerceIn(0, sql.length)
-    if (isRedis || dialect == DatabaseType.REDIS) {
-        var idx = 0
-        val len = sql.length
-        while (idx <= len) {
-            val lineStart = idx
-            var lineEnd = idx
-            while (lineEnd < len && sql[lineEnd] != '\n' && sql[lineEnd] != '\r') {
-                lineEnd++
-            }
-            val nextIdx = when {
-                lineEnd < len && sql[lineEnd] == '\r' && lineEnd + 1 < len && sql[lineEnd + 1] == '\n' -> lineEnd + 2
-                lineEnd < len -> lineEnd + 1
-                else -> len + 1
-            }
-            // If cursor is on this line's content or right on its newline delimiter (\r or \n), keep it on this line
-            if (safeCursor in lineStart..lineEnd || (nextIdx <= len && safeCursor in lineEnd until nextIdx)) {
-                val trimmed = sql.substring(lineStart, lineEnd).trim()
-                return if (trimmed.isEmpty() || trimmed.startsWith("#")) null else trimmed
-            }
-            idx = nextIdx
-        }
-        return null
-    }
-
-    // Span-aware SQL statement splitter using half-open [start, end) ranges where end is right after ';'
-    val spans = mutableListOf<Triple<Int, Int, String>>()
-    var segStart = 0
-    var hasCode = false
-    var inSingle = false
-    var singleUsesBackslash = false
-    var inDouble = false
-    var inBacktick = false
-    var inBracket = false
-    var inLineComment = false
-    var inBlockComment = false
-    var dollarTag: String? = null
-
-    var i = 0
-    val len = sql.length
-    while (i < len) {
-        val ch = sql[i]
-        val next = if (i + 1 < len) sql[i + 1] else '\u0000'
-        if (inLineComment) {
-            if (ch == '\n') inLineComment = false
-            i++; continue
-        }
-        if (inBlockComment) {
-            if (ch == '*' && next == '/') { inBlockComment = false; i += 2; continue }
-            i++; continue
-        }
-        if (dollarTag != null) {
-            if (sql.startsWith(dollarTag, i)) { i += dollarTag.length; dollarTag = null; continue }
-            i++; continue
-        }
-        if (inSingle) {
-            if (singleUsesBackslash && ch == '\\' && next != '\u0000') { i += 2; continue }
-            if (ch == '\'') {
-                if (next == '\'') { i += 2; continue }
-                inSingle = false
-                singleUsesBackslash = false
-            }
-            i++; continue
-        }
-        if (inDouble) {
-            if (ch == '"') {
-                if (next == '"') { i += 2; continue }
-                inDouble = false
-            }
-            i++; continue
-        }
-        if (inBacktick) {
-            if (ch == '`') {
-                if (next == '`') { i += 2; continue }
-                inBacktick = false
-            }
-            i++; continue
-        }
-        if (inBracket) {
-            if (ch == ']') {
-                if (next == ']') { i += 2; continue }
-                inBracket = false
-            }
-            i++; continue
-        }
-        if (ch == '-' && next == '-') { inLineComment = true; i += 2; continue }
-        if (ch == '#' && DataImporter.isHashCommentStart(sql, i, dialect)) { inLineComment = true; i++; continue }
-        if (ch == '/' && next == '*') { inBlockComment = true; i += 2; continue }
-        if (ch == '$') {
-            val tag = matchSqlDollarTag(sql, i)
-            if (tag != null) { dollarTag = tag; hasCode = true; i += tag.length; continue }
-        }
-        if (ch == ';') {
-            val stmt = sql.substring(segStart, i).trim()
-            if (hasCode && stmt.isNotEmpty()) {
-                spans.add(Triple(segStart, i + 1, stmt))
-            }
-            segStart = i + 1
-            hasCode = false
-            i++; continue
-        }
-        when (ch) {
-            '\'' -> {
-                inSingle = true
-                singleUsesBackslash = DataImporter.supportsBackslashEscape(sql, i, dialect)
-                hasCode = true
-            }
-            '"' -> { inDouble = true; hasCode = true }
-            '`' -> { inBacktick = true; hasCode = true }
-            '[' -> {
-                if (dialect == null || dialect == DatabaseType.MSSQL || dialect == DatabaseType.SQLITE) {
-                    inBracket = true
-                }
-                hasCode = true
-            }
-            else -> if (!ch.isWhitespace()) hasCode = true
-        }
-        i++
-    }
-    val tail = sql.substring(segStart).trim()
-    if (hasCode && tail.isNotEmpty()) {
-        spans.add(Triple(segStart, len, tail))
-    }
-    if (spans.isEmpty()) return DataImporter.splitSqlStatements(sql, dialect = dialect).firstOrNull()
-    return spans.firstOrNull { (start, end, _) -> safeCursor >= start && safeCursor < end }?.third
-        ?: spans.lastOrNull { (start, _, _) -> start <= safeCursor }?.third
-        ?: spans.first().third
+    return SqlLexer.findStatementAtCursor(
+        text = sql,
+        cursorPos = cursorPos,
+        dialect = dialect,
+        isRedis = isRedis || dialect == DatabaseType.REDIS
+    )
 }
 
 internal fun findStatementAtCursor(
@@ -3527,16 +4047,4 @@ internal fun findStatementAtCursor(
     isRedis: Boolean = false,
     dialect: DatabaseType? = null
 ): String? = findSqlStatementAtCursor(sql, cursorPos, isRedis, dialect)
-
-private fun matchSqlDollarTag(sql: String, start: Int): String? {
-    if (start >= sql.length || sql[start] != '$') return null
-    if (start + 1 < sql.length && sql[start + 1] == '$') return "$$"
-    var j = start + 1
-    if (j < sql.length && (sql[j].isLetter() || sql[j] == '_')) {
-        j++
-        while (j < sql.length && (sql[j].isLetterOrDigit() || sql[j] == '_')) j++
-        if (j < sql.length && sql[j] == '$') return sql.substring(start, j + 1)
-    }
-    return null
-}
 

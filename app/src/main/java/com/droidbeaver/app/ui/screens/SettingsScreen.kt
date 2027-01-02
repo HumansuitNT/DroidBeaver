@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -25,6 +26,8 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,12 +35,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidbeaver.app.BuildConfig
@@ -45,6 +51,7 @@ import com.droidbeaver.app.data.AppUpdater
 import com.droidbeaver.app.model.AccentPreset
 import com.droidbeaver.app.model.AppLanguage
 import com.droidbeaver.app.model.DeleteConfirmMode
+import com.droidbeaver.app.model.KnownHostEntry
 import com.droidbeaver.app.model.LiquidGlassStyle
 import com.droidbeaver.app.model.LiquidMotionPreset
 import com.droidbeaver.app.model.RowDensity
@@ -64,6 +71,7 @@ import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
 import com.droidbeaver.app.ui.theme.IdeColors
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,12 +84,16 @@ fun SettingsScreen(
     val str = L10n
     val isRu = s.language == AppLanguage.RU
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val installedVersion = remember(context) { AppUpdater.getInstalledVersionName(context) }
 
     var showExportBackupDialog by remember { mutableStateOf(false) }
     var pendingImportBackupUri by remember { mutableStateOf<Uri?>(null) }
     var showPinDialog by remember { mutableStateOf(false) }
     var showDisableLockDialog by remember { mutableStateOf(false) }
     var showKnownHostsDialog by remember { mutableStateOf(false) }
+    var hostToDelete by remember { mutableStateOf<KnownHostEntry?>(null) }
+    var isLockBusy by remember { mutableStateOf(false) }
 
     val biometricsAvailable = remember(context) {
         val mgr = BiometricManager.from(context)
@@ -330,7 +342,7 @@ fun SettingsScreen(
                         HyperChip(
                             selected = s.connectTimeoutSec == sec,
                             onClick = { viewModel.updateSettings { it.copy(connectTimeoutSec = sec) } },
-                            label = "${sec}с"
+                            label = if (isRu) "${sec}с" else "${sec}s"
                         )
                     }
                 }
@@ -341,7 +353,7 @@ fun SettingsScreen(
                         HyperChip(
                             selected = s.queryTimeoutSec == sec,
                             onClick = { viewModel.updateSettings { it.copy(queryTimeoutSec = sec) } },
-                            label = "${sec}с"
+                            label = if (isRu) "${sec}с" else "${sec}s"
                         )
                     }
                 }
@@ -414,18 +426,34 @@ fun SettingsScreen(
                     title = if (isRu) "Блокировка при входе (Биометрия / PIN)" else "App Lock (Biometrics / PIN)",
                     subtitle = if (s.hasPin) (if (isRu) "PIN задан (PBKDF2)" else "PIN set (PBKDF2)") else (if (isRu) "Только биометрия" else "Biometrics only"),
                     checked = s.lockEnabled,
+                    enabled = !isLockBusy,
                     onCheckedChange = { v ->
+                        if (isLockBusy) return@SwitchRow
                         if (v) {
-                            viewModel.toggleAppLock(
-                                enabled = true,
-                                biometricsAvailable = biometricsAvailable
-                            ).onFailure { err ->
-                                viewModel.showBanner(err.localizedMessage ?: "Cannot enable app lock")
+                            isLockBusy = true
+                            scope.launch {
+                                try {
+                                    viewModel.toggleAppLock(
+                                        enabled = true,
+                                        biometricsAvailable = biometricsAvailable
+                                    ).onFailure { err ->
+                                        viewModel.showBanner(err.localizedMessage ?: "Cannot enable app lock")
+                                    }
+                                } finally {
+                                    isLockBusy = false
+                                }
                             }
                         } else if (s.hasPin) {
                             showDisableLockDialog = true
                         } else {
-                            viewModel.toggleAppLock(enabled = false)
+                            isLockBusy = true
+                            scope.launch {
+                                try {
+                                    viewModel.toggleAppLock(enabled = false)
+                                } finally {
+                                    isLockBusy = false
+                                }
+                            }
                         }
                     }
                 )
@@ -587,7 +615,7 @@ fun SettingsScreen(
                     }
                 }
                 Text(
-                    "DroidBeaver Pro v${AppUpdater.getInstalledVersionName(context)} • Kotlin + Jetpack Compose",
+                    "DroidBeaver Pro v$installedVersion • Kotlin + Jetpack Compose",
                     color = IdeColors.OnSurfaceMuted,
                     fontSize = 11.sp
                 )
@@ -684,7 +712,7 @@ fun SettingsScreen(
                             HyperIconButton(
                                 icon = Icons.Default.Delete,
                                 contentDescription = str.removeKnownHost,
-                                onClick = { viewModel.removeKnownHost(entry.host, entry.port) },
+                                onClick = { hostToDelete = entry },
                                 inactiveTint = IdeColors.Error,
                                 activeColor = IdeColors.Error,
                                 size = 32.dp,
@@ -697,15 +725,73 @@ fun SettingsScreen(
         }
     }
 
+    // Confirm deletion of a Known SSH Host
+    hostToDelete?.let { entry ->
+        HyperMorphDialog(
+            visible = true,
+            onDismissRequest = { hostToDelete = null },
+            screenProtection = secureDialogs
+        ) {
+            Text(
+                str.removeKnownHost,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                color = IdeColors.OnSurface
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (isRu) {
+                    "Удалить доверенный SSH-ключ для ${entry.host}:${entry.port}? При следующем подключении потребуется повторное подтверждение."
+                } else {
+                    "Remove trusted SSH host key for ${entry.host}:${entry.port}? You will be prompted to verify it again on next connect."
+                },
+                fontSize = 12.sp,
+                color = IdeColors.OnSurfaceMuted
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                entry.fingerprint,
+                color = IdeColors.Primary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                HyperButton(onClick = { hostToDelete = null }, style = HyperButtonStyle.TONAL) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
+                    onClick = {
+                        viewModel.removeKnownHost(entry.host, entry.port)
+                        hostToDelete = null
+                    },
+                    style = HyperButtonStyle.FILLED,
+                    accentColor = IdeColors.Error
+                ) {
+                    Text(str.delete, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
     // PIN Dialog morphing from Configure PIN button (never pre-fills old PIN)
     run {
-        var currentPinDraft by remember(showPinDialog) { mutableStateOf("") }
-        var newPinDraft by remember(showPinDialog) { mutableStateOf("") }
-        var pinError by remember(showPinDialog) { mutableStateOf<String?>(null) }
+        var currentPinDraft by remember { mutableStateOf("") }
+        var newPinDraft by remember { mutableStateOf("") }
+        var pinError by remember { mutableStateOf<String?>(null) }
+        var isPinBusy by remember { mutableStateOf(false) }
+        LaunchedEffect(showPinDialog) {
+            if (showPinDialog) {
+                currentPinDraft = ""
+                newPinDraft = ""
+                pinError = null
+                isPinBusy = false
+            }
+        }
         HyperMorphDialog(
             visible = showPinDialog,
             anchor = pinAnchor,
-            onDismissRequest = { showPinDialog = false },
+            onDismissRequest = { if (!isPinBusy) showPinDialog = false },
             screenProtection = secureDialogs
         ) {
             Text(
@@ -718,6 +804,7 @@ fun SettingsScreen(
             if (s.hasPin) {
                 OutlinedTextField(
                     value = currentPinDraft,
+                    enabled = !isPinBusy,
                     onValueChange = {
                         currentPinDraft = it.filter { c -> c.isDigit() }.take(8)
                         pinError = null
@@ -725,13 +812,14 @@ fun SettingsScreen(
                     label = { Text(if (isRu) "Текущий PIN-код" else "Current PIN") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(8.dp))
             }
             OutlinedTextField(
                 value = newPinDraft,
+                enabled = !isPinBusy,
                 onValueChange = {
                     newPinDraft = it.filter { c -> c.isDigit() }.take(8)
                     pinError = null
@@ -746,7 +834,7 @@ fun SettingsScreen(
                 },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth()
             )
             pinError?.let { err ->
@@ -757,8 +845,9 @@ fun SettingsScreen(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                 if (s.hasPin) {
                     HyperButton(
-                        enabled = currentPinDraft.length >= 4,
+                        enabled = !isPinBusy && currentPinDraft.length >= 4,
                         onClick = {
+                            if (isPinBusy) return@HyperButton
                             if (s.lockEnabled && !biometricsAvailable) {
                                 pinError = if (isRu) {
                                     "Нельзя удалить PIN без настроенной биометрии при активной блокировке"
@@ -767,46 +856,59 @@ fun SettingsScreen(
                                 }
                                 return@HyperButton
                             }
+                            isPinBusy = true
                             val curChars = currentPinDraft.toCharArray()
+                            scope.launch {
+                                val res = try {
+                                    viewModel.updatePinSecure(
+                                        currentPin = curChars,
+                                        newPin = CharArray(0)
+                                    )
+                                } finally {
+                                    curChars.fill('\u0000')
+                                    isPinBusy = false
+                                }
+                                res.onSuccess {
+                                    showPinDialog = false
+                                }.onFailure { err ->
+                                    pinError = err.localizedMessage
+                                }
+                            }
+                        },
+                        style = HyperButtonStyle.OUTLINED
+                    ) { Text(if (isRu) "Удалить PIN" else "Remove PIN", fontSize = 12.sp, color = IdeColors.Error) }
+                }
+                HyperButton(
+                    enabled = !isPinBusy,
+                    onClick = { showPinDialog = false },
+                    style = HyperButtonStyle.TONAL
+                ) {
+                    Text(str.cancel, fontSize = 12.sp)
+                }
+                HyperButton(
+                    enabled = !isPinBusy && newPinDraft.length in 6..8 && (!s.hasPin || currentPinDraft.length >= 4),
+                    onClick = {
+                        if (isPinBusy) return@HyperButton
+                        isPinBusy = true
+                        val curChars = if (s.hasPin) currentPinDraft.toCharArray() else null
+                        val newChars = newPinDraft.toCharArray()
+                        scope.launch {
                             val res = try {
                                 viewModel.updatePinSecure(
                                     currentPin = curChars,
-                                    newPin = CharArray(0)
+                                    newPin = newChars,
+                                    enableLock = true
                                 )
                             } finally {
-                                curChars.fill('\u0000')
+                                curChars?.fill('\u0000')
+                                newChars.fill('\u0000')
+                                isPinBusy = false
                             }
                             res.onSuccess {
                                 showPinDialog = false
                             }.onFailure { err ->
                                 pinError = err.localizedMessage
                             }
-                        },
-                        style = HyperButtonStyle.OUTLINED
-                    ) { Text(if (isRu) "Удалить PIN" else "Remove PIN", fontSize = 12.sp, color = IdeColors.Error) }
-                }
-                HyperButton(onClick = { showPinDialog = false }, style = HyperButtonStyle.TONAL) {
-                    Text(str.cancel, fontSize = 12.sp)
-                }
-                HyperButton(
-                    enabled = newPinDraft.length in 6..8 && (!s.hasPin || currentPinDraft.length >= 4),
-                    onClick = {
-                        val curChars = if (s.hasPin) currentPinDraft.toCharArray() else null
-                        val newChars = newPinDraft.toCharArray()
-                        val res = try {
-                            viewModel.updatePinSecure(
-                                currentPin = curChars,
-                                newPin = newChars,
-                                enableLock = true
-                            )
-                        } finally {
-                            curChars?.fill('\u0000')
-                            newChars.fill('\u0000')
-                        }
-                        res.onSuccess {
-                            showPinDialog = false
-                        }.onFailure { err ->
-                            pinError = err.localizedMessage
                         }
                     },
                     style = HyperButtonStyle.FILLED
@@ -817,11 +919,19 @@ fun SettingsScreen(
 
     // Confirm Current PIN Dialog before disabling App Lock
     run {
-        var currentPinDraft by remember(showDisableLockDialog) { mutableStateOf("") }
-        var disableError by remember(showDisableLockDialog) { mutableStateOf<String?>(null) }
+        var currentPinDraft by remember { mutableStateOf("") }
+        var disableError by remember { mutableStateOf<String?>(null) }
+        var isDisableBusy by remember { mutableStateOf(false) }
+        LaunchedEffect(showDisableLockDialog) {
+            if (showDisableLockDialog) {
+                currentPinDraft = ""
+                disableError = null
+                isDisableBusy = false
+            }
+        }
         HyperMorphDialog(
             visible = showDisableLockDialog,
-            onDismissRequest = { showDisableLockDialog = false },
+            onDismissRequest = { if (!isDisableBusy) showDisableLockDialog = false },
             screenProtection = secureDialogs
         ) {
             Text(
@@ -840,6 +950,7 @@ fun SettingsScreen(
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = currentPinDraft,
+                enabled = !isDisableBusy,
                 onValueChange = {
                     currentPinDraft = it.filter { c -> c.isDigit() }.take(8)
                     disableError = null
@@ -847,7 +958,7 @@ fun SettingsScreen(
                 label = { Text(if (isRu) "Текущий PIN-код" else "Current PIN") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth()
             )
             disableError?.let { err ->
@@ -856,22 +967,31 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(14.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                HyperButton(onClick = { showDisableLockDialog = false }, style = HyperButtonStyle.TONAL) {
+                HyperButton(
+                    enabled = !isDisableBusy,
+                    onClick = { showDisableLockDialog = false },
+                    style = HyperButtonStyle.TONAL
+                ) {
                     Text(str.cancel, fontSize = 12.sp)
                 }
                 HyperButton(
-                    enabled = currentPinDraft.length >= 4,
+                    enabled = !isDisableBusy && currentPinDraft.length >= 4,
                     onClick = {
+                        if (isDisableBusy) return@HyperButton
+                        isDisableBusy = true
                         val curChars = currentPinDraft.toCharArray()
-                        val res = try {
-                            viewModel.toggleAppLock(enabled = false, currentPin = curChars)
-                        } finally {
-                            curChars.fill('\u0000')
-                        }
-                        res.onSuccess {
-                            showDisableLockDialog = false
-                        }.onFailure { err ->
-                            disableError = err.localizedMessage
+                        scope.launch {
+                            val res = try {
+                                viewModel.toggleAppLock(enabled = false, currentPin = curChars)
+                            } finally {
+                                curChars.fill('\u0000')
+                                isDisableBusy = false
+                            }
+                            res.onSuccess {
+                                showDisableLockDialog = false
+                            }.onFailure { err ->
+                                disableError = err.localizedMessage
+                            }
                         }
                     },
                     style = HyperButtonStyle.FILLED
@@ -882,7 +1002,19 @@ fun SettingsScreen(
 
     // Export Backup Dialog morphing from Export button
     run {
-        var masterPass by remember(showExportBackupDialog) { mutableStateOf("") }
+        var masterPass by remember { mutableStateOf("") }
+        var confirmPass by remember { mutableStateOf("") }
+        var showMasterPass by remember { mutableStateOf(false) }
+        var showConfirmPass by remember { mutableStateOf(false) }
+        LaunchedEffect(showExportBackupDialog) {
+            if (showExportBackupDialog) {
+                masterPass = ""
+                confirmPass = ""
+                showMasterPass = false
+                showConfirmPass = false
+            }
+        }
+        val passwordsMismatch = confirmPass.isNotEmpty() && masterPass != confirmPass
         HyperMorphDialog(
             visible = showExportBackupDialog,
             anchor = exportBackupAnchor,
@@ -903,7 +1035,52 @@ fun SettingsScreen(
                     )
                 },
                 singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                visualTransformation = if (showMasterPass) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Next
+                ),
+                trailingIcon = {
+                    IconButton(onClick = { showMasterPass = !showMasterPass }) {
+                        Icon(
+                            imageVector = if (showMasterPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showMasterPass) (if (isRu) "Скрыть" else "Hide") else (if (isRu) "Показать" else "Show")
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = confirmPass,
+                onValueChange = { confirmPass = it },
+                label = { Text(if (isRu) "Подтвердите пароль" else "Confirm password") },
+                isError = passwordsMismatch,
+                supportingText = if (passwordsMismatch) {
+                    {
+                        Text(
+                            if (isRu) "Пароли не совпадают" else "Passwords do not match",
+                            color = IdeColors.Error,
+                            fontSize = 11.sp
+                        )
+                    }
+                } else null,
+                singleLine = true,
+                visualTransformation = if (showConfirmPass) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Done
+                ),
+                trailingIcon = {
+                    IconButton(onClick = { showConfirmPass = !showConfirmPass }) {
+                        Icon(
+                            imageVector = if (showConfirmPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showConfirmPass) (if (isRu) "Скрыть" else "Hide") else (if (isRu) "Показать" else "Show")
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(14.dp))
@@ -912,7 +1089,7 @@ fun SettingsScreen(
                     Text(str.cancel, fontSize = 12.sp)
                 }
                 HyperButton(
-                    enabled = masterPass.length >= 8,
+                    enabled = masterPass.length >= 8 && masterPass == confirmPass,
                     onClick = {
                         viewModel.exportEncryptedBackup(masterPass)
                         showExportBackupDialog = false
@@ -925,6 +1102,7 @@ fun SettingsScreen(
 
     pendingImportBackupUri?.let { uri ->
         var masterPass by remember(uri) { mutableStateOf("") }
+        var showImportPass by remember(uri) { mutableStateOf(false) }
         HyperMorphDialog(
             visible = true,
             onDismissRequest = { pendingImportBackupUri = null },
@@ -937,7 +1115,20 @@ fun SettingsScreen(
                 onValueChange = { masterPass = it },
                 label = { Text(if (isRu) "Введите мастер-пароль" else "Enter master password") },
                 singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                visualTransformation = if (showImportPass) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Done
+                ),
+                trailingIcon = {
+                    IconButton(onClick = { showImportPass = !showImportPass }) {
+                        Icon(
+                            imageVector = if (showImportPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showImportPass) (if (isRu) "Скрыть" else "Hide") else (if (isRu) "Показать" else "Show")
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(14.dp))
@@ -987,16 +1178,25 @@ private fun SwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(title, color = IdeColors.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Text(subtitle, color = IdeColors.OnSurfaceMuted, fontSize = 11.sp)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }

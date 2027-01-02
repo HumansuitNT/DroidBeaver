@@ -12,6 +12,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.cert.CertPathValidatorException
+import java.sql.SQLTimeoutException
 import java.util.Locale
 import javax.net.ssl.SSLException
 
@@ -23,36 +24,52 @@ data class NetworkSnapshot(
     val hasVpn: Boolean,
     val hasInternetCapability: Boolean,
     val isValidated: Boolean,
-    val isCaptivePortal: Boolean
+    val isCaptivePortal: Boolean,
+    val hasUsbOrBluetooth: Boolean = false
 ) {
     val isCompletelyOffline: Boolean
-        get() = !hasActiveNetwork || (airplaneModeOn && !hasWifiOrEthernet && !hasVpn)
+        get() = !hasActiveNetwork || (airplaneModeOn && !hasWifiOrEthernet && !hasVpn && !hasUsbOrBluetooth)
 
     val hasAnyTransport: Boolean
-        get() = hasWifiOrEthernet || hasCellular || hasVpn
+        get() = hasWifiOrEthernet || hasCellular || hasVpn || hasUsbOrBluetooth
 }
 
 object NetworkDiagnostics {
+
+    private val SINGLE_LABEL_HOST_REGEX = Regex("^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$")
+    private val IPV4_MAPPED_HEX_REGEX = Regex("""^(?:0*:)*ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$""")
+    private val IPV4_MAPPED_DOTTED_REGEX = Regex("""^(?:0*:)*ffff:(\d{1,3}(?:\.\d{1,3}){3})$""")
+    private val PRIVATE_HOST_SUFFIXES = listOf(
+        ".local",
+        ".lan",
+        ".home",
+        ".internal",
+        ".corp",
+        ".home.arpa",
+        ".ts.net"
+    )
 
     fun readSnapshot(context: Context): NetworkSnapshot {
         val airplaneModeOn = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
         }.getOrDefault(false)
 
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return NetworkSnapshot(
-                airplaneModeOn = airplaneModeOn,
-                hasActiveNetwork = false,
-                hasWifiOrEthernet = false,
-                hasCellular = false,
-                hasVpn = false,
-                hasInternetCapability = false,
-                isValidated = false,
-                isCaptivePortal = false
-            )
+        val cm = runCatching {
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        }.getOrNull() ?: return NetworkSnapshot(
+            airplaneModeOn = airplaneModeOn,
+            hasActiveNetwork = false,
+            hasWifiOrEthernet = false,
+            hasCellular = false,
+            hasVpn = false,
+            hasInternetCapability = false,
+            isValidated = false,
+            isCaptivePortal = false,
+            hasUsbOrBluetooth = false
+        )
 
-        val activeNetwork = cm.activeNetwork
-        val caps = activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val activeNetwork = runCatching { cm.activeNetwork }.getOrNull()
+        val caps = activeNetwork?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
         if (caps == null) {
             return NetworkSnapshot(
                 airplaneModeOn = airplaneModeOn,
@@ -62,7 +79,8 @@ object NetworkDiagnostics {
                 hasVpn = false,
                 hasInternetCapability = false,
                 isValidated = false,
-                isCaptivePortal = false
+                isCaptivePortal = false,
+                hasUsbOrBluetooth = false
             )
         }
 
@@ -70,6 +88,8 @@ object NetworkDiagnostics {
         val hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
         val hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
         val hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        val hasUsb = caps.hasTransport(NetworkCapabilities.TRANSPORT_USB)
+        val hasBluetooth = caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)
 
         return NetworkSnapshot(
             airplaneModeOn = airplaneModeOn,
@@ -79,39 +99,73 @@ object NetworkDiagnostics {
             hasVpn = hasVpn,
             hasInternetCapability = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
             isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-            isCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            isCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+            hasUsbOrBluetooth = hasUsb || hasBluetooth
         )
+    }
+
+    private fun parseIpv4Octets(clean: String): IntArray? {
+        val parts = clean.split('.')
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all(Char::isDigit)) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            octets[i] = value
+        }
+        return octets
+    }
+
+    private fun isPrivateOrLoopbackIpv4(octets: IntArray): Boolean {
+        val a = octets[0]
+        val b = octets[1]
+        return a == 127 ||
+            a == 10 ||
+            (a == 192 && b == 168) ||
+            (a == 172 && b in 16..31) ||
+            (a == 169 && b == 254) ||
+            (a == 100 && b in 64..127)
     }
 
     internal fun isLoopbackOrEmulatorHost(host: String): Boolean {
         val clean = host.trim().trim('[', ']').lowercase(Locale.ROOT)
-        return clean == "localhost" ||
-            clean == "127.0.0.1" ||
-            clean.startsWith("127.") ||
-            clean == "::1" ||
-            clean == "0:0:0:0:0:0:0:1" ||
-            clean == "10.0.2.2"
+        if (clean == "localhost" || clean == "::1" || clean == "0:0:0:0:0:0:0:1") return true
+        val octets = parseIpv4Octets(clean) ?: return false
+        return octets[0] == 127 ||
+            (octets[0] == 10 && octets[1] == 0 && octets[2] == 2 && octets[3] == 2)
     }
 
     internal fun isPrivateLanHost(host: String): Boolean {
         val clean = host.trim().trim('[', ']').lowercase(Locale.ROOT)
+        if (clean.isEmpty()) return false
         if (isLoopbackOrEmulatorHost(clean)) return true
-        if (clean.endsWith(".local") || clean.endsWith(".lan") || clean.endsWith(".home")) return true
-        if (clean.contains(':') && (clean.startsWith("fe80:") || clean.startsWith("fc") || clean.startsWith("fd"))) {
-            return true
+        if (PRIVATE_HOST_SUFFIXES.any { clean.endsWith(it) }) return true
+        if (clean.contains(':')) {
+            val mappedDotted = IPV4_MAPPED_DOTTED_REGEX.matchEntire(clean)
+            if (mappedDotted != null) {
+                val octets = parseIpv4Octets(mappedDotted.groupValues[1]) ?: return false
+                return isPrivateOrLoopbackIpv4(octets)
+            }
+            val mappedHex = IPV4_MAPPED_HEX_REGEX.matchEntire(clean)
+            if (mappedHex != null) {
+                val hi = mappedHex.groupValues[1].toIntOrNull(16) ?: return false
+                val lo = mappedHex.groupValues[2].toIntOrNull(16) ?: return false
+                val octets = intArrayOf(hi ushr 8, hi and 0xFF, lo ushr 8, lo and 0xFF)
+                return isPrivateOrLoopbackIpv4(octets)
+            }
+            val firstGroup = clean.substringBefore(':').toIntOrNull(16)
+            if (firstGroup != null && (firstGroup in 0xFE80..0xFEBF || firstGroup in 0xFC00..0xFDFF)) {
+                return true
+            }
+            return false
         }
-        val parts = clean.split('.')
-        if (parts.size == 4 && parts.all { it.isNotEmpty() && it.length <= 3 && it.all(Char::isDigit) }) {
-            val octets = parts.map { it.toIntOrNull() ?: return false }
-            if (octets.any { it !in 0..255 }) return false
-            val a = octets[0]
-            val b = octets[1]
-            return a == 10 ||
-                (a == 192 && b == 168) ||
-                (a == 172 && b in 16..31) ||
-                (a == 169 && b == 254)
+        val octets = parseIpv4Octets(clean)
+        if (octets != null) {
+            return isPrivateOrLoopbackIpv4(octets)
         }
-        return false
+        return !clean.contains('.') && SINGLE_LABEL_HOST_REGEX.matches(clean)
     }
 
     /**
@@ -127,7 +181,7 @@ object NetworkDiagnostics {
         if (host.isNotBlank() && isLoopbackOrEmulatorHost(host) && !requireInternet) {
             return null
         }
-        if (snapshot.airplaneModeOn && !snapshot.hasWifiOrEthernet && !snapshot.hasVpn) {
+        if (snapshot.airplaneModeOn && !snapshot.hasWifiOrEthernet && !snapshot.hasVpn && !snapshot.hasUsbOrBluetooth) {
             return if (isRu) {
                 "Включён режим полёта. Отключите его или подключитесь к Wi-Fi."
             } else {
@@ -141,7 +195,7 @@ object NetworkDiagnostics {
                 "No internet connection. Check Wi-Fi or mobile data."
             }
         }
-        if (snapshot.isCaptivePortal) {
+        if (snapshot.isCaptivePortal && (requireInternet || !snapshot.hasVpn)) {
             return if (isRu) {
                 "Сеть требует авторизации (captive portal). Откройте браузер и войдите в сеть."
             } else {
@@ -149,7 +203,7 @@ object NetworkDiagnostics {
             }
         }
         val isLan = host.isNotBlank() && isPrivateLanHost(host)
-        if ((requireInternet || !isLan) && !snapshot.hasInternetCapability) {
+        if ((requireInternet || (!isLan && !snapshot.hasVpn)) && !snapshot.hasInternetCapability) {
             return if (isRu) {
                 "Подключение к сети есть, но доступ в интернет отсутствует."
             } else {
@@ -182,13 +236,13 @@ object NetworkDiagnostics {
 
     fun statusChipMessage(snapshot: NetworkSnapshot, isRu: Boolean): String? {
         return when {
-            snapshot.airplaneModeOn && !snapshot.hasWifiOrEthernet && !snapshot.hasVpn ->
+            snapshot.airplaneModeOn && !snapshot.hasWifiOrEthernet && !snapshot.hasVpn && !snapshot.hasUsbOrBluetooth ->
                 if (isRu) "Режим полёта — удалённые БД недоступны" else "Airplane mode — remote DBs unavailable"
             !snapshot.hasActiveNetwork ->
                 if (isRu) "Нет интернета — доступны только локальные SQLite" else "No internet — only local SQLite available"
             snapshot.isCaptivePortal ->
                 if (isRu) "Сеть требует входа (captive portal)" else "Network requires sign-in (captive portal)"
-            !snapshot.hasInternetCapability ->
+            !snapshot.hasInternetCapability && !snapshot.hasVpn ->
                 if (isRu) "Нет доступа в интернет в текущей сети" else "No internet access on current network"
             else -> null
         }
@@ -224,10 +278,15 @@ object NetworkDiagnostics {
     fun isLikelyNetworkError(error: Throwable?): Boolean {
         if (error == null) return false
         val chain = generateSequence(error) { it.cause }.take(8).toList()
-        if (chain.any { it is SecurityException || it is IllegalArgumentException }) return false
+        if (chain.any { it is SecurityException || it is IllegalArgumentException || it is SQLTimeoutException }) {
+            return false
+        }
         val combinedMsg = chain
             .mapNotNull { it.message?.lowercase(Locale.ROOT) }
             .joinToString(" | ")
+        if (combinedMsg.contains("statement timeout") || combinedMsg.contains("canceling statement")) {
+            return false
+        }
         return chain.any {
             it is UnknownHostException ||
                 it::class.java.simpleName.equals("GaiException", ignoreCase = true) ||
@@ -241,6 +300,7 @@ object NetworkDiagnostics {
             combinedMsg.contains("unknown host") ||
             combinedMsg.contains("no address associated") ||
             combinedMsg.contains("eai_nodata") ||
+            combinedMsg.contains("eai_again") ||
             combinedMsg.contains("network is unreachable") ||
             combinedMsg.contains("enetunreach") ||
             combinedMsg.contains("ehostunreach") ||
@@ -310,6 +370,21 @@ object NetworkDiagnostics {
             .mapNotNull { it.message?.lowercase(Locale.ROOT) }
             .joinToString(" | ")
 
+        // Never misclassify SQL query / statement / read timeouts as "no internet"
+        val isQueryTimeout = chain.any { it is SQLTimeoutException } ||
+            combinedMsg.contains("statement timeout") ||
+            combinedMsg.contains("canceling statement") ||
+            combinedMsg.contains("query timeout") ||
+            combinedMsg.contains("query timed out") ||
+            combinedMsg.contains("read timed out")
+        if (isQueryTimeout) {
+            return if (isRu) {
+                "Превышено время выполнения запроса к «$endpoint» (timeout). Увеличьте лимит ожидания запросов в настройках или упростите запрос."
+            } else {
+                "Query to '$endpoint' timed out. Increase the query timeout in Settings or simplify the query."
+            }
+        }
+
         // If the device is clearly offline / in airplane mode, prioritize that clear explanation
         val preIssue = checkPreConnectIssue(
             snapshot = snapshot,
@@ -324,7 +399,8 @@ object NetworkDiagnostics {
         } || combinedMsg.contains("unable to resolve host") ||
             combinedMsg.contains("unknown host") ||
             combinedMsg.contains("no address associated") ||
-            combinedMsg.contains("eai_nodata")
+            combinedMsg.contains("eai_nodata") ||
+            combinedMsg.contains("eai_again")
 
         if (hasDnsError) {
             if (preIssue != null) return preIssue
@@ -395,11 +471,18 @@ object NetworkDiagnostics {
         val hasSslError = chain.any { it is SSLException || it is CertPathValidatorException }
         if (hasSslError) {
             if (preIssue != null) return preIssue
-            return if (isRu) {
+            val sslDetail = chain
+                .firstOrNull { it is SSLException || it is CertPathValidatorException }
+                ?.localizedMessage
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { PinSecurityHelper.redactSecrets(it) }
+            val base = if (isRu) {
                 "Ошибка защищённого соединения (TLS/SSL) с «$endpoint». Проверьте сертификат и режим TLS."
             } else {
                 "TLS/SSL error connecting to '$endpoint'. Check the server certificate and TLS mode."
             }
+            return if (sslDetail != null) "$base\n$sslDetail" else base
         }
 
         val hasSocketDrop = chain.any { it is SocketException } ||
@@ -425,17 +508,17 @@ object NetworkDiagnostics {
     }
 
     private fun formatFallbackError(error: Throwable?, isRu: Boolean): String {
-        if (error == null) return if (isRu) "Ошибка подключения" else "Connection error"
-        return PinSecurityHelper.redactSecrets(
-            buildString {
-                append(error::class.java.simpleName)
-                val msg = error.localizedMessage
-                val causeMsg = error.cause?.localizedMessage
-                if (!msg.isNullOrBlank()) append(": ").append(msg)
-                if (!causeMsg.isNullOrBlank() && causeMsg != msg) {
-                    append(if (isRu) "\nПричина: " else "\nCause: ").append(causeMsg)
-                }
-            }
-        )
+        val fallback = if (isRu) "Ошибка подключения" else "Connection error"
+        if (error == null) return fallback
+        val msg = error.localizedMessage?.trim()?.takeIf { it.isNotEmpty() }
+        val causeMsg = error.cause?.localizedMessage?.trim()?.takeIf { it.isNotEmpty() && it != msg }
+        val raw = when {
+            msg != null && causeMsg != null ->
+                if (isRu) "$msg\nПричина: $causeMsg" else "$msg\nCause: $causeMsg"
+            msg != null -> msg
+            causeMsg != null -> causeMsg
+            else -> fallback
+        }
+        return PinSecurityHelper.redactSecrets(raw)
     }
 }

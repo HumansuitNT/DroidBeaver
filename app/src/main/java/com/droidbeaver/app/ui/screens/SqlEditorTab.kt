@@ -14,6 +14,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -67,6 +68,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -77,6 +80,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -111,13 +115,17 @@ import com.droidbeaver.app.ui.components.LiquidFlowSearchButton
 import com.droidbeaver.app.ui.components.LiquidGlassChip
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
 import com.droidbeaver.app.ui.components.LocalLiquidFlowController
+import com.droidbeaver.app.ui.components.LocalScreenProtection
+import com.droidbeaver.app.ui.components.SecureDialogWindow
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
+import com.droidbeaver.app.ui.components.secureDialogProperties
 import com.droidbeaver.app.ui.theme.IdeColors
 import com.droidbeaver.app.ui.theme.LocalIdePalette
 import java.util.Locale
+import kotlin.math.abs
 
 private val QUICK_SNIPPETS = listOf(
     "SELECT ", "FROM ", "WHERE ", "JOIN ", "ORDER BY ", "GROUP BY ", "LIMIT 50", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "*", ";"
@@ -133,8 +141,9 @@ fun SqlEditorTab(
     val palette = LocalIdePalette.current
     val isRu = state.settings.language == AppLanguage.RU
     val dbType = state.activeConnection?.type ?: DatabaseType.MYSQL
+    val dialect = state.activeConnection?.type
     val sensitiveClipboard = state.settings.screenProtection || state.settings.lockEnabled
-    val sqlVisualTransformation = remember(palette) { SqlHighlighter.visualTransformation(palette) }
+    val sqlVisualTransformation = remember(palette, dialect) { SqlHighlighter.visualTransformation(palette, dialect) }
 
     val sqlTab = state.activeSqlTab
     if (sqlTab == null) {
@@ -152,6 +161,8 @@ fun SqlEditorTab(
     }
 
     var tfv by remember(sqlTab.id) { mutableStateOf(TextFieldValue(sqlTab.sqlText)) }
+    var lastDispatchedText by remember(sqlTab.id) { mutableStateOf(sqlTab.sqlText) }
+    val editorFocusRequester = remember(sqlTab.id) { FocusRequester() }
     var editorExpanded by remember(sqlTab.id) { mutableStateOf(false) }
     var resultFullscreen by remember(sqlTab.id) { mutableStateOf(false) }
     val animatedEditorHeight by animateDpAsState(
@@ -167,9 +178,12 @@ fun SqlEditorTab(
         label = "sqlEditorHeight"
     )
 
-    LaunchedEffect(sqlTab.sqlText) {
-        if (tfv.text != sqlTab.sqlText) {
-            tfv = TextFieldValue(sqlTab.sqlText, selection = TextRange(sqlTab.sqlText.length))
+    LaunchedEffect(sqlTab.id, sqlTab.sqlText) {
+        if (sqlTab.sqlText != lastDispatchedText) {
+            lastDispatchedText = sqlTab.sqlText
+            if (tfv.text != sqlTab.sqlText) {
+                tfv = TextFieldValue(sqlTab.sqlText, selection = TextRange(sqlTab.sqlText.length))
+            }
         }
     }
 
@@ -229,13 +243,17 @@ fun SqlEditorTab(
 
     val context = LocalContext.current
     fun copyWithBanner(label: String, text: String, banner: String = str.copiedToClipboard) {
-        com.droidbeaver.app.ui.copyToClipboard(
+        val copied = com.droidbeaver.app.ui.copyToClipboard(
             context = context,
             label = label,
             text = text,
             sensitive = sensitiveClipboard
         )
-        viewModel.showBanner(banner)
+        viewModel.showBanner(
+            if (copied) banner
+            else if (isRu) "Слишком большой объём для буфера — используйте Экспорт"
+            else "Too large for clipboard — use Export"
+        )
     }
 
     val saveScriptAnchor = rememberHyperAnchor()
@@ -251,12 +269,12 @@ fun SqlEditorTab(
     }
 
     val tableNames = remember(state.tables) { state.tables.map { it.name } }
-    val cursorStart = tfv.selection.start.coerceIn(0, tfv.text.length)
+    val cursorStart = tfv.selection.min.coerceIn(0, tfv.text.length)
     val textBeforeCursor = remember(tfv.text, cursorStart) {
         tfv.text.substring(0, cursorStart)
     }
-    val suggestions = remember(textBeforeCursor, tableNames, state.allKnownColumns) {
-        SqlHighlighter.suggestCompletions(textBeforeCursor, tableNames, state.allKnownColumns)
+    val suggestions = remember(textBeforeCursor, tableNames, state.allKnownColumns, dialect) {
+        SqlHighlighter.suggestCompletions(textBeforeCursor, tableNames, state.allKnownColumns, dialect = dialect)
     }
 
     fun triggerRun(query: String) {
@@ -311,7 +329,7 @@ fun SqlEditorTab(
                         onClick = {
                             val stmt = viewModel.findStatementAtCursor(
                                 tfv.text,
-                                tfv.selection.start,
+                                tfv.selection.min,
                                 dialect = state.activeConnection?.type
                             )
                             if (!stmt.isNullOrBlank()) triggerRun(stmt)
@@ -351,6 +369,7 @@ fun SqlEditorTab(
                 cancelLabel = str.cancel,
                 onConfirm = {
                     tfv = TextFieldValue("")
+                    lastDispatchedText = ""
                     viewModel.updateSqlText("")
                 },
                 enabled = tfv.text.isNotBlank(),
@@ -488,8 +507,8 @@ fun SqlEditorTab(
                         modifier = Modifier
                             .hyperTactile(pressedScale = 0.92f, maxTiltDeg = 7f)
                             .clickable {
-                                val start = tfv.selection.start.coerceIn(0, tfv.text.length)
-                                val end = tfv.selection.end.coerceIn(start, tfv.text.length)
+                                val start = tfv.selection.min.coerceIn(0, tfv.text.length)
+                                val end = tfv.selection.max.coerceIn(start, tfv.text.length)
                                 val prefix = tfv.text.substring(0, start)
                                 val suffix = tfv.text.substring(end)
                                 val token = SqlHighlighter.extractTrailingToken(prefix)
@@ -497,6 +516,7 @@ fun SqlEditorTab(
                                 val newBefore = prefix.dropLast(token.length) + insertText
                                 val updated = newBefore + suffix
                                 tfv = TextFieldValue(updated, TextRange(newBefore.length))
+                                lastDispatchedText = updated
                                 viewModel.updateSqlText(updated)
                             }
                     ) {
@@ -544,6 +564,7 @@ fun SqlEditorTab(
                                 val newBefore = before + inserted
                                 val updated = newBefore + after
                                 tfv = TextFieldValue(updated, TextRange(newBefore.length))
+                                lastDispatchedText = updated
                                 viewModel.updateSqlText(updated)
                             }
                     ) {
@@ -562,12 +583,17 @@ fun SqlEditorTab(
 
         // SQL Code Editor pane with smooth spring height animation
         if (animatedEditorHeight > 1.dp) {
+            val editorMinHeight = (animatedEditorHeight - 24.dp).coerceAtLeast(0.dp)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(animatedEditorHeight)
                     .background(IdeColors.EditorBg)
                     .border(0.5.dp, IdeColors.Border)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { editorFocusRequester.requestFocus() }
                     .verticalScroll(rememberScrollState())
                     .padding(12.dp)
             ) {
@@ -583,7 +609,10 @@ fun SqlEditorTab(
                     value = tfv,
                     onValueChange = {
                         tfv = it
-                        if (it.text != sqlTab.sqlText) viewModel.updateSqlText(it.text)
+                        if (it.text != lastDispatchedText) {
+                            lastDispatchedText = it.text
+                            viewModel.updateSqlText(it.text)
+                        }
                     },
                     textStyle = TextStyle(
                         color = IdeColors.OnSurface,
@@ -593,7 +622,10 @@ fun SqlEditorTab(
                     ),
                     cursorBrush = SolidColor(IdeColors.Primary),
                     visualTransformation = sqlVisualTransformation,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = editorMinHeight)
+                        .focusRequester(editorFocusRequester)
                 )
             }
         }
@@ -846,7 +878,24 @@ fun SqlEditorTab(
                     }
 
                     val activeCopyIndices: List<Int>? = when {
+                        viewMode == SqlResultViewMode.TEXT && selectedTextLineNumbers.isNotEmpty() -> {
+                            allTextLines
+                                .asSequence()
+                                .filter { it.lineNumber in selectedTextLineNumbers }
+                                .map { it.sourceRowIndex }
+                                .distinct()
+                                .sorted()
+                                .toList()
+                        }
                         selectedOriginalRowIndices.isNotEmpty() -> selectedOriginalRowIndices.toList()
+                        viewMode == SqlResultViewMode.TEXT && resultSearch.isNotBlank() -> {
+                            filteredTextLines
+                                .asSequence()
+                                .map { it.sourceRowIndex }
+                                .distinct()
+                                .sorted()
+                                .toList()
+                        }
                         resultSearch.isNotBlank() -> filteredIndexedRows.map { it.index }
                         else -> null
                     }
@@ -924,7 +973,7 @@ fun SqlEditorTab(
                                 modifier = Modifier.border(0.5.dp, IdeColors.Warning.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
                             ) {
                                 Text(
-                                    text = if (isRu) "≤${result.rows.size}" else "≤${result.rows.size}",
+                                    text = "≤${result.rows.size}",
                                     color = IdeColors.Warning,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -942,12 +991,14 @@ fun SqlEditorTab(
                             )
                             val copyFormatEntries = remember(
                                 str,
+                                isRu,
                                 result,
                                 viewMode,
                                 selectedOriginalRowIndices,
                                 selectedTextLineNumbers,
                                 allTextLines,
                                 filteredTextLines,
+                                filteredIndexedRows,
                                 resultSearch,
                                 dbType,
                                 state.settings.nullDisplayText
@@ -1170,6 +1221,7 @@ fun SqlEditorTab(
                                 }
                                 DatabaseDataGrid(
                                     result = filteredResult,
+                                    gridKey = "${sqlTab.id}_res_${sqlTab.selectedResultIndex}_${sqlTab.resultRunCounter}",
                                     editable = false,
                                     multiSelectMode = multiSelectMode,
                                     selectedRowIndices = mappedSelected,
@@ -1591,6 +1643,7 @@ fun SqlEditorTab(
         sqlTab.activeResult?.let { res ->
             SqlChartDialog(
                 result = res,
+                screenProtection = sensitiveClipboard,
                 onDismiss = { showChartDialog = false }
             )
         }
@@ -1772,9 +1825,16 @@ fun SqlEditorTab(
     copyingColumn?.let { (colIdx, colName) ->
         val res = sqlTab.activeResult
         if (res != null) {
-            val targetIndices = if (selectedOriginalRowIndices.isNotEmpty()) selectedOriginalRowIndices.toList() else null
+            val filteredRows = remember(res, resultSearch) {
+                SqlResultFormatter.filterResultRows(res, resultSearch)
+            }
+            val targetIndices = when {
+                selectedOriginalRowIndices.isNotEmpty() -> selectedOriginalRowIndices.toList()
+                resultSearch.isNotBlank() -> filteredRows.map { it.index }
+                else -> null
+            }
             val rowCount = targetIndices?.size ?: res.rows.size
-            val preview = remember(res, colIdx, targetIndices) {
+            val preview = remember(res, colIdx, targetIndices, state.settings.nullDisplayText) {
                 val src = targetIndices?.sorted()?.mapNotNull { res.rows.getOrNull(it) } ?: res.rows
                 src.take(4).joinToString("\n") { it.getOrNull(colIdx) ?: state.settings.nullDisplayText }
             }
@@ -1844,7 +1904,10 @@ fun SqlEditorTab(
 
     // Save Script Dialog morphing from Save Script icon
     run {
-        var title by remember(showSaveScriptDialog) { mutableStateOf("") }
+        var title by remember { mutableStateOf("") }
+        LaunchedEffect(showSaveScriptDialog) {
+            if (showSaveScriptDialog) title = ""
+        }
         HyperMorphDialog(
             visible = showSaveScriptDialog,
             anchor = saveScriptAnchor,
@@ -2025,15 +2088,17 @@ fun SqlEditorTab(
 @Composable
 private fun SqlChartDialog(
     result: QueryResult,
+    screenProtection: Boolean = LocalScreenProtection.current,
     onDismiss: () -> Unit
 ) {
     val palette = LocalIdePalette.current
+    val density = LocalDensity.current
     val str = L10n
     var isLineChart by remember { mutableStateOf(false) }
 
     val numericColIndices = remember(result) {
         result.columns.indices.filter { colIdx ->
-            result.rows.take(20).any { it.getOrNull(colIdx)?.toDoubleOrNull() != null }
+            result.rows.take(20).any { it.getOrNull(colIdx)?.toDoubleOrNull()?.isFinite() == true }
         }
     }
     var yColIndex by remember(result) { mutableIntStateOf(numericColIndices.lastOrNull() ?: 1) }
@@ -2041,23 +2106,39 @@ private fun SqlChartDialog(
 
     val points = remember(result, xColIndex, yColIndex) {
         result.rows.take(40).mapNotNull { row ->
-            val y = row.getOrNull(yColIndex)?.toDoubleOrNull() ?: return@mapNotNull null
+            val y = row.getOrNull(yColIndex)?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return@mapNotNull null
             val x = row.getOrNull(xColIndex) ?: ""
             x to y
         }
     }
 
-    val labelPaint = remember(palette.onSurfaceMuted) {
+    val labelTextSizePx = with(density) { 10.sp.toPx() }
+    val topPadPx = with(density) { 16.dp.toPx() }
+    val bottomPadPx = with(density) { 20.dp.toPx() }
+    val leftPadPx = with(density) { 46.dp.toPx() }
+    val axisStrokePx = with(density) { 1.dp.toPx() }
+    val lineStrokePx = with(density) { 2.dp.toPx() }
+    val pointRadiusPx = with(density) { 3.dp.toPx() }
+    val minBarWidthPx = with(density) { 2.dp.toPx() }
+    val textInsetPx = with(density) { 3.dp.toPx() }
+
+    val labelPaint = remember(palette.onSurfaceMuted, labelTextSizePx) {
         TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.onSurfaceMuted.toArgb()
-            textSize = 24f
+            textSize = labelTextSizePx
         }
     }
+    val linePath = remember { Path() }
+    val effectiveProtection = screenProtection || LocalScreenProtection.current
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = secureDialogProperties(screenProtection = effectiveProtection),
         containerColor = IdeColors.Surface,
-        title = { Text("${str.chart}: ${result.columns.getOrNull(yColIndex) ?: ""}", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        title = {
+            SecureDialogWindow(effectiveProtection)
+            Text("${str.chart}: ${result.columns.getOrNull(yColIndex) ?: ""}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2083,9 +2164,38 @@ private fun SqlChartDialog(
                 if (points.isEmpty()) {
                     Text(str.noNumericChartData, color = IdeColors.OnSurfaceMuted, fontSize = 13.sp)
                 } else {
-                    val maxVal = points.maxOf { it.second }.coerceAtLeast(1.0)
-                    val minVal = points.minOf { it.second }.coerceAtMost(0.0)
-                    val span = (maxVal - minVal).coerceAtLeast(1.0)
+                    val rawMin = points.minOf { it.second }
+                    val rawMax = points.maxOf { it.second }
+                    val includeZero = !isLineChart
+                    val minBase = if (includeZero) minOf(rawMin, 0.0) else rawMin
+                    val maxBase = if (includeZero) maxOf(rawMax, 0.0) else rawMax
+                    val rawSpan = maxBase - minBase
+                    val (minVal, maxVal) = if (rawSpan == 0.0 || !rawSpan.isFinite()) {
+                        val pad = if (minBase == 0.0) 1.0 else abs(minBase) * 0.2
+                        if (includeZero) {
+                            when {
+                                minBase > 0.0 -> 0.0 to (maxBase + pad)
+                                minBase < 0.0 -> (minBase - pad) to 0.0
+                                else -> 0.0 to 1.0
+                            }
+                        } else {
+                            (minBase - pad) to (maxBase + pad)
+                        }
+                    } else {
+                        minBase to maxBase
+                    }
+                    val span = (maxVal - minVal).takeIf { it > 0.0 && it.isFinite() } ?: 1.0
+                    val decimals = when {
+                        span < 0.01 -> 4
+                        span < 0.1 -> 3
+                        span < 10.0 -> 2
+                        span < 1000.0 -> 1
+                        else -> 0
+                    }
+                    val fmtMax = String.format(Locale.US, "%.${decimals}f", maxVal)
+                    val fmtMin = String.format(Locale.US, "%.${decimals}f", minVal)
+                    val hasZeroInside = minVal < 0.0 && maxVal > 0.0
+                    val fmtZero = String.format(Locale.US, "%.${decimals}f", 0.0)
 
                     Canvas(
                         modifier = Modifier
@@ -2094,29 +2204,63 @@ private fun SqlChartDialog(
                             .background(IdeColors.Background, RoundedCornerShape(8.dp))
                             .padding(12.dp)
                     ) {
-                        val w = size.width
-                        val h = size.height - 32f
-                        val stepX = w / points.size.coerceAtLeast(1)
+                        val plotLeft = leftPadPx.coerceAtMost(size.width * 0.35f)
+                        val plotWidth = (size.width - plotLeft).coerceAtLeast(1f)
+                        val plotTop = topPadPx
+                        val plotBottom = (size.height - bottomPadPx).coerceAtLeast(plotTop + 1f)
+                        val plotHeight = plotBottom - plotTop
 
-                        drawLine(palette.border, Offset(0f, h), Offset(w, h), strokeWidth = 2f)
+                        fun yFor(v: Double): Float {
+                            val ratio = ((v - minVal) / span).toFloat().coerceIn(0f, 1f)
+                            return plotBottom - ratio * plotHeight
+                        }
+
+                        val baselineY = yFor(0.0.coerceIn(minVal, maxVal))
+                        val stepX = plotWidth / points.size.coerceAtLeast(1)
+
+                        // Bottom frame line and zero baseline (for negative values)
+                        drawLine(
+                            palette.border.copy(alpha = 0.45f),
+                            Offset(plotLeft, plotBottom),
+                            Offset(size.width, plotBottom),
+                            strokeWidth = axisStrokePx
+                        )
+                        drawLine(
+                            palette.border,
+                            Offset(plotLeft, baselineY),
+                            Offset(size.width, baselineY),
+                            strokeWidth = axisStrokePx
+                        )
+                        drawLine(
+                            palette.border.copy(alpha = 0.45f),
+                            Offset(plotLeft, plotTop),
+                            Offset(plotLeft, plotBottom),
+                            strokeWidth = axisStrokePx
+                        )
 
                         if (isLineChart) {
-                            val path = Path()
+                            linePath.reset()
                             points.forEachIndexed { idx, (_, yVal) ->
-                                val cx = idx * stepX + stepX * 0.5f
-                                val cy = h - ((yVal - minVal) / span).toFloat() * (h - 20f)
-                                if (idx == 0) path.moveTo(cx, cy) else path.lineTo(cx, cy)
-                                drawCircle(palette.primary, radius = 6f, center = Offset(cx, cy))
+                                val cx = plotLeft + idx * stepX + stepX * 0.5f
+                                val cy = yFor(yVal)
+                                if (idx == 0) linePath.moveTo(cx, cy) else linePath.lineTo(cx, cy)
+                                drawCircle(
+                                    color = if (yVal < 0.0) palette.error else palette.primary,
+                                    radius = pointRadiusPx,
+                                    center = Offset(cx, cy)
+                                )
                             }
-                            drawPath(path, palette.primary, style = Stroke(width = 4f))
+                            drawPath(linePath, palette.primary, style = Stroke(width = lineStrokePx))
                         } else {
                             points.forEachIndexed { idx, (_, yVal) ->
-                                val barW = (stepX * 0.7f).coerceAtLeast(6f)
-                                val left = idx * stepX + (stepX - barW) * 0.5f
-                                val barH = ((yVal - minVal) / span).toFloat() * (h - 20f)
+                                val barW = (stepX * 0.7f).coerceAtLeast(minBarWidthPx)
+                                val left = plotLeft + idx * stepX + (stepX - barW) * 0.5f
+                                val yTop = yFor(yVal)
+                                val top = minOf(yTop, baselineY)
+                                val barH = abs(baselineY - yTop).coerceAtLeast(axisStrokePx)
                                 drawRect(
-                                    color = palette.primary,
-                                    topLeft = Offset(left, h - barH),
+                                    color = if (yVal < 0.0) palette.error else palette.primary,
+                                    topLeft = Offset(left, top),
                                     size = Size(barW, barH)
                                 )
                             }
@@ -2124,11 +2268,20 @@ private fun SqlChartDialog(
 
                         drawIntoCanvas { canvas ->
                             val nc = canvas.nativeCanvas
-                            nc.drawText(String.format(Locale.US, "%.1f", maxVal), 4f, 22f, labelPaint)
+                            nc.drawText(fmtMax, 0f, plotTop + labelTextSizePx * 0.35f, labelPaint)
+                            nc.drawText(fmtMin, 0f, plotBottom, labelPaint)
+                            if (hasZeroInside && abs(baselineY - plotTop) > labelTextSizePx && abs(plotBottom - baselineY) > labelTextSizePx) {
+                                nc.drawText(fmtZero, 0f, baselineY + labelTextSizePx * 0.35f, labelPaint)
+                            }
                             val labelStep = (points.size / 4).coerceAtLeast(1)
                             points.forEachIndexed { idx, (label, _) ->
                                 if (idx % labelStep == 0) {
-                                    nc.drawText(label.take(8), idx * stepX + 4f, size.height - 4f, labelPaint)
+                                    nc.drawText(
+                                        label.take(8),
+                                        plotLeft + idx * stepX + textInsetPx,
+                                        size.height - textInsetPx,
+                                        labelPaint
+                                    )
                                 }
                             }
                         }

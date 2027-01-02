@@ -26,6 +26,10 @@ class AppUpdaterSecurityTest {
             "https://evil.example.com/DroidBeaver.apk",
             "https://github.com.evil.com/DroidBeaver.apk",
             "https://api.github.com/repos/HumansuitNT/DroidBeaver/releases/latest",
+            "https://user:pass@github.com/HumansuitNT/DroidBeaver/releases/download/v6.0.0/DroidBeaver.apk",
+            "https://github.com:8443/HumansuitNT/DroidBeaver/releases/download/v6.0.0/DroidBeaver.apk",
+            "https://github.com/otherowner/otherrepo/releases/download/v6.0.0/DroidBeaver.apk",
+            "https://github.com/HumansuitNT/DroidBeaver/releases/download/../archive/main.zip",
             "file:///etc/passwd"
         )
         blocked.forEach { raw ->

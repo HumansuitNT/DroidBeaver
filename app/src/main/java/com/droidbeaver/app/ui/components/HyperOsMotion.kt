@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -64,7 +65,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawOutline
@@ -76,19 +76,22 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import com.droidbeaver.app.ui.L10n
 import com.droidbeaver.app.ui.theme.IdeColors
+import com.droidbeaver.app.ui.theme.contrastingOnColor
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.roundToInt
 
 /**
  * Global finger position tracker (window coordinates) so buttons and DB cards feel a held finger
@@ -113,7 +116,9 @@ fun Modifier.hyperPointerTracker(): Modifier = this.pointerInput(Unit) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val active = event.changes.firstOrNull { it.pressed }
                 if (active == null) break
-                HyperGlobalPointer.positionInWindow = active.position
+                if (HyperGlobalPointer.positionInWindow != active.position) {
+                    HyperGlobalPointer.positionInWindow = active.position
+                }
             }
         } finally {
             HyperGlobalPointer.isDown = false
@@ -122,10 +127,47 @@ fun Modifier.hyperPointerTracker(): Modifier = this.pointerInput(Unit) {
     }
 }
 
+private class BoundsHolder {
+    var rect: Rect? = null
+}
+
+private inline fun computeGlideInfluence(
+    globalPos: Offset,
+    isDown: Boolean,
+    bounds: Rect?,
+    proximityRadiusPx: Float,
+    onResult: (intensity: Float, normX: Float, normY: Float, localOffset: Offset) -> Unit
+) {
+    if (!isDown || globalPos == Offset.Unspecified || bounds == null || bounds.width <= 1f || bounds.height <= 1f) {
+        return
+    }
+    val localX = globalPos.x - bounds.left
+    val localY = globalPos.y - bounds.top
+    val dxOutside = when {
+        globalPos.x < bounds.left -> bounds.left - globalPos.x
+        globalPos.x > bounds.right -> globalPos.x - bounds.right
+        else -> 0f
+    }
+    val dyOutside = when {
+        globalPos.y < bounds.top -> bounds.top - globalPos.y
+        globalPos.y > bounds.bottom -> globalPos.y - bounds.bottom
+        else -> 0f
+    }
+    val distOutside = hypot(dxOutside, dyOutside)
+    if (distOutside <= proximityRadiusPx) {
+        // 1.0 when finger is directly over the card/button, fading smoothly to 0 at proximityRadiusPx
+        val rawProximity = 1f - (distOutside / proximityRadiusPx)
+        val intensity = if (distOutside == 0f) 0.58f else (rawProximity * rawProximity * 0.32f)
+        val normX = (((localX / bounds.width) - 0.5f) * 2f).coerceIn(-1f, 1f)
+        val normY = (((localY / bounds.height) - 0.5f) * 2f).coerceIn(-1f, 1f)
+        onResult(intensity, normX, normY, Offset(localX, localY))
+    }
+}
+
 /**
  * HyperOS 4 tactile modifier:
  * - Captures exact finger press coordinates without blocking scroll or click handlers.
- * - Also reacts to a held finger gliding across or near the surface (subtle glass reflection + gentle tilt).
+ * - Reads [HyperGlobalPointer] strictly in graphicsLayer / drawWithContent (zero recomposition storm).
  * - Hinges on the opposite side of the finger so the pressed side visibly caves inward.
  * - Clips the 3D hardware layer strictly to [glowShape] so no sharp rectangular corners ever appear.
  */
@@ -144,129 +186,31 @@ fun Modifier.hyperTactile(
     val maxShiftPx = with(density) { maxShiftDp.toPx() }
     val proximityRadiusPx = with(density) { 88.dp.toPx() }
 
-    var isDirectPressed by remember { mutableStateOf(false) }
-    var directNormX by remember { mutableFloatStateOf(0f) }
-    var directNormY by remember { mutableFloatStateOf(0f) }
-    var directPressOffset by remember { mutableStateOf(Offset.Unspecified) }
-    var myBounds by remember { mutableStateOf<Rect?>(null) }
+    val isDirectPressedState = remember { mutableStateOf(false) }
+    val directNormX = remember { mutableFloatStateOf(0f) }
+    val directNormY = remember { mutableFloatStateOf(0f) }
+    val directPressOffset = remember { mutableStateOf(Offset.Unspecified) }
+    val boundsHolder = remember { BoundsHolder() }
 
-    // Compute finger-glide hover/proximity influence when finger is held anywhere on screen
-    var glideIntensity = 0f
-    var glideNormX = 0f
-    var glideNormY = 0f
-    var glideLocalOffset = Offset.Unspecified
-
-    val globalPos = HyperGlobalPointer.positionInWindow
-    val bounds = myBounds
-    if (!isDirectPressed && HyperGlobalPointer.isDown && globalPos != Offset.Unspecified && bounds != null && bounds.width > 1f && bounds.height > 1f) {
-        val localX = globalPos.x - bounds.left
-        val localY = globalPos.y - bounds.top
-        val dxOutside = when {
-            globalPos.x < bounds.left -> bounds.left - globalPos.x
-            globalPos.x > bounds.right -> globalPos.x - bounds.right
-            else -> 0f
-        }
-        val dyOutside = when {
-            globalPos.y < bounds.top -> bounds.top - globalPos.y
-            globalPos.y > bounds.bottom -> globalPos.y - bounds.bottom
-            else -> 0f
-        }
-        val distOutside = hypot(dxOutside, dyOutside)
-        if (distOutside <= proximityRadiusPx) {
-            // 1.0 when finger is directly over the card/button, fading smoothly to 0 at proximityRadiusPx
-            val rawProximity = 1f - (distOutside / proximityRadiusPx)
-            glideIntensity = if (distOutside == 0f) 0.58f else (rawProximity * rawProximity * 0.32f)
-            glideNormX = (((localX / bounds.width) - 0.5f) * 2f).coerceIn(-1f, 1f)
-            glideNormY = (((localY / bounds.height) - 0.5f) * 2f).coerceIn(-1f, 1f)
-            glideLocalOffset = Offset(localX, localY)
-        }
-    }
-
-    val activeNormX = if (isDirectPressed) directNormX else glideNormX
-    val activeNormY = if (isDirectPressed) directNormY else glideNormY
-    val activeOffset = if (isDirectPressed) directPressOffset else glideLocalOffset
-
-    val targetScale = when {
-        isDirectPressed -> pressedScale
-        glideIntensity > 0.01f -> 1f - (1f - pressedScale) * (glideIntensity * 0.65f)
-        else -> 1f
-    }
-    val targetRotY = when {
-        isDirectPressed -> directNormX * maxTiltDeg
-        glideIntensity > 0.01f -> glideNormX * maxTiltDeg * glideIntensity * 0.7f
-        else -> 0f
-    }
-    val targetRotX = when {
-        isDirectPressed -> -directNormY * maxTiltDeg
-        glideIntensity > 0.01f -> -glideNormY * maxTiltDeg * glideIntensity * 0.7f
-        else -> 0f
-    }
-    val targetShiftX = when {
-        isDirectPressed -> directNormX * maxShiftPx
-        glideIntensity > 0.01f -> glideNormX * maxShiftPx * glideIntensity * 0.5f
-        else -> 0f
-    }
-    val targetShiftY = when {
-        isDirectPressed -> directNormY * maxShiftPx
-        glideIntensity > 0.01f -> glideNormY * maxShiftPx * glideIntensity * 0.5f
-        else -> 0f
-    }
-    val targetGlow = when {
-        isDirectPressed -> glowAlpha
-        glideIntensity > 0.01f -> (glowAlpha * 0.85f * glideIntensity).coerceAtLeast(0.02f)
-        else -> 0f
-    }
-
-    val scale by animateFloatAsState(
-        targetValue = targetScale,
+    // Keep State objects unwrapped so animated values are read only in GPU/draw phases.
+    val pressBlendState = animateFloatAsState(
+        targetValue = if (isDirectPressedState.value) 1f else 0f,
         animationSpec = spring(
-            dampingRatio = 0.42f,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "hyperScale"
-    )
-    val rotY by animateFloatAsState(
-        targetValue = targetRotY,
-        animationSpec = spring(
-            dampingRatio = 0.48f,
+            dampingRatio = 0.46f,
             stiffness = Spring.StiffnessMedium
         ),
-        label = "hyperRotY"
+        label = "hyperPressBlend"
     )
-    val rotX by animateFloatAsState(
-        targetValue = targetRotX,
-        animationSpec = spring(
-            dampingRatio = 0.48f,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "hyperRotX"
-    )
-    val shiftX by animateFloatAsState(
-        targetValue = targetShiftX,
-        animationSpec = spring(
-            dampingRatio = 0.52f,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "hyperShiftX"
-    )
-    val shiftY by animateFloatAsState(
-        targetValue = targetShiftY,
-        animationSpec = spring(
-            dampingRatio = 0.52f,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "hyperShiftY"
-    )
-    val animatedGlow by animateFloatAsState(
-        targetValue = targetGlow,
-        animationSpec = tween(durationMillis = if (targetGlow > 0f) 75 else 210),
-        label = "hyperGlow"
+    val directGlowState = animateFloatAsState(
+        targetValue = if (isDirectPressedState.value) glowAlpha else 0f,
+        animationSpec = tween(durationMillis = if (isDirectPressedState.value) 75 else 210),
+        label = "hyperDirectGlow"
     )
 
     this
         .onGloballyPositioned { coords ->
             if (coords.isAttached) {
-                myBounds = coords.boundsInWindow()
+                boundsHolder.rect = coords.boundsInWindow()
             }
         }
         .pointerInput(enabled) {
@@ -274,10 +218,10 @@ fun Modifier.hyperTactile(
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 val w = size.width.coerceAtLeast(1).toFloat()
                 val h = size.height.coerceAtLeast(1).toFloat()
-                directPressOffset = down.position
-                directNormX = (((down.position.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                directNormY = (((down.position.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                isDirectPressed = true
+                directPressOffset.value = down.position
+                directNormX.floatValue = (((down.position.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                directNormY.floatValue = (((down.position.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                isDirectPressedState.value = true
 
                 try {
                     while (true) {
@@ -290,39 +234,100 @@ fun Modifier.hyperTactile(
                             break
                         }
                         val pos = change.position
-                        directPressOffset = pos
-                        directNormX = (((pos.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                        directNormY = (((pos.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                        directPressOffset.value = pos
+                        directNormX.floatValue = (((pos.x / w) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                        directNormY.floatValue = (((pos.y / h) - 0.5f) * 2f).coerceIn(-1f, 1f)
                     }
                 } finally {
-                    isDirectPressed = false
+                    isDirectPressedState.value = false
                 }
             }
         }
         .graphicsLayer {
+            val press = pressBlendState.value
+            val isPressed = isDirectPressedState.value
+            var glideIntensity = 0f
+            var glideNormX = 0f
+            var glideNormY = 0f
+            if (!isPressed && HyperGlobalPointer.isDown) {
+                computeGlideInfluence(
+                    globalPos = HyperGlobalPointer.positionInWindow,
+                    isDown = true,
+                    bounds = boundsHolder.rect,
+                    proximityRadiusPx = proximityRadiusPx
+                ) { intensity, nx, ny, _ ->
+                    glideIntensity = intensity
+                    glideNormX = nx
+                    glideNormY = ny
+                }
+            }
+            val dnx = directNormX.floatValue
+            val dny = directNormY.floatValue
+            val useDirect = abs(press) > 0.001f && (isPressed || abs(press) >= glideIntensity)
+            val activeNormX = if (useDirect) dnx else glideNormX
+            val activeNormY = if (useDirect) dny else glideNormY
+
             transformOrigin = TransformOrigin(
                 pivotFractionX = (0.5f - activeNormX * 0.30f).coerceIn(0.15f, 0.85f),
                 pivotFractionY = (0.5f - activeNormY * 0.30f).coerceIn(0.15f, 0.85f)
             )
-            scaleX = scale
-            scaleY = scale
-            rotationX = rotX
-            rotationY = rotY
-            translationX = shiftX
-            translationY = shiftY
+            val curScale = when {
+                useDirect -> 1f - (1f - pressedScale) * press
+                glideIntensity > 0.01f -> 1f - (1f - pressedScale) * (glideIntensity * 0.65f)
+                else -> 1f
+            }
+            scaleX = curScale
+            scaleY = curScale
+            rotationY = when {
+                useDirect -> dnx * maxTiltDeg * press
+                glideIntensity > 0.01f -> glideNormX * maxTiltDeg * glideIntensity * 0.7f
+                else -> 0f
+            }
+            rotationX = when {
+                useDirect -> -dny * maxTiltDeg * press
+                glideIntensity > 0.01f -> -glideNormY * maxTiltDeg * glideIntensity * 0.7f
+                else -> 0f
+            }
+            translationX = when {
+                useDirect -> dnx * maxShiftPx * press
+                glideIntensity > 0.01f -> glideNormX * maxShiftPx * glideIntensity * 0.5f
+                else -> 0f
+            }
+            translationY = when {
+                useDirect -> dny * maxShiftPx * press
+                glideIntensity > 0.01f -> glideNormY * maxShiftPx * glideIntensity * 0.5f
+                else -> 0f
+            }
             cameraDistance = 6.5f * density.density
+            shape = glowShape
+            clip = true
         }
         .drawWithContent {
             drawContent()
-            if (animatedGlow > 0.004f && activeOffset != Offset.Unspecified) {
+            var effectiveGlow = directGlowState.value
+            var activeOffset = directPressOffset.value
+            if ((effectiveGlow <= 0.004f || activeOffset == Offset.Unspecified) && !isDirectPressedState.value && HyperGlobalPointer.isDown) {
+                computeGlideInfluence(
+                    globalPos = HyperGlobalPointer.positionInWindow,
+                    isDown = true,
+                    bounds = boundsHolder.rect,
+                    proximityRadiusPx = proximityRadiusPx
+                ) { intensity, _, _, localOffset ->
+                    if (intensity > 0.01f) {
+                        effectiveGlow = (glowAlpha * 0.85f * intensity).coerceAtLeast(0.02f)
+                        activeOffset = localOffset
+                    }
+                }
+            }
+            if (effectiveGlow > 0.004f && activeOffset != Offset.Unspecified) {
                 val radius = maxOf(size.width, size.height).coerceAtLeast(56f) * 0.82f
                 val outline = glowShape.createOutline(size, layoutDirection, this)
                 drawOutline(
                     outline = outline,
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            glowColor.copy(alpha = animatedGlow),
-                            glowColor.copy(alpha = animatedGlow * 0.35f),
+                            glowColor.copy(alpha = effectiveGlow),
+                            glowColor.copy(alpha = effectiveGlow * 0.35f),
                             Color.Transparent
                         ),
                         center = activeOffset,
@@ -369,8 +374,9 @@ fun HyperButton(
         }
     }
 
+    val onFilled = contrastingOnColor(accentColor)
     val targetContent = when (style) {
-        HyperButtonStyle.FILLED -> if (enabled) Color.White else Color.White.copy(alpha = 0.6f)
+        HyperButtonStyle.FILLED -> if (enabled) onFilled else onFilled.copy(alpha = 0.6f)
         HyperButtonStyle.TONAL -> when {
             !enabled -> IdeColors.OnSurfaceMuted.copy(alpha = 0.5f)
             active -> accentColor
@@ -704,12 +710,20 @@ fun HyperMorphDialog(
     visible: Boolean,
     onDismissRequest: () -> Unit,
     anchor: HyperAnchorBounds? = null,
-    screenProtection: Boolean = false,
+    screenProtection: Boolean = LocalScreenProtection.current,
     maxWidth: Dp = 460.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     var renderDialog by remember { mutableStateOf(visible) }
     var animateIn by remember { mutableStateOf(false) }
+    var retainedContent by remember { mutableStateOf(content) }
+    SideEffect {
+        if (visible) {
+            retainedContent = content
+        }
+    }
+    val isClosing = renderDialog && !visible
+    val effectiveProtection = screenProtection || LocalScreenProtection.current
 
     LaunchedEffect(visible) {
         if (visible) {
@@ -725,14 +739,15 @@ fun HyperMorphDialog(
     if (!renderDialog) return
 
     Dialog(
-        onDismissRequest = onDismissRequest,
-        properties = DialogProperties(
+        onDismissRequest = { if (!isClosing) onDismissRequest() },
+        properties = secureDialogProperties(
+            dismissOnBackPress = !isClosing,
+            dismissOnClickOutside = !isClosing,
             usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
+            decorFitsSystemWindows = false,
+            screenProtection = effectiveProtection
         )
     ) {
-        SecureDialogWindow(screenProtection)
-
         val density = LocalDensity.current
         val liftPx = with(density) { 26.dp.toPx() }
         var entered by remember { mutableStateOf(false) }
@@ -773,6 +788,7 @@ fun HyperMorphDialog(
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
+                    enabled = !isClosing,
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismissRequest
@@ -796,7 +812,19 @@ fun HyperMorphDialog(
                         translationY = offsetY
                         alpha = contentAlpha
                     }
+                    .pointerInput(isClosing) {
+                        if (isClosing) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Initial)
+                                        .changes
+                                        .forEach { it.consume() }
+                                }
+                            }
+                        }
+                    }
                     .clickable(
+                        enabled = !isClosing,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = {}
@@ -804,7 +832,7 @@ fun HyperMorphDialog(
             ) {
                 Column(
                     modifier = Modifier.padding(18.dp),
-                    content = content
+                    content = retainedContent
                 )
             }
         }
@@ -823,13 +851,28 @@ fun HyperMorphSheet(
     anchor: HyperAnchorBounds? = null,
     heightFraction: Float = 0.58f,
     expandable: Boolean = true,
-    screenProtection: Boolean = false,
+    screenProtection: Boolean = LocalScreenProtection.current,
     headerExtra: (@Composable RowScope.() -> Unit)? = null,
+    expandContentDescription: String = if (L10n.close == "Закрыть") "Развернуть" else "Expand",
+    collapseContentDescription: String = if (L10n.close == "Закрыть") "Свернуть" else "Collapse",
+    closeContentDescription: String = L10n.close,
     content: @Composable ColumnScope.() -> Unit
 ) {
     var renderSheet by remember { mutableStateOf(visible) }
     var animateIn by remember { mutableStateOf(false) }
     var expandedFull by remember { mutableStateOf(false) }
+    var retainedTitle by remember { mutableStateOf(title) }
+    var retainedHeaderExtra by remember { mutableStateOf(headerExtra) }
+    var retainedContent by remember { mutableStateOf(content) }
+    SideEffect {
+        if (visible) {
+            retainedTitle = title
+            retainedHeaderExtra = headerExtra
+            retainedContent = content
+        }
+    }
+    val isClosing = renderSheet && !visible
+    val effectiveProtection = screenProtection || LocalScreenProtection.current
 
     LaunchedEffect(visible) {
         if (visible) {
@@ -846,16 +889,18 @@ fun HyperMorphSheet(
     if (!renderSheet) return
 
     Dialog(
-        onDismissRequest = onDismissRequest,
-        properties = DialogProperties(
+        onDismissRequest = { if (!isClosing) onDismissRequest() },
+        properties = secureDialogProperties(
+            dismissOnBackPress = !isClosing,
+            dismissOnClickOutside = !isClosing,
             usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
+            decorFitsSystemWindows = false,
+            screenProtection = effectiveProtection
         )
     ) {
-        SecureDialogWindow(screenProtection)
-
         val density = LocalDensity.current
-        val slideDistancePx = with(density) { 420.dp.toPx() }
+        val fallbackSlidePx = with(density) { 420.dp.toPx() }
+        var measuredSheetHeightPx by remember { mutableFloatStateOf(0f) }
         var entered by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { entered = true }
         val active = animateIn && entered
@@ -869,14 +914,14 @@ fun HyperMorphSheet(
             ),
             label = "sheetHeight"
         )
-        val slideY by animateFloatAsState(
-            targetValue = if (active) 0f else slideDistancePx,
+        val slideProgress by animateFloatAsState(
+            targetValue = if (active) 1f else 0f,
             animationSpec = if (active) {
                 spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMedium)
             } else {
                 tween(durationMillis = 190)
             },
-            label = "sheetSlideY"
+            label = "sheetSlideProgress"
         )
         val sheetAlpha by animateFloatAsState(
             targetValue = if (active) 1f else 0f,
@@ -889,11 +934,14 @@ fun HyperMorphSheet(
             label = "sheetScrim"
         )
 
+        val toggleDesc = if (expandedFull) collapseContentDescription else expandContentDescription
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
+                    enabled = !isClosing,
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismissRequest
@@ -909,11 +957,33 @@ fun HyperMorphSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(animatedHeightFraction)
+                    .onSizeChanged { sz ->
+                        if (sz.height > 0) {
+                            measuredSheetHeightPx = sz.height.toFloat()
+                        }
+                    }
                     .graphicsLayer {
-                        translationY = slideY
+                        val slideDist = when {
+                            measuredSheetHeightPx > 0f -> measuredSheetHeightPx
+                            size.height > 0f -> size.height
+                            else -> fallbackSlidePx
+                        }
+                        translationY = (1f - slideProgress) * slideDist
                         alpha = sheetAlpha
                     }
+                    .pointerInput(isClosing) {
+                        if (isClosing) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Initial)
+                                        .changes
+                                        .forEach { it.consume() }
+                                }
+                            }
+                        }
+                    }
                     .clickable(
+                        enabled = !isClosing,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = {}
@@ -929,8 +999,14 @@ fun HyperMorphSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .semantics {
+                                if (expandable) {
+                                    role = Role.Button
+                                    contentDescription = toggleDesc
+                                }
+                            }
                             .clickable(
-                                enabled = expandable,
+                                enabled = expandable && !isClosing,
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) { expandedFull = !expandedFull }
@@ -954,7 +1030,7 @@ fun HyperMorphSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = title,
+                            text = retainedTitle,
                             color = IdeColors.OnSurface,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
@@ -962,14 +1038,16 @@ fun HyperMorphSheet(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        if (headerExtra != null) {
-                            headerExtra()
+                        val extra = retainedHeaderExtra
+                        if (extra != null) {
+                            extra()
                         }
                         if (expandable) {
                             HyperIconButton(
                                 icon = if (expandedFull) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
-                                contentDescription = null,
-                                onClick = { expandedFull = !expandedFull },
+                                contentDescription = toggleDesc,
+                                onClick = { if (!isClosing) expandedFull = !expandedFull },
+                                enabled = !isClosing,
                                 active = expandedFull,
                                 size = 32.dp,
                                 iconSize = 18.dp
@@ -977,8 +1055,9 @@ fun HyperMorphSheet(
                         }
                         HyperIconButton(
                             icon = Icons.Default.Close,
-                            contentDescription = null,
-                            onClick = onDismissRequest,
+                            contentDescription = closeContentDescription,
+                            onClick = { if (!isClosing) onDismissRequest() },
+                            enabled = !isClosing,
                             size = 32.dp,
                             iconSize = 18.dp
                         )
@@ -990,7 +1069,7 @@ fun HyperMorphSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
-                        content = content
+                        content = retainedContent
                     )
                 }
             }

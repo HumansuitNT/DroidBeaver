@@ -16,10 +16,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -115,13 +117,28 @@ fun TableDataTab(
 
     val table = tab.table
     val context = LocalContext.current
+    val sensitiveClipboard = state.settings.screenProtection || state.settings.lockEnabled
+    fun copyWithBanner(label: String, text: String, banner: String) {
+        val copied = com.droidbeaver.app.ui.copyToClipboard(
+            context = context,
+            label = label,
+            text = text,
+            sensitive = sensitiveClipboard
+        )
+        viewModel.showBanner(
+            if (copied) banner
+            else if (isRu) "Слишком большой объём для буфера — используйте Экспорт"
+            else "Too large for clipboard — use Export"
+        )
+    }
+
     var searchDraft by remember(tab.id) { mutableStateOf(tab.searchText) }
     var filterDraft by remember(tab.id) { mutableStateOf(tab.filterWhere) }
     var showWhereBar by remember(tab.id) { mutableStateOf(tab.filterWhere.isNotBlank()) }
     var showUndoNotes by remember(tab.id) { mutableStateOf(false) }
-    var showSearchColsDialog by remember { mutableStateOf(false) }
-    var showHideColsDialog by remember { mutableStateOf(false) }
-    var showPresetsDialog by remember { mutableStateOf(false) }
+    var showSearchColsDialog by remember(tab.id) { mutableStateOf(false) }
+    var showHideColsDialog by remember(tab.id) { mutableStateOf(false) }
+    var showPresetsDialog by remember(tab.id) { mutableStateOf(false) }
 
     val addRowAnchor = rememberHyperAnchor()
     val hideColsAnchor = rememberHyperAnchor()
@@ -136,22 +153,31 @@ fun TableDataTab(
     var showBulkDeleteConfirm by remember(tab.id) { mutableStateOf(false) }
 
     // GUI ALTER TABLE dialogs
-    var showAddColumnDialog by remember { mutableStateOf(false) }
-    var renamingColumn by remember { mutableStateOf<ColumnInfo?>(null) }
-    var droppingColumn by remember { mutableStateOf<ColumnInfo?>(null) }
+    var showAddColumnDialog by remember(tab.id) { mutableStateOf(false) }
+    var renamingColumn by remember(tab.id) { mutableStateOf<ColumnInfo?>(null) }
+    var droppingColumn by remember(tab.id) { mutableStateOf<ColumnInfo?>(null) }
 
-    var columnStatsDialog by remember { mutableStateOf<ColumnStats?>(null) }
-    var columnStatsLoading by remember { mutableStateOf<String?>(null) }
+    var columnStatsDialog by remember(tab.id) { mutableStateOf<ColumnStats?>(null) }
+    var columnStatsLoading by remember(tab.id) { mutableStateOf<String?>(null) }
 
-    val hasActiveEditDialog = editingCell != null ||
+    val liquidController = LocalLiquidFlowController.current
+    val hasActiveDialogOrSheet = editingCell != null ||
         inspectingRow != null ||
         deletingRow != null ||
         showInsertDialog ||
-        showBulkDeleteConfirm
+        showBulkDeleteConfirm ||
+        showSearchColsDialog ||
+        showHideColsDialog ||
+        showPresetsDialog ||
+        showAddColumnDialog ||
+        renamingColumn != null ||
+        droppingColumn != null ||
+        columnStatsDialog != null
 
-    val isAutoRefreshPaused = hasActiveEditDialog || tab.selectedRowIndices.isNotEmpty()
+    val isLiquidMenuOpen = liquidController?.activeSession != null
+    val isAutoRefreshPaused = hasActiveDialogOrSheet || isLiquidMenuOpen || tab.selectedRowIndices.isNotEmpty()
 
-    // Live Auto-Refresh coroutine loop (paused while any edit/delete dialog is open or rows are selected)
+    // Live Auto-Refresh coroutine loop (paused while any dialog/sheet or liquid menu is open or rows are selected)
     LaunchedEffect(tab.id, tab.autoRefreshSec, isAutoRefreshPaused) {
         val sec = tab.autoRefreshSec
         if (sec > 0 && !isAutoRefreshPaused) {
@@ -169,7 +195,6 @@ fun TableDataTab(
         if (filterDraft != tab.filterWhere) filterDraft = tab.filterWhere
     }
 
-    val liquidController = LocalLiquidFlowController.current
     val importContract = remember { ActivityResultContracts.OpenDocument() }
     val importPicker = rememberLauncherForActivityResult(
         contract = importContract
@@ -769,6 +794,7 @@ fun TableDataTab(
                     val pkSet = tab.columns.filter { it.isPrimaryKey }.map { it.name }.toSet()
                     DatabaseDataGrid(
                         result = data,
+                        gridKey = tab.id,
                         primaryKeyColumns = pkSet,
                         sortColumn = tab.sortColumn,
                         sortAscending = tab.sortAscending,
@@ -953,7 +979,7 @@ fun TableDataTab(
                     contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    item {
+                    item(key = "cols_header") {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -975,9 +1001,10 @@ fun TableDataTab(
                             }
                         }
                     }
-                    items(tab.columns) { col ->
+                    items(tab.columns, key = { "col_${it.name}" }) { col ->
                         ColumnInfoCard(
                             col = col,
+                            isRu = isRu,
                             editable = isEditable,
                             onRename = { renamingColumn = col },
                             onDrop = { droppingColumn = col }
@@ -985,7 +1012,7 @@ fun TableDataTab(
                     }
 
                     if (tab.indexes.isNotEmpty()) {
-                        item {
+                        item(key = "indexes_header") {
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 if (isRu) "ИНДЕКСЫ (${tab.indexes.size})" else "INDEXES (${tab.indexes.size})",
@@ -994,7 +1021,10 @@ fun TableDataTab(
                                 fontWeight = FontWeight.Bold
                             )
                         }
-                        items(tab.indexes) { idx ->
+                        itemsIndexed(
+                            tab.indexes,
+                            key = { i, idx -> "idx_${idx.name}_${idx.columns.joinToString(",")}_$i" }
+                        ) { _, idx ->
                             Surface(
                                 color = IdeColors.Surface,
                                 shape = RoundedCornerShape(8.dp),
@@ -1030,6 +1060,10 @@ fun TableDataTab(
             }
 
             TableSubTab.DDL -> {
+                val dialect = state.activeConnection?.type
+                val highlightedDdl = remember(tab.ddl, palette, dialect) {
+                    SqlHighlighter.highlight(tab.ddl, palette, dialect)
+                }
                 Column(modifier = Modifier.fillMaxSize()) {
                     Row(
                         modifier = Modifier
@@ -1040,13 +1074,11 @@ fun TableDataTab(
                     ) {
                         TextButton(
                             onClick = {
-                                com.droidbeaver.app.ui.copyToClipboard(
-                                    context = context,
+                                copyWithBanner(
                                     label = "DDL",
                                     text = tab.ddl,
-                                    sensitive = state.settings.screenProtection || state.settings.lockEnabled
+                                    banner = if (isRu) "DDL скопирован в буфер" else "DDL copied to clipboard"
                                 )
-                                viewModel.showBanner(if (isRu) "DDL скопирован в буфер" else "DDL copied to clipboard")
                             }
                         ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1060,12 +1092,14 @@ fun TableDataTab(
                             .verticalScroll(rememberScrollState())
                             .padding(14.dp)
                     ) {
-                        Text(
-                            text = SqlHighlighter.highlight(tab.ddl, palette),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = state.settings.sqlFontSizeSp.sp,
-                            lineHeight = (state.settings.sqlFontSizeSp + 7).sp
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = highlightedDdl,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = state.settings.sqlFontSizeSp.sp,
+                                lineHeight = (state.settings.sqlFontSizeSp + 7).sp
+                            )
+                        }
                     }
                 }
             }
@@ -1075,14 +1109,24 @@ fun TableDataTab(
     // Column Picker Dialog for Search Scope
     run {
         val availableCols = tab.columns.map { it.name }.ifEmpty { tab.data?.columns.orEmpty() }
-        var draftSelection by remember(tab.id, tab.searchColumns, showSearchColsDialog) { mutableStateOf(tab.searchColumns) }
+        var draftSelection by remember(tab.id) { mutableStateOf(tab.searchColumns) }
+        LaunchedEffect(showSearchColsDialog, tab.id) {
+            if (showSearchColsDialog) {
+                draftSelection = tab.searchColumns
+            }
+        }
         HyperMorphDialog(
             visible = showSearchColsDialog,
             anchor = searchColsAnchor,
             onDismissRequest = { showSearchColsDialog = false },
             screenProtection = state.settings.screenProtection
         ) {
-            Text("Колонки для поиска", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Text(
+                if (isRu) "Колонки для поиска" else "Search Columns",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                color = IdeColors.OnSurface
+            )
             Spacer(Modifier.height(10.dp))
             Column(
                 modifier = Modifier
@@ -1097,7 +1141,7 @@ fun TableDataTab(
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
                     ) {
-                        Text("Все колонки", fontSize = 11.sp)
+                        Text(if (isRu) "Все колонки" else "All columns", fontSize = 11.sp)
                     }
                     HyperButton(
                         onClick = { draftSelection = availableCols.toSet() },
@@ -1105,7 +1149,7 @@ fun TableDataTab(
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
                     ) {
-                        Text("Отметить все", fontSize = 11.sp)
+                        Text(if (isRu) "Отметить все" else "Select all", fontSize = 11.sp)
                     }
                 }
                 Spacer(Modifier.height(6.dp))
@@ -1150,17 +1194,19 @@ fun TableDataTab(
     }
 
     // Column Statistics Dialog
-    var lastColumnStats by remember { mutableStateOf<ColumnStats?>(null) }
-    if (columnStatsDialog != null) lastColumnStats = columnStatsDialog
+    var lastColumnStats by remember(tab.id) { mutableStateOf<ColumnStats?>(null) }
+    LaunchedEffect(columnStatsDialog) {
+        if (columnStatsDialog != null) lastColumnStats = columnStatsDialog
+    }
     HyperMorphDialog(
         visible = columnStatsDialog != null,
         onDismissRequest = { columnStatsDialog = null },
         screenProtection = state.settings.screenProtection
     ) {
-        val stats = lastColumnStats
+        val stats = columnStatsDialog ?: lastColumnStats
         if (stats != null) {
             Text(
-                "Статистика: ${stats.columnName}",
+                if (isRu) "Статистика: ${stats.columnName}" else "Statistics: ${stats.columnName}",
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 15.sp,
@@ -1168,13 +1214,13 @@ fun TableDataTab(
             )
             Spacer(Modifier.height(10.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                StatLine("Всего строк (COUNT *)", stats.totalRows.toString())
-                StatLine("Заполнено (NOT NULL)", stats.nonNullRows.toString())
-                StatLine("Пустых (NULL)", stats.nullRows.toString())
-                StatLine("Уникальных (DISTINCT)", stats.distinctValues.toString())
-                StatLine("Минимум (MIN)", stats.minValue ?: "NULL")
-                StatLine("Максимум (MAX)", stats.maxValue ?: "NULL")
-                stats.avgValue?.let { StatLine("Среднее (AVG)", it) }
+                StatLine(if (isRu) "Всего строк (COUNT *)" else "Total rows (COUNT *)", stats.totalRows.toString())
+                StatLine(if (isRu) "Заполнено (NOT NULL)" else "Non-null (NOT NULL)", stats.nonNullRows.toString())
+                StatLine(if (isRu) "Пустых (NULL)" else "Empty (NULL)", stats.nullRows.toString())
+                StatLine(if (isRu) "Уникальных (DISTINCT)" else "Unique (DISTINCT)", stats.distinctValues.toString())
+                StatLine(if (isRu) "Минимум (MIN)" else "Min (MIN)", stats.minValue ?: "NULL")
+                StatLine(if (isRu) "Максимум (MAX)" else "Max (MAX)", stats.maxValue ?: "NULL")
+                stats.avgValue?.let { StatLine(if (isRu) "Среднее (AVG)" else "Average (AVG)", it) }
             }
             Spacer(Modifier.height(14.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -1200,7 +1246,13 @@ fun TableDataTab(
             onDismissRequest = { editingCell = null },
             screenProtection = state.settings.screenProtection
         ) {
-            Text("Изменить: $colName", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = IdeColors.OnSurface)
+            Text(
+                if (isRu) "Изменить: $colName" else "Edit: $colName",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = IdeColors.OnSurface
+            )
             Spacer(Modifier.height(10.dp))
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1256,7 +1308,7 @@ fun TableDataTab(
                         },
                         style = HyperButtonStyle.TONAL,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-                    ) { Text("Вся строка", fontSize = 11.sp) }
+                    ) { Text(if (isRu) "Вся строка" else "Full row", fontSize = 11.sp) }
                 }
                 OutlinedTextField(
                     value = textValue,
@@ -1265,7 +1317,7 @@ fun TableDataTab(
                         isNull = false
                     },
                     enabled = !isNull,
-                    label = { Text("Значение") },
+                    label = { Text(if (isRu) "Значение" else "Value") },
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
                     maxLines = 8,
                     modifier = Modifier.fillMaxWidth()
@@ -1283,7 +1335,8 @@ fun TableDataTab(
                     ) {
                         Column(modifier = Modifier.padding(8.dp)) {
                             Text(
-                                "Форматированный ${preview.badge ?: ""}",
+                                if (isRu) "Форматированный ${preview.badge ?: ""}"
+                                else "Formatted ${preview.badge ?: ""}",
                                 color = IdeColors.Primary,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold
@@ -1356,13 +1409,11 @@ fun TableDataTab(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     HyperButton(
                         onClick = {
-                            com.droidbeaver.app.ui.copyToClipboard(
-                                context = context,
+                            copyWithBanner(
                                 label = "Row JSON",
                                 text = DataExporter.formatSingleRowAsJson(rowSnap.columns, rowSnap.rowList),
-                                sensitive = state.settings.screenProtection || state.settings.lockEnabled
+                                banner = if (isRu) "Строка скопирована как JSON" else "Row copied as JSON"
                             )
-                            viewModel.showBanner(if (isRu) "Строка скопирована как JSON" else "Row copied as JSON")
                         },
                         style = HyperButtonStyle.OUTLINED,
                         modifier = Modifier.weight(1f),
@@ -1370,8 +1421,7 @@ fun TableDataTab(
                     ) { Text("JSON", fontSize = 11.sp) }
                     HyperButton(
                         onClick = {
-                            com.droidbeaver.app.ui.copyToClipboard(
-                                context = context,
+                            copyWithBanner(
                                 label = "Row SQL INSERT",
                                 text = DataExporter.formatSingleRowAsInsert(
                                     tableName = table.name,
@@ -1380,9 +1430,8 @@ fun TableDataTab(
                                     dbType = dbType,
                                     binaryColumnIndices = rowSnap.binaryColumnIndices
                                 ),
-                                sensitive = state.settings.screenProtection || state.settings.lockEnabled
+                                banner = if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied"
                             )
-                            viewModel.showBanner(if (isRu) "INSERT скопирован в буфер" else "SQL INSERT copied")
                         },
                         style = HyperButtonStyle.OUTLINED,
                         modifier = Modifier.weight(1f),
@@ -1526,8 +1575,12 @@ fun TableDataTab(
     run {
         val insertableColumns = remember(tab.columns) { tab.columns.filterNot { it.isGenerated } }
         // Mode per column: "DEFAULT" (omit from INSERT), "NULL" (send explicit null), "VALUE" (send string)
-        val modeMap = remember(insertableColumns, insertPrefill, showInsertDialog) {
-            mutableStateMapOf<String, String>().apply {
+        val modeMap = remember(tab.id) { mutableStateMapOf<String, String>() }
+        val valuesMap = remember(tab.id) { mutableStateMapOf<String, String>() }
+        LaunchedEffect(showInsertDialog, insertableColumns, insertPrefill) {
+            if (showInsertDialog) {
+                modeMap.clear()
+                valuesMap.clear()
                 insertableColumns.forEach { col ->
                     val pre = insertPrefill[col.name]
                     val hasDefault = !col.defaultValue.isNullOrBlank()
@@ -1538,14 +1591,8 @@ fun TableDataTab(
                         col.nullable -> "NULL"
                         else -> "VALUE"
                     }
-                    put(col.name, initialMode)
-                }
-            }
-        }
-        val valuesMap = remember(insertableColumns, insertPrefill, showInsertDialog) {
-            mutableStateMapOf<String, String>().apply {
-                insertableColumns.forEach { col ->
-                    put(col.name, insertPrefill[col.name] ?: "")
+                    modeMap[col.name] = initialMode
+                    valuesMap[col.name] = pre ?: ""
                 }
             }
         }
@@ -1647,7 +1694,10 @@ fun TableDataTab(
     // Filter Presets Dialog (morphing from Presets chip)
     run {
         val tablePresets = state.filterPresets.filter { it.tableName.equals(table.name, ignoreCase = true) }
-        var newPresetName by remember(showPresetsDialog) { mutableStateOf("") }
+        var newPresetName by remember(tab.id) { mutableStateOf("") }
+        LaunchedEffect(showPresetsDialog) {
+            if (showPresetsDialog) newPresetName = ""
+        }
         HyperMorphDialog(
             visible = showPresetsDialog,
             anchor = presetsAnchor,
@@ -1682,7 +1732,12 @@ fun TableDataTab(
                     ) { Text(str.save, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
                 }
                 if (tablePresets.isEmpty()) {
-                    Text("Нет сохранённых пресетов для этой таблицы.", color = IdeColors.OnSurfaceMuted, fontSize = 12.sp)
+                    Text(
+                        if (isRu) "Нет сохранённых пресетов для этой таблицы."
+                        else "No saved presets for this table.",
+                        color = IdeColors.OnSurfaceMuted,
+                        fontSize = 12.sp
+                    )
                 } else {
                     tablePresets.forEach { preset ->
                         Surface(
@@ -1703,7 +1758,9 @@ fun TableDataTab(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(preset.title, color = IdeColors.OnSurface, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                     val desc = buildString {
-                                        if (preset.searchText.isNotBlank()) append("Поиск: «${preset.searchText}» ")
+                                        if (preset.searchText.isNotBlank()) {
+                                            append(if (isRu) "Поиск: «${preset.searchText}» " else "Search: \"${preset.searchText}\" ")
+                                        }
                                         if (preset.filterWhere.isNotBlank()) append("WHERE ${preset.filterWhere}")
                                     }
                                     Text(desc, color = IdeColors.OnSurfaceMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
@@ -1733,12 +1790,12 @@ fun TableDataTab(
 
     // GUI ALTER TABLE: Add Column
     if (showAddColumnDialog) {
-        var colName by remember { mutableStateOf("") }
-        var colType by remember {
+        var colName by remember(tab.id) { mutableStateOf("") }
+        var colType by remember(tab.id) {
             mutableStateOf(if (state.activeConnection?.type == DatabaseType.SQLITE) "TEXT" else "VARCHAR(255)")
         }
-        var notNull by remember { mutableStateOf(false) }
-        var defVal by remember { mutableStateOf("") }
+        var notNull by remember(tab.id) { mutableStateOf(false) }
+        var defVal by remember(tab.id) { mutableStateOf("") }
         HyperMorphDialog(
             visible = true,
             onDismissRequest = { showAddColumnDialog = false },
@@ -1747,9 +1804,27 @@ fun TableDataTab(
             Text("ALTER TABLE: ${str.addColumn}", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = IdeColors.OnSurface)
             Spacer(Modifier.height(10.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = colName, onValueChange = { colName = it }, label = { Text("Имя колонки") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = colType, onValueChange = { colType = it }, label = { Text("Тип данных (TEXT, INT, VARCHAR(255))") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = defVal, onValueChange = { defVal = it }, label = { Text("DEFAULT (опционально)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = colName,
+                    onValueChange = { colName = it },
+                    label = { Text(if (isRu) "Имя колонки" else "Column name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = colType,
+                    onValueChange = { colType = it },
+                    label = { Text(if (isRu) "Тип данных (TEXT, INT, VARCHAR(255))" else "Data type (TEXT, INT, VARCHAR(255))") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = defVal,
+                    onValueChange = { defVal = it },
+                    label = { Text(if (isRu) "DEFAULT (опционально)" else "DEFAULT (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = notNull, onCheckedChange = { notNull = it })
                     Text("NOT NULL", fontSize = 13.sp, color = IdeColors.OnSurface)
@@ -1774,7 +1849,7 @@ fun TableDataTab(
 
     // GUI ALTER TABLE: Rename Column
     renamingColumn?.let { col ->
-        var newName by remember(col.name) { mutableStateOf(col.name) }
+        var newName by remember(tab.id, col.name) { mutableStateOf(col.name) }
         HyperMorphDialog(
             visible = true,
             onDismissRequest = { renamingColumn = null },
@@ -1785,7 +1860,7 @@ fun TableDataTab(
             OutlinedTextField(
                 value = newName,
                 onValueChange = { newName = it },
-                label = { Text("Новое имя колонки") },
+                label = { Text(if (isRu) "Новое имя колонки" else "New column name") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -1810,7 +1885,11 @@ fun TableDataTab(
     droppingColumn?.let { col ->
         TripleConfirmDeleteDialog(
             title = "${str.dropColumn}: ${col.name}",
-            description = "Выполнить ALTER TABLE ${table.name} DROP COLUMN ${col.name}? Все данные в этой колонке будут удалены.",
+            description = if (isRu) {
+                "Выполнить ALTER TABLE ${table.name} DROP COLUMN ${col.name}? Все данные в этой колонке будут удалены."
+            } else {
+                "Run ALTER TABLE ${table.name} DROP COLUMN ${col.name}? All data in this column will be permanently deleted."
+            },
             confirmMode = state.settings.deleteConfirmMode,
             allowSkipForLocal = state.activeConnection?.type == DatabaseType.SQLITE,
             onConfirmFinal = {
@@ -1824,14 +1903,24 @@ fun TableDataTab(
     // Hide/Show Columns Dialog (morphing from Hide Columns icon)
     run {
         val availableCols = tab.columns.map { it.name }.ifEmpty { tab.data?.columns.orEmpty() }
-        var draftHidden by remember(tab.id, tab.hiddenColumns, showHideColsDialog) { mutableStateOf(tab.hiddenColumns) }
+        var draftHidden by remember(tab.id) { mutableStateOf(tab.hiddenColumns) }
+        LaunchedEffect(showHideColsDialog, tab.id) {
+            if (showHideColsDialog) {
+                draftHidden = tab.hiddenColumns
+            }
+        }
         HyperMorphDialog(
             visible = showHideColsDialog,
             anchor = hideColsAnchor,
             onDismissRequest = { showHideColsDialog = false },
             screenProtection = state.settings.screenProtection
         ) {
-            Text("Видимость колонок", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Text(
+                if (isRu) "Видимость колонок" else "Column Visibility",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                color = IdeColors.OnSurface
+            )
             Spacer(Modifier.height(10.dp))
             Column(
                 modifier = Modifier
@@ -1844,7 +1933,7 @@ fun TableDataTab(
                     style = HyperButtonStyle.TONAL,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                 ) {
-                    Text("Показать все колонки", fontSize = 11.sp)
+                    Text(if (isRu) "Показать все колонки" else "Show all columns", fontSize = 11.sp)
                 }
                 Spacer(Modifier.height(6.dp))
                 availableCols.forEach { col ->
@@ -1888,8 +1977,12 @@ fun TableDataTab(
     val isLocalSqlite = state.activeConnection?.type == DatabaseType.SQLITE
     deletingRow?.let { rowSnap ->
         TripleConfirmDeleteDialog(
-            title = "Удалить строку #${rowSnap.displayRowNum}",
-            description = "Запись #${rowSnap.displayRowNum} будет удалена из таблицы «${table.name}» (после удаления доступен откат ↩).",
+            title = if (isRu) "Удалить строку #${rowSnap.displayRowNum}" else "Delete row #${rowSnap.displayRowNum}",
+            description = if (isRu) {
+                "Запись #${rowSnap.displayRowNum} будет удалена из таблицы «${table.name}» (после удаления доступен откат ↩)."
+            } else {
+                "Row #${rowSnap.displayRowNum} will be deleted from table \"${table.name}\" (undo ↩ is available after deletion)."
+            },
             confirmMode = state.settings.deleteConfirmMode,
             allowSkipForLocal = isLocalSqlite,
             onConfirmFinal = {
@@ -1908,8 +2001,12 @@ fun TableDataTab(
     // 3-Step Bulk Delete Confirmation
     if (showBulkDeleteConfirm) {
         TripleConfirmDeleteDialog(
-            title = "Удалить ${tab.selectedRowIndices.size} строк",
-            description = "Выбранные ${tab.selectedRowIndices.size} записей будут удалены из таблицы «${table.name}» (после удаления доступен откат ↩).",
+            title = if (isRu) "Удалить ${tab.selectedRowIndices.size} строк" else "Delete ${tab.selectedRowIndices.size} rows",
+            description = if (isRu) {
+                "Выбранные ${tab.selectedRowIndices.size} записей будут удалены из таблицы «${table.name}» (после удаления доступен откат ↩)."
+            } else {
+                "Selected ${tab.selectedRowIndices.size} rows will be deleted from table \"${table.name}\" (undo ↩ is available after deletion)."
+            },
             confirmMode = state.settings.deleteConfirmMode,
             allowSkipForLocal = isLocalSqlite,
             onConfirmFinal = {
@@ -1932,6 +2029,7 @@ private fun StatLine(label: String, value: String) {
 @Composable
 private fun ColumnInfoCard(
     col: ColumnInfo,
+    isRu: Boolean,
     editable: Boolean = false,
     onRename: () -> Unit = {},
     onDrop: () -> Unit = {}
@@ -1984,11 +2082,21 @@ private fun ColumnInfoCard(
             }
             if (editable) {
                 IconButton(onClick = onRename, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Edit, contentDescription = "Переименовать", tint = IdeColors.OnSurfaceMuted, modifier = Modifier.size(17.dp))
+                    Icon(
+                        Icons.Default.Edit,
+                        contentDescription = if (isRu) "Переименовать" else "Rename",
+                        tint = IdeColors.OnSurfaceMuted,
+                        modifier = Modifier.size(17.dp)
+                    )
                 }
                 if (!col.isPrimaryKey) {
                     IconButton(onClick = onDrop, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = "Удалить колонку", tint = IdeColors.Error, modifier = Modifier.size(17.dp))
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = if (isRu) "Удалить колонку" else "Drop column",
+                            tint = IdeColors.Error,
+                            modifier = Modifier.size(17.dp)
+                        )
                     }
                 }
             }

@@ -1,19 +1,17 @@
 # Keep app models (enums & data classes serialized to JSON/prefs)
 -keep class com.droidbeaver.app.model.** { *; }
 
-# Keep Jetpack Compose runtime / UI essentials
--keep class androidx.compose.** { *; }
--dontwarn androidx.compose.**
-
-# Keep Biometric APIs
--keep class androidx.biometric.** { *; }
--dontwarn androidx.biometric.**
-
 # Keep JDBC drivers & SSH library
 -keep class org.postgresql.** { *; }
 -keep class org.mariadb.jdbc.** { *; }
 -keep class net.sourceforge.jtds.** { *; }
 -keep class com.jcraft.jsch.** { *; }
+-keep class com.jcraft.jsch.bc.** { *; }
+-keep class com.jcraft.jsch.jce.** { *; }
+-keep class com.jcraft.jsch.jcraft.** { *; }
+-keep class org.bouncycastle.jce.provider.** { *; }
+-keep class org.bouncycastle.crypto.** { *; }
+-dontwarn org.bouncycastle.jsse.**
 
 # Suppress R8 missing-class warnings for optional desktop/server/JNDI/Kerberos/logging classes referenced by JDBC & JSch
 -dontwarn javax.naming.**

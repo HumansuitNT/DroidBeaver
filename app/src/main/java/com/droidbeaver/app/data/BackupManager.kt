@@ -1,5 +1,6 @@
 package com.droidbeaver.app.data
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -12,6 +13,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import java.util.Locale
+import java.util.UUID
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -37,38 +40,50 @@ object BackupManager {
     private const val PBKDF2_ITERATIONS_V1 = 65_536
     private const val PBKDF2_ITERATIONS_V2 = 210_000
     private const val MAX_ENCRYPTED_BACKUP_CHARS = 10 * 1024 * 1024
+    private val ALLOWED_SQLITE_EXTENSIONS = setOf(".db", ".sqlite", ".sqlite3")
 
-    private fun deriveKey(password: String, salt: ByteArray, iterations: Int): SecretKeySpec {
+    private fun deriveKeyBytes(password: String, salt: ByteArray, iterations: Int): ByteArray {
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         val chars = password.toCharArray()
         val spec = PBEKeySpec(chars, salt, iterations, 256)
-        var encoded: ByteArray? = null
         return try {
-            encoded = factory.generateSecret(spec).encoded
-            SecretKeySpec(encoded, "AES")
+            factory.generateSecret(spec).encoded
         } finally {
             chars.fill('\u0000')
             spec.clearPassword()
-            encoded?.fill(0)
         }
+    }
+
+    private fun hasAllowedSqliteExtension(fileName: String): Boolean {
+        val lower = fileName.lowercase(Locale.ROOT)
+        return ALLOWED_SQLITE_EXTENSIONS.any { lower.endsWith(it) }
     }
 
     internal fun sanitizeSqliteFilePath(rawPath: String, allowedDbDir: File? = null): String {
         val trimmed = rawPath.trim()
         if (trimmed.isEmpty() || trimmed.contains('\u0000')) return ""
+        val segments = trimmed.split('/', '\\')
+        if (segments.any { it == ".." }) return ""
+        val baseName = segments.lastOrNull()?.trim().orEmpty()
+        if (baseName.isEmpty() || baseName == "." || baseName == ".." || !hasAllowedSqliteExtension(baseName)) {
+            return ""
+        }
         return runCatching {
-            val canonical = File(trimmed).canonicalFile
             if (allowedDbDir != null) {
                 val allowedCanonical = allowedDbDir.canonicalFile
+                val rebased = File(allowedCanonical, baseName).canonicalFile
                 val allowedPrefix = allowedCanonical.path.trimEnd(File.separatorChar) + File.separatorChar
-                if (canonical.path.startsWith(allowedPrefix)) canonical.path else ""
+                if (rebased.parentFile == allowedCanonical && rebased.path.startsWith(allowedPrefix)) {
+                    rebased.path
+                } else {
+                    ""
+                }
             } else {
+                val canonical = File(trimmed).canonicalFile
                 val normalized = canonical.path.replace('\\', '/')
                 val parent = canonical.parentFile?.path?.replace('\\', '/').orEmpty()
-                val isUnderAppDatabases = parent.endsWith("/files/databases") &&
-                    !trimmed.contains("..") &&
-                    normalized.startsWith("/")
-                if (isUnderAppDatabases) canonical.path else ""
+                val isUnderAppDatabases = parent.endsWith("/files/databases") && normalized.startsWith("/")
+                if (isUnderAppDatabases && hasAllowedSqliteExtension(canonical.name)) canonical.path else ""
             }
         }.getOrDefault("")
     }
@@ -124,19 +139,27 @@ object BackupManager {
 
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(
-            Cipher.ENCRYPT_MODE,
-            deriveKey(masterPassword, salt, PBKDF2_ITERATIONS_V2),
-            GCMParameterSpec(128, iv)
-        )
-        val encrypted = cipher.doFinal(root.toString().toByteArray(Charsets.UTF_8))
-
-        val combined = ByteArray(salt.size + iv.size + encrypted.size)
-        System.arraycopy(salt, 0, combined, 0, salt.size)
-        System.arraycopy(iv, 0, combined, salt.size, iv.size)
-        System.arraycopy(encrypted, 0, combined, salt.size + iv.size, encrypted.size)
-        return MAGIC_V2 + java.util.Base64.getEncoder().encodeToString(combined)
+        val aad = MAGIC_V2.toByteArray(Charsets.UTF_8)
+        val plainBytes = root.toString().toByteArray(Charsets.UTF_8)
+        val keyBytes = deriveKeyBytes(masterPassword, salt, PBKDF2_ITERATIONS_V2)
+        val keySpec = SecretKeySpec(keyBytes, "AES")
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            val encrypted = cipher.doFinal(plainBytes)
+            val combined = ByteArray(salt.size + iv.size + encrypted.size)
+            System.arraycopy(salt, 0, combined, 0, salt.size)
+            System.arraycopy(iv, 0, combined, salt.size, iv.size)
+            System.arraycopy(encrypted, 0, combined, salt.size + iv.size, encrypted.size)
+            MAGIC_V2 + java.util.Base64.getEncoder().encodeToString(combined)
+        } finally {
+            plainBytes.fill(0)
+            keyBytes.fill(0)
+            salt.fill(0)
+            iv.fill(0)
+            runCatching { keySpec.destroy() }
+        }
     }
 
     fun decryptBackup(
@@ -148,9 +171,9 @@ object BackupManager {
             "Файл бэкапа превышает максимальный размер 10 МБ"
         }
         val trimmed = encryptedContent.trim().removePrefix("\uFEFF")
-        val (payload, iterations) = when {
-            trimmed.startsWith(MAGIC_V2) -> trimmed.removePrefix(MAGIC_V2) to PBKDF2_ITERATIONS_V2
-            trimmed.startsWith(MAGIC_V1) -> trimmed.removePrefix(MAGIC_V1) to PBKDF2_ITERATIONS_V1
+        val (payload, iterations, isV2) = when {
+            trimmed.startsWith(MAGIC_V2) -> Triple(trimmed.removePrefix(MAGIC_V2), PBKDF2_ITERATIONS_V2, true)
+            trimmed.startsWith(MAGIC_V1) -> Triple(trimmed.removePrefix(MAGIC_V1), PBKDF2_ITERATIONS_V1, false)
             else -> throw IllegalArgumentException("Неверный формат файла бэкапа DroidBeaver")
         }
         val raw = java.util.Base64.getMimeDecoder().decode(payload)
@@ -159,17 +182,38 @@ object BackupManager {
         val salt = raw.copyOfRange(0, 16)
         val iv = raw.copyOfRange(16, 28)
         val ciphertext = raw.copyOfRange(28, raw.size)
+        val keyBytes = deriveKeyBytes(masterPassword, salt, iterations)
+        val keySpec = SecretKeySpec(keyBytes, "AES")
+        var plainBytes: ByteArray? = null
 
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            deriveKey(masterPassword, salt, iterations),
-            GCMParameterSpec(128, iv)
-        )
         val plain = try {
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        } catch (e: AEADBadTagException) {
-            throw IllegalArgumentException("Неверный пароль / Wrong password", e)
+            val gcmSpec = GCMParameterSpec(128, iv)
+            val decrypted = try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, keySpec, gcmSpec)
+                if (isV2) cipher.updateAAD(MAGIC_V2.toByteArray(Charsets.UTF_8))
+                cipher.doFinal(ciphertext)
+            } catch (aadErr: AEADBadTagException) {
+                if (!isV2) throw IllegalArgumentException("Неверный пароль / Wrong password", aadErr)
+                // Legacy V2 backups created prior to AAD binding
+                try {
+                    val legacyCipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    legacyCipher.init(Cipher.DECRYPT_MODE, keySpec, gcmSpec)
+                    legacyCipher.doFinal(ciphertext)
+                } catch (e: AEADBadTagException) {
+                    throw IllegalArgumentException("Неверный пароль / Wrong password", e)
+                }
+            }
+            plainBytes = decrypted
+            String(decrypted, Charsets.UTF_8)
+        } finally {
+            plainBytes?.fill(0)
+            keyBytes.fill(0)
+            salt.fill(0)
+            iv.fill(0)
+            ciphertext.fill(0)
+            raw.fill(0)
+            runCatching { keySpec.destroy() }
         }
         val root = JSONObject(plain)
         val allowedSqliteDir = context?.let { File(it.filesDir, "databases") }
@@ -178,7 +222,38 @@ object BackupManager {
         val cArr = root.optJSONArray("connections") ?: JSONArray()
         for (i in 0 until cArr.length()) {
             val o = cArr.optJSONObject(i) ?: continue
+            val id = o.optString("id").trim().ifBlank { UUID.randomUUID().toString() }
             val type = runCatching { DatabaseType.valueOf(o.optString("type", "SQLITE")) }.getOrDefault(DatabaseType.SQLITE)
+            val rawHost = o.optString("host", if (type == DatabaseType.SQLITE) "" else "127.0.0.1").trim()
+            val host = if (type == DatabaseType.SQLITE) {
+                if (rawHost.isEmpty() || DataImporter.isValidHost(rawHost)) rawHost else ""
+            } else {
+                require(DataImporter.isValidHost(rawHost)) { "Некорректный хост в бэкапе: $rawHost" }
+                rawHost
+            }
+            val port = if (type == DatabaseType.SQLITE) {
+                0
+            } else {
+                val p = o.optInt("port", type.defaultPort)
+                require(p in 1..65535) { "Некорректный порт в бэкапе: $p" }
+                p
+            }
+            val useSsh = o.optBoolean("useSsh", false)
+            val rawSshHost = o.optString("sshHost", "").trim()
+            val sshHost = if (useSsh || rawSshHost.isNotEmpty()) {
+                require(DataImporter.isValidHost(rawSshHost)) { "Некорректный SSH-хост в бэкапе: $rawSshHost" }
+                rawSshHost
+            } else {
+                ""
+            }
+            val rawSshPort = o.optInt("sshPort", 22)
+            val sshPort = if (useSsh) {
+                require(rawSshPort in 1..65535) { "Некорректный SSH-порт в бэкапе: $rawSshPort" }
+                rawSshPort
+            } else {
+                if (rawSshPort in 1..65535) rawSshPort else 22
+            }
+
             val legacyUseSsl = o.optBoolean("useSsl", false)
             val rawSslMode = o.optString("sslMode", "")
             val sslMode = if (rawSslMode.isNotBlank()) {
@@ -194,11 +269,11 @@ object BackupManager {
             }
             conns.add(
                 ConnectionConfig(
-                    id = o.optString("id"),
+                    id = id,
                     name = o.optString("name", "DB"),
                     type = type,
-                    host = o.optString("host", "127.0.0.1"),
-                    port = o.optInt("port", type.defaultPort),
+                    host = host,
+                    port = port,
                     database = o.optString("database", ""),
                     username = o.optString("username", ""),
                     password = o.optString("password", ""),
@@ -207,9 +282,9 @@ object BackupManager {
                     sslMode = sslMode,
                     readOnly = o.optBoolean("readOnly", false),
                     envTag = runCatching { EnvironmentTag.valueOf(o.optString("envTag", "NONE")) }.getOrDefault(EnvironmentTag.NONE),
-                    useSsh = o.optBoolean("useSsh", false),
-                    sshHost = o.optString("sshHost", ""),
-                    sshPort = o.optInt("sshPort", 22),
+                    useSsh = useSsh,
+                    sshHost = sshHost,
+                    sshPort = sshPort,
                     sshUsername = o.optString("sshUsername", ""),
                     sshPassword = o.optString("sshPassword", ""),
                     sshPrivateKey = o.optString("sshPrivateKey", "")
@@ -223,7 +298,7 @@ object BackupManager {
             val o = sArr.optJSONObject(i) ?: continue
             scripts.add(
                 SavedScript(
-                    id = o.optString("id"),
+                    id = o.optString("id").trim().ifBlank { UUID.randomUUID().toString() },
                     title = o.optString("title", "Script"),
                     sql = o.optString("sql", ""),
                     updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
@@ -285,15 +360,17 @@ object BackupManager {
     }
 
     fun cleanupOldBackupFiles(context: Context) {
-        val dir = File(context.cacheDir, "exports")
-        if (!dir.exists()) return
-        dir.listFiles { f -> f.isFile && f.name.endsWith(".dbb", ignoreCase = true) }?.forEach { file ->
-            runCatching { file.delete() }
+        listOf("backups", "exports").forEach { subDir ->
+            val dir = File(context.cacheDir, subDir)
+            if (!dir.exists()) return@forEach
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".dbb", ignoreCase = true) }?.forEach { file ->
+                runCatching { file.delete() }
+            }
         }
     }
 
     fun shareEncryptedBackup(context: Context, encryptedText: String): Result<Unit> = runCatching {
-        val dir = File(context.cacheDir, "exports")
+        val dir = File(context.cacheDir, "backups")
         if (!dir.exists()) dir.mkdirs()
         cleanupOldBackupFiles(context)
         val file = File(dir, "droidbeaver_backup_${System.currentTimeMillis()}.dbb")
@@ -303,10 +380,12 @@ object BackupManager {
             type = "application/octet-stream"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, file.name)
+            clipData = ClipData.newRawUri("", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(Intent.createChooser(intent, "Сохранить зашифрованный бэкап").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            clipData = ClipData.newRawUri("", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         })
     }
 }

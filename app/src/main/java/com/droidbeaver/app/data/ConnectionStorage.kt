@@ -3,6 +3,7 @@ package com.droidbeaver.app.data
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.Settings
 import com.droidbeaver.app.engine.DemoDatabaseSeeder
 import com.droidbeaver.app.engine.KnownHostStore
 import com.droidbeaver.app.model.AccentPreset
@@ -29,11 +30,66 @@ import java.io.File
 class ConnectionStorage(private val context: Context) : KnownHostStore {
 
     private val prefs = context.getSharedPreferences("droidbeaver_prefs", Context.MODE_PRIVATE)
+    private val historyLock = Any()
+    private val secretBlobLock = Any()
+    private val undecryptableSecretBlobs = mutableMapOf<String, String>()
+
+    fun hasUndecryptableSecret(connectionId: String, field: String? = null): Boolean =
+        synchronized(secretBlobLock) {
+            if (field != null) {
+                undecryptableSecretBlobs.containsKey("$connectionId:$field")
+            } else {
+                undecryptableSecretBlobs.keys.any { it.startsWith("$connectionId:") }
+            }
+        }
+
+    fun clearPreservedSecret(connectionId: String, field: String) {
+        synchronized(secretBlobLock) {
+            undecryptableSecretBlobs.remove("$connectionId:$field")
+        }
+    }
+
+    private fun encodeSecret(connectionId: String, field: String, plainValue: String): String {
+        if (plainValue.isNotEmpty()) {
+            if (connectionId.isNotBlank()) {
+                synchronized(secretBlobLock) {
+                    undecryptableSecretBlobs.remove("$connectionId:$field")
+                }
+            }
+            return SecureVault.encrypt(plainValue)
+        }
+        if (connectionId.isNotBlank()) {
+            val preserved = synchronized(secretBlobLock) {
+                undecryptableSecretBlobs["$connectionId:$field"]
+            }
+            if (!preserved.isNullOrEmpty()) return preserved
+        }
+        return ""
+    }
+
+    private fun decodeSecret(
+        connectionId: String,
+        field: String,
+        rawValue: String,
+        freshUndecryptable: MutableMap<String, String>
+    ): Pair<String, Boolean> {
+        return when (val outcome = SecureVault.decryptDetailed(rawValue)) {
+            is SecureVault.DecryptOutcome.Plaintext -> outcome.value to false
+            is SecureVault.DecryptOutcome.LegacyPlaintext -> outcome.value to outcome.value.isNotEmpty()
+            SecureVault.DecryptOutcome.Failed -> {
+                if (connectionId.isNotBlank() && SecureVault.isEncryptedBlob(rawValue)) {
+                    freshUndecryptable["$connectionId:$field"] = rawValue
+                }
+                "" to false
+            }
+        }
+    }
 
     fun loadConnections(): List<ConnectionConfig> {
         val initialized = prefs.getBoolean(KEY_INITIALIZED, false)
         val raw = prefs.getString(KEY_CONNECTIONS, null)
         val (list, needsEncryptionMigration) = if (raw.isNullOrBlank()) {
+            synchronized(secretBlobLock) { undecryptableSecretBlobs.clear() }
             mutableListOf<ConnectionConfig>() to false
         } else {
             parseConnectionsWithMigrationCheck(raw)
@@ -58,6 +114,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
     }
 
     fun saveConnections(connections: List<ConnectionConfig>) {
+        val activeIds = connections.mapNotNullTo(mutableSetOf()) { it.id.takeIf(String::isNotBlank) }
         val arr = JSONArray()
         connections.forEach { c ->
             val effectiveSsl = c.effectiveSslMode()
@@ -70,7 +127,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                     put("port", c.port)
                     put("database", c.database)
                     put("username", c.username)
-                    put("password", SecureVault.encrypt(c.password))
+                    put("password", encodeSecret(c.id, "password", c.password))
                     put("filePath", c.filePath)
                     put("useSsl", effectiveSsl != SslMode.DISABLE)
                     put("sslMode", effectiveSsl.name)
@@ -80,30 +137,37 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                     put("sshHost", c.sshHost)
                     put("sshPort", c.sshPort)
                     put("sshUsername", c.sshUsername)
-                    put("sshPassword", SecureVault.encrypt(c.sshPassword))
-                    put("sshPrivateKey", SecureVault.encrypt(c.sshPrivateKey))
+                    put("sshPassword", encodeSecret(c.id, "sshPassword", c.sshPassword))
+                    put("sshPrivateKey", encodeSecret(c.id, "sshPrivateKey", c.sshPrivateKey))
                     put("createdAt", c.createdAt)
                 }
             )
+        }
+        synchronized(secretBlobLock) {
+            undecryptableSecretBlobs.keys.removeAll { key ->
+                key.substringBeforeLast(':') !in activeIds
+            }
         }
         prefs.edit().putString(KEY_CONNECTIONS, arr.toString()).apply()
     }
 
     private fun parseConnectionsWithMigrationCheck(raw: String): Pair<MutableList<ConnectionConfig>, Boolean> {
         val out = mutableListOf<ConnectionConfig>()
+        val freshUndecryptable = mutableMapOf<String, String>()
         var hasUnencryptedSecret = false
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out to false
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id")
             val type = runCatching { DatabaseType.valueOf(obj.optString("type", "SQLITE")) }
                 .getOrDefault(DatabaseType.SQLITE)
             val rawPassword = obj.optString("password", "")
             val rawSshPassword = obj.optString("sshPassword", "")
             val rawSshPrivateKey = obj.optString("sshPrivateKey", "")
-            if ((rawPassword.isNotEmpty() && !SecureVault.isEncrypted(rawPassword)) ||
-                (rawSshPassword.isNotEmpty() && !SecureVault.isEncrypted(rawSshPassword)) ||
-                (rawSshPrivateKey.isNotEmpty() && !SecureVault.isEncrypted(rawSshPrivateKey))
-            ) {
+            val (password, pwLegacy) = decodeSecret(id, "password", rawPassword, freshUndecryptable)
+            val (sshPassword, sshPwLegacy) = decodeSecret(id, "sshPassword", rawSshPassword, freshUndecryptable)
+            val (sshPrivateKey, sshKeyLegacy) = decodeSecret(id, "sshPrivateKey", rawSshPrivateKey, freshUndecryptable)
+            if (pwLegacy || sshPwLegacy || sshKeyLegacy) {
                 hasUnencryptedSecret = true
             }
             val legacyUseSsl = obj.optBoolean("useSsl", false)
@@ -116,14 +180,14 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             }
             out.add(
                 ConnectionConfig(
-                    id = obj.optString("id"),
+                    id = id,
                     name = obj.optString("name", "Без названия"),
                     type = type,
                     host = obj.optString("host", "10.0.2.2"),
                     port = obj.optInt("port", type.defaultPort),
                     database = obj.optString("database", ""),
                     username = obj.optString("username", ""),
-                    password = SecureVault.decrypt(rawPassword),
+                    password = password,
                     filePath = obj.optString("filePath", ""),
                     useSsl = sslMode != SslMode.DISABLE,
                     sslMode = sslMode,
@@ -134,11 +198,15 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                     sshHost = obj.optString("sshHost", ""),
                     sshPort = obj.optInt("sshPort", 22),
                     sshUsername = obj.optString("sshUsername", ""),
-                    sshPassword = SecureVault.decrypt(rawSshPassword),
-                    sshPrivateKey = SecureVault.decrypt(rawSshPrivateKey),
+                    sshPassword = sshPassword,
+                    sshPrivateKey = sshPrivateKey,
                     createdAt = obj.optLong("createdAt", System.currentTimeMillis())
                 )
             )
+        }
+        synchronized(secretBlobLock) {
+            undecryptableSecretBlobs.clear()
+            undecryptableSecretBlobs.putAll(freshUndecryptable)
         }
         return out to hasUnencryptedSecret
     }
@@ -169,7 +237,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         return out
     }
 
-    fun addHistoryItem(item: QueryHistoryItem, limit: Int = 100): List<QueryHistoryItem> {
+    fun addHistoryItem(item: QueryHistoryItem, limit: Int = 100): List<QueryHistoryItem> = synchronized(historyLock) {
         val updated = (listOf(item) + loadHistory()).take(limit.coerceIn(10, 500))
         val arr = JSONArray()
         updated.forEach { h ->
@@ -186,10 +254,10 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             )
         }
         prefs.edit().putString(KEY_HISTORY, SecureVault.encrypt(arr.toString())).apply()
-        return updated
+        updated
     }
 
-    fun clearHistory() {
+    fun clearHistory() = synchronized(historyLock) {
         prefs.edit().remove(KEY_HISTORY).apply()
     }
 
@@ -233,8 +301,19 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
 
     fun loadFilterPresets(): List<SavedFilterPreset> {
         val raw = prefs.getString(KEY_FILTER_PRESETS, null) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+        val json = when (val outcome = SecureVault.decryptDetailed(raw)) {
+            is SecureVault.DecryptOutcome.Plaintext -> outcome.value
+            is SecureVault.DecryptOutcome.LegacyPlaintext -> {
+                if (outcome.value.isNotBlank()) {
+                    runCatching { prefs.edit().putString(KEY_FILTER_PRESETS, SecureVault.encrypt(outcome.value)).apply() }
+                }
+                outcome.value
+            }
+            SecureVault.DecryptOutcome.Failed -> return emptyList()
+        }
         val out = mutableListOf<SavedFilterPreset>()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return out
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return out
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val colsArr = o.optJSONArray("searchColumns") ?: JSONArray()
@@ -270,7 +349,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                 }
             )
         }
-        prefs.edit().putString(KEY_FILTER_PRESETS, arr.toString()).apply()
+        prefs.edit().putString(KEY_FILTER_PRESETS, SecureVault.encrypt(arr.toString())).apply()
     }
 
     fun hasPin(): Boolean {
@@ -321,26 +400,59 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         return PinSecurityHelper.verifyPinHash(pin, migratedHash)
     }
 
-    fun getPinFailedAttempts(): Int = prefs.getInt(KEY_PIN_FAILED_ATTEMPTS, 0).coerceAtLeast(0)
+    private fun readBootCount(): Int = runCatching {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
 
-    fun getPinLockoutRemainingMs(nowElapsedMs: Long, nowWallMs: Long): Long {
-        val durationMs = prefs.getLong(KEY_PIN_LOCKOUT_DURATION_MS, 0L)
-        if (durationMs <= 0L) return 0L
-        val untilElapsed = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED, 0L)
-        val setElapsed = prefs.getLong(KEY_PIN_LOCKOUT_SET_ELAPSED, 0L)
-        val untilWall = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_WALL, 0L)
-
-        val wallRemaining = (untilWall - nowWallMs).coerceIn(0L, durationMs)
-        return if (nowElapsedMs >= setElapsed) {
-            val elapsedRemaining = (untilElapsed - nowElapsedMs).coerceIn(0L, durationMs)
-            maxOf(elapsedRemaining, wallRemaining)
-        } else {
-            // Monotonic clock reset across reboot; rely on bounded wall-clock deadline
-            wallRemaining
-        }
+    private fun clearLockoutWindow() {
+        prefs.edit()
+            .remove(KEY_PIN_LOCKOUT_SET_ELAPSED)
+            .remove(KEY_PIN_LOCKOUT_UNTIL_ELAPSED)
+            .remove(KEY_PIN_LOCKOUT_UNTIL_WALL)
+            .remove(KEY_PIN_LOCKOUT_DURATION_MS)
+            .remove(KEY_PIN_LOCKOUT_BOOT_COUNT)
+            .commit()
     }
 
-    fun recordPinFailure(nowElapsedMs: Long, nowWallMs: Long): Long {
+    fun getPinFailedAttempts(): Int = prefs.getInt(KEY_PIN_FAILED_ATTEMPTS, 0).coerceAtLeast(0)
+
+    fun getPinLockoutRemainingMs(
+        nowElapsedMs: Long,
+        nowWallMs: Long,
+        currentBootCount: Int = readBootCount()
+    ): Long {
+        val durationMs = prefs.getLong(KEY_PIN_LOCKOUT_DURATION_MS, 0L)
+        if (durationMs <= 0L) return 0L
+        val savedBootCount = prefs.getInt(KEY_PIN_LOCKOUT_BOOT_COUNT, Int.MIN_VALUE)
+        val untilElapsed = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED, 0L)
+        val setElapsed = prefs.getLong(KEY_PIN_LOCKOUT_SET_ELAPSED, 0L)
+
+        val bootChanged = (currentBootCount >= 0 && savedBootCount != Int.MIN_VALUE && savedBootCount != currentBootCount) ||
+            nowElapsedMs < setElapsed
+        if (bootChanged) {
+            // Reboot detected while locked out: enforce a fresh monotonic lockout window on the new boot
+            prefs.edit()
+                .putLong(KEY_PIN_LOCKOUT_SET_ELAPSED, nowElapsedMs)
+                .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED, nowElapsedMs + durationMs)
+                .putLong(KEY_PIN_LOCKOUT_UNTIL_WALL, nowWallMs + durationMs)
+                .putInt(KEY_PIN_LOCKOUT_BOOT_COUNT, currentBootCount)
+                .commit()
+            return durationMs
+        }
+
+        // Same boot: trust ONLY monotonic elapsedRealtime() so wall-clock rollback cannot freeze lockout
+        val elapsedRemaining = (untilElapsed - nowElapsedMs).coerceIn(0L, durationMs)
+        if (elapsedRemaining <= 0L) {
+            clearLockoutWindow()
+        }
+        return elapsedRemaining
+    }
+
+    fun recordPinFailure(
+        nowElapsedMs: Long,
+        nowWallMs: Long,
+        currentBootCount: Int = readBootCount()
+    ): Long {
         val attempts = getPinFailedAttempts() + 1
         val lockoutMs = when {
             attempts < 5 -> 0L
@@ -355,6 +467,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                 .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED, nowElapsedMs + lockoutMs)
                 .putLong(KEY_PIN_LOCKOUT_UNTIL_WALL, nowWallMs + lockoutMs)
                 .putLong(KEY_PIN_LOCKOUT_DURATION_MS, lockoutMs)
+                .putInt(KEY_PIN_LOCKOUT_BOOT_COUNT, currentBootCount)
         }
         editor.commit()
         return lockoutMs
@@ -367,6 +480,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             .remove(KEY_PIN_LOCKOUT_UNTIL_ELAPSED)
             .remove(KEY_PIN_LOCKOUT_UNTIL_WALL)
             .remove(KEY_PIN_LOCKOUT_DURATION_MS)
+            .remove(KEY_PIN_LOCKOUT_BOOT_COUNT)
             .commit()
     }
 
@@ -403,7 +517,6 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             sqlAutocomplete = prefs.getBoolean(KEY_SQL_AUTOCOMPLETE, true),
             historyLimit = prefs.getInt(KEY_HISTORY_LIMIT, 100).coerceIn(20, 500),
             lockEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, false),
-            pinCode = "",
             autoLockSeconds = prefs.getInt(KEY_AUTO_LOCK_SEC, 60),
             autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATES, true),
             screenProtection = prefs.getBoolean(KEY_SCREEN_PROTECTION, false),
@@ -418,7 +531,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
     }
 
     fun saveSettings(s: AppSettings) {
-        val editor = prefs.edit()
+        prefs.edit()
             .putString(KEY_THEME_MODE, s.themeMode.name)
             .putString(KEY_ACCENT, s.accentPreset.name)
             .putString(KEY_LANGUAGE, s.language.name)
@@ -440,21 +553,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             .putBoolean(KEY_SCREEN_PROTECTION, s.screenProtection)
             .putString(KEY_LIQUID_GLASS_STYLE, s.liquidGlassStyle.name)
             .putString(KEY_LIQUID_MOTION_PRESET, s.liquidMotionPreset.name)
-
-        if (s.pinCode.isNotEmpty()) {
-            val stored = if (PinSecurityHelper.isPinHash(s.pinCode)) {
-                s.pinCode
-            } else {
-                val chars = s.pinCode.toCharArray()
-                try {
-                    PinSecurityHelper.hashPin(chars)
-                } finally {
-                    chars.fill('\u0000')
-                }
-            }
-            editor.putString(KEY_PIN_CODE, stored)
-        }
-        editor.apply()
+            .apply()
     }
 
     override fun getKnownHostFingerprint(host: String, port: Int): String? {
@@ -531,6 +630,31 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         prefs.edit().putString(KEY_LAST_RELEASE_TAG, tag).apply()
     }
 
+    private fun truncateUtf8Bytes(fileName: String, maxBytes: Int): String {
+        if (fileName.toByteArray(Charsets.UTF_8).size <= maxBytes) return fileName
+        val dotIdx = fileName.lastIndexOf('.')
+        val ext = if (dotIdx > 0 && fileName.length - dotIdx <= 16) fileName.substring(dotIdx) else ""
+        val extBytes = ext.toByteArray(Charsets.UTF_8).size
+        val base = if (ext.isNotEmpty()) fileName.substring(0, dotIdx) else fileName
+        val budget = (maxBytes - extBytes).coerceAtLeast(1)
+        val sb = StringBuilder()
+        var used = 0
+        var i = 0
+        while (i < base.length) {
+            val cp = base.codePointAt(i)
+            val charStr = String(Character.toChars(cp))
+            val charBytes = charStr.toByteArray(Charsets.UTF_8).size
+            if (used + charBytes > budget) break
+            sb.append(charStr)
+            used += charBytes
+            i += Character.charCount(cp)
+        }
+        val truncatedBase = sb.toString().ifBlank { "db" }
+        return (truncatedBase + ext).let {
+            if (it.toByteArray(Charsets.UTF_8).size <= maxBytes) it else "imported.db"
+        }
+    }
+
     private fun resolveUniqueFile(dir: File, fileName: String): File {
         val candidate = File(dir, fileName)
         if (!candidate.exists()) return candidate
@@ -568,10 +692,13 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             throw IllegalArgumentException("Файл SQLite превышает максимальный размер 250 МБ")
         }
 
-        val safeName = File(displayName).name
-            .replace(Regex("[/\\\\\\u0000]"), "_")
+        val rawBaseName = displayName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[/\\\\\\u0000-\\u001F]"), "_")
             .takeIf { it.isNotBlank() && it != "." && it != ".." }
             ?: "imported_${System.currentTimeMillis()}.db"
+        val safeName = truncateUtf8Bytes(rawBaseName, MAX_SQLITE_FILENAME_BYTES)
 
         val target = resolveUniqueFile(dbDir, safeName)
         require(target.canonicalFile.parentFile == dbDir.canonicalFile) {
@@ -579,6 +706,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         }
 
         val tempFile = File(dbDir, ".${target.name}.${System.nanoTime()}.tmp")
+        var targetCreated = false
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 // Validate 16-byte SQLite 3 magic header BEFORE writing the rest of the file
@@ -600,7 +728,8 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         val read = input.read(buf)
-                        if (read <= 0) break
+                        if (read < 0) break
+                        if (read == 0) continue
                         totalBytes += read
                         if (totalBytes > MAX_SQLITE_IMPORT_BYTES) {
                             throw IllegalArgumentException("Файл SQLite превышает максимальный размер 250 МБ")
@@ -611,18 +740,25 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
             } ?: error("Не удалось открыть выбранный файл")
 
             if (!tempFile.renameTo(target)) {
+                targetCreated = true
                 tempFile.copyTo(target, overwrite = false)
                 tempFile.delete()
+            } else {
+                targetCreated = true
             }
             target
         } catch (e: Exception) {
             runCatching { tempFile.delete() }
+            if (targetCreated) {
+                runCatching { target.delete() }
+            }
             throw e
         }
     }
 
     companion object {
         private const val MAX_SQLITE_IMPORT_BYTES = 250L * 1024L * 1024L
+        private const val MAX_SQLITE_FILENAME_BYTES = 180
 
         private const val KEY_INITIALIZED = "initialized_demo"
         private const val KEY_CONNECTIONS = "connections_json"
@@ -652,6 +788,7 @@ class ConnectionStorage(private val context: Context) : KnownHostStore {
         private const val KEY_PIN_LOCKOUT_UNTIL_ELAPSED = "pin_lockout_until_elapsed"
         private const val KEY_PIN_LOCKOUT_UNTIL_WALL = "pin_lockout_until_wall"
         private const val KEY_PIN_LOCKOUT_DURATION_MS = "pin_lockout_duration_ms"
+        private const val KEY_PIN_LOCKOUT_BOOT_COUNT = "pin_lockout_boot_count"
         private const val KEY_AUTO_LOCK_SEC = "settings_auto_lock_sec"
         private const val KEY_AUTO_UPDATES = "settings_auto_updates"
         private const val KEY_SCREEN_PROTECTION = "settings_screen_protection"

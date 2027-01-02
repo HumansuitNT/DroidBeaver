@@ -4,7 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -17,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -24,15 +25,17 @@ import com.droidbeaver.app.model.DeleteConfirmMode
 import com.droidbeaver.app.model.ServerProcessInfo
 import com.droidbeaver.app.ui.AppUiState
 import com.droidbeaver.app.ui.L10n
+import com.droidbeaver.app.ui.LocalAppStrings
 import com.droidbeaver.app.ui.MainViewModel
+import com.droidbeaver.app.ui.RuStrings
 import com.droidbeaver.app.ui.components.HyperButton
 import com.droidbeaver.app.ui.components.HyperButtonStyle
-import com.droidbeaver.app.ui.components.HyperChip
 import com.droidbeaver.app.ui.components.HyperIconButton
 import com.droidbeaver.app.ui.components.LiquidFlowConfirmButton
 import com.droidbeaver.app.ui.components.LiquidFlowMenuButton
 import com.droidbeaver.app.ui.components.LiquidGlassChip
 import com.droidbeaver.app.ui.components.LiquidMenuEntry
+import com.droidbeaver.app.ui.components.LocalLiquidFlowController
 import com.droidbeaver.app.ui.components.TripleConfirmDeleteDialog
 import com.droidbeaver.app.ui.theme.IdeColors
 import kotlinx.coroutines.delay
@@ -44,15 +47,41 @@ fun ServerMonitorTab(
     viewModel: MainViewModel
 ) {
     val str = L10n
+    val isRu = LocalAppStrings.current == RuStrings
+    val killLabel = if (isRu) "Завершить" else "KILL"
     var killCandidate by remember { mutableStateOf<ServerProcessInfo?>(null) }
+    val hasActiveLiquidPopup = LocalLiquidFlowController.current?.activeSession != null
+    val isRefreshPaused = killCandidate != null || hasActiveLiquidPopup
 
-    LaunchedEffect(state.monitorAutoRefreshSec) {
+    LaunchedEffect(state.monitorAutoRefreshSec, isRefreshPaused) {
         val sec = state.monitorAutoRefreshSec
-        if (sec > 0) {
+        if (sec > 0 && !isRefreshPaused) {
             while (true) {
                 delay(sec * 1000L)
                 viewModel.loadServerMonitor()
             }
+        }
+    }
+
+    val monitor = state.serverMonitor
+    val keyedProcesses = remember(monitor?.processes) {
+        val seen = hashMapOf<String, Int>()
+        monitor?.processes.orEmpty().map { proc ->
+            val base = proc.id.ifBlank { "${proc.user}@${proc.host}:${proc.db}:${proc.query.hashCode()}" }
+            val count = seen.getOrDefault(base, 0)
+            seen[base] = count + 1
+            val key = if (count == 0) "P_$base" else "P_${base}_$count"
+            key to proc
+        }
+    }
+    val keyedTables = remember(monitor?.largestTables) {
+        val seen = hashMapOf<String, Int>()
+        monitor?.largestTables.orEmpty().map { tbl ->
+            val base = tbl.tableName
+            val count = seen.getOrDefault(base, 0)
+            seen[base] = count + 1
+            val key = if (count == 0) "T_$base" else "T_${base}_$count"
+            key to tbl
         }
     }
 
@@ -78,12 +107,21 @@ fun ServerMonitorTab(
                 modifier = Modifier.weight(1f)
             )
             // Live Auto-Refresh Liquid Flow menu (Off / 5s / 10s / 30s)
-            val monLiveLabel = if (state.monitorAutoRefreshSec == 0) str.autoRefreshOff else "Live: ${state.monitorAutoRefreshSec}s"
+            val monLiveLabel = when {
+                state.monitorAutoRefreshSec == 0 -> str.autoRefreshOff
+                isRu -> "Авто: ${state.monitorAutoRefreshSec}с"
+                else -> "Live: ${state.monitorAutoRefreshSec}s"
+            }
             LiquidFlowMenuButton(
                 entries = listOf(0, 5, 10, 30).map { sec ->
+                    val entryLabel = when {
+                        sec == 0 -> str.autoRefreshOff
+                        isRu -> "Авто: ${sec}с"
+                        else -> "Live: ${sec}s"
+                    }
                     LiquidMenuEntry.Action(
                         id = "mon_live_$sec",
-                        label = if (sec == 0) str.autoRefreshOff else "Live: ${sec}s",
+                        label = entryLabel,
                         checked = state.monitorAutoRefreshSec == sec,
                         tint = if (sec > 0 && state.monitorAutoRefreshSec == sec) IdeColors.Success else null,
                         onClick = { viewModel.setMonitorAutoRefresh(sec) }
@@ -124,14 +162,62 @@ fun ServerMonitorTab(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = IdeColors.Primary)
         }
 
-        val monitor = state.serverMonitor
         if (monitor == null && !state.isLoadingMonitor) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                HyperButton(
-                    onClick = { viewModel.loadServerMonitor() },
-                    style = HyperButtonStyle.FILLED
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.widthIn(max = 360.dp)
                 ) {
-                    Text(str.loadServerStatus, fontWeight = FontWeight.SemiBold)
+                    val errorHint = state.connectionError ?: state.statusBanner
+                    if (!errorHint.isNullOrBlank()) {
+                        val isError = state.connectionError != null
+                        Surface(
+                            color = if (isError) {
+                                IdeColors.Error.copy(alpha = 0.14f)
+                            } else {
+                                IdeColors.SurfaceVariant.copy(alpha = 0.7f)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    if (isError) IdeColors.Error.copy(alpha = 0.45f) else IdeColors.Border,
+                                    RoundedCornerShape(12.dp)
+                                )
+                        ) {
+                            Text(
+                                text = errorHint,
+                                color = if (isError) IdeColors.Error else IdeColors.OnSurface,
+                                fontSize = 12.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = if (isRu) {
+                                "Состояние сервера ещё не загружено"
+                            } else {
+                                "Server status has not been loaded yet"
+                            },
+                            color = IdeColors.OnSurfaceMuted,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    HyperButton(
+                        onClick = { viewModel.loadServerMonitor() },
+                        style = HyperButtonStyle.FILLED
+                    ) {
+                        Text(str.loadServerStatus, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         } else if (monitor != null) {
@@ -168,16 +254,16 @@ fun ServerMonitorTab(
                 }
 
                 // Active Processes
-                if (monitor.processes.isNotEmpty()) {
+                if (keyedProcesses.isNotEmpty()) {
                     item {
                         Text(
-                            "${str.activeProcesses} (${monitor.processes.size})",
+                            "${str.activeProcesses} (${keyedProcesses.size})",
                             color = IdeColors.OnSurfaceMuted,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    itemsIndexed(monitor.processes, key = { idx, proc -> "P_${idx}_${proc.id}" }) { _, proc ->
+                    items(keyedProcesses, key = { it.first }) { (_, proc) ->
                         Surface(
                             color = IdeColors.Surface,
                             shape = RoundedCornerShape(12.dp),
@@ -214,13 +300,13 @@ fun ServerMonitorTab(
                                 if (!state.isReadOnly && proc.id.isNotBlank()) {
                                     if (state.settings.deleteConfirmMode == DeleteConfirmMode.SINGLE) {
                                         LiquidFlowConfirmButton(
-                                            title = "KILL #${proc.id}",
+                                            title = "${str.killProcessTitle} #${proc.id}",
                                             description = "${proc.user}: ${proc.query.take(80)}",
-                                            confirmLabel = "KILL",
+                                            confirmLabel = killLabel,
                                             cancelLabel = str.cancel,
                                             onConfirm = { viewModel.killServerProcess(proc.id) },
                                             icon = Icons.Default.Close,
-                                            contentDescription = "KILL",
+                                            contentDescription = killLabel,
                                             inactiveTint = IdeColors.Error,
                                             activeColor = IdeColors.Error,
                                             size = 32.dp,
@@ -230,7 +316,7 @@ fun ServerMonitorTab(
                                     } else {
                                         HyperIconButton(
                                             icon = Icons.Default.Close,
-                                            contentDescription = "KILL",
+                                            contentDescription = killLabel,
                                             onClick = { killCandidate = proc },
                                             active = true,
                                             activeColor = IdeColors.Error,
@@ -245,17 +331,17 @@ fun ServerMonitorTab(
                 }
 
                 // Top Largest Tables
-                if (monitor.largestTables.isNotEmpty()) {
+                if (keyedTables.isNotEmpty()) {
                     item {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "${str.largestTables} (${monitor.largestTables.size})",
+                            "${str.largestTables} (${keyedTables.size})",
                             color = IdeColors.OnSurfaceMuted,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    itemsIndexed(monitor.largestTables, key = { idx, tbl -> "T_${idx}_${tbl.tableName}" }) { _, tbl ->
+                    items(keyedTables, key = { it.first }) { (_, tbl) ->
                         Surface(
                             color = IdeColors.Surface,
                             shape = RoundedCornerShape(8.dp),
@@ -293,7 +379,7 @@ fun ServerMonitorTab(
 
     killCandidate?.let { proc ->
         TripleConfirmDeleteDialog(
-            title = "${str.killProcessTitle} #${proc.id} (KILL)",
+            title = "${str.killProcessTitle} #${proc.id}",
             description = "${str.killProcessDescPrefix} #${proc.id} (${proc.user})?\n\n${proc.query.take(120)}",
             confirmMode = state.settings.deleteConfirmMode,
             onConfirmFinal = {

@@ -1,5 +1,6 @@
 package com.droidbeaver.app.data
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -21,11 +22,12 @@ object DataExporter {
         result: QueryResult,
         tableName: String,
         format: ExportFormat,
-        dbType: DatabaseType = DatabaseType.MYSQL
+        dbType: DatabaseType = DatabaseType.MYSQL,
+        schema: String? = null
     ): String = when (format) {
         ExportFormat.CSV -> toCsv(result)
         ExportFormat.JSON -> toJson(result)
-        ExportFormat.SQL -> toSqlInserts(result, tableName, dbType)
+        ExportFormat.SQL -> toSqlInserts(result, tableName, dbType, schema)
     }
 
     private fun deduplicateColumnLabels(columns: List<String>): List<String> {
@@ -57,41 +59,55 @@ object DataExporter {
         return obj.toString(2)
     }
 
-    private fun isBlobPlaceholder(value: String?): Boolean =
-        value != null && value.startsWith("<BLOB ") && value.endsWith(" bytes>")
-
     fun formatSingleRowAsInsert(
         tableName: String,
         columns: List<String>,
         row: List<String?>,
         dbType: DatabaseType = DatabaseType.MYSQL,
-        binaryColumnIndices: Set<Int> = emptySet()
+        binaryColumnIndices: Set<Int> = emptySet(),
+        schema: String? = null,
+        rowBinaryColumns: Set<Int> = emptySet()
     ): String {
         val includedIndices = mutableListOf<Int>()
         val skippedCols = mutableListOf<String>()
+        val duplicateCols = mutableListOf<String>()
+        val seenCols = mutableSetOf<String>()
         columns.forEachIndexed { i, col ->
-            val v = row.getOrNull(i)
-            if (i in binaryColumnIndices || isBlobPlaceholder(v)) {
+            if (i in binaryColumnIndices || i in rowBinaryColumns) {
                 skippedCols.add(col)
+            } else if (!seenCols.add(col)) {
+                duplicateCols.add(col)
             } else {
                 includedIndices.add(i)
             }
         }
+        val quotedTable = quoteTableName(tableName, dbType, schema)
         if (includedIndices.isEmpty()) {
-            return "-- Skipped row for ${quoteIdentifier(tableName, dbType)}: only BLOB columns (${skippedCols.joinToString(", ")})"
+            val safeSkipped = sanitizeLineComment(skippedCols.joinToString(", "))
+            return "-- Skipped row for ${sanitizeLineComment(quotedTable)}: only BLOB columns ($safeSkipped)"
         }
         val colList = includedIndices.joinToString(", ") { quoteIdentifier(columns[it], dbType) }
         val valList = includedIndices.joinToString(", ") { i ->
             val v = row.getOrNull(i)
             if (v == null) "NULL" else escapeSqlLiteral(v, dbType)
         }
-        val comment = if (skippedCols.isNotEmpty()) {
-            " /* skipped BLOB columns: ${skippedCols.joinToString(", ")} */"
-        } else {
-            ""
+        val notes = buildList {
+            if (skippedCols.isNotEmpty()) {
+                add("skipped BLOB columns: ${sanitizeBlockComment(skippedCols.joinToString(", "))}")
+            }
+            if (duplicateCols.isNotEmpty()) {
+                add("skipped duplicate JOIN columns: ${sanitizeBlockComment(duplicateCols.joinToString(", "))}")
+            }
         }
-        return "INSERT INTO ${quoteIdentifier(tableName, dbType)} ($colList) VALUES ($valList);$comment"
+        val comment = if (notes.isNotEmpty()) " /* ${notes.joinToString("; ")} */" else ""
+        return "INSERT INTO $quotedTable ($colList) VALUES ($valList);$comment"
     }
+
+    private fun sanitizeLineComment(text: String): String =
+        DataImporter.sanitizeSqlComment(text)
+
+    private fun sanitizeBlockComment(text: String): String =
+        text.replace("*/", "* /").replace('\r', ' ').replace('\n', ' ').replace('\u0000', ' ')
 
     private fun quoteIdentifier(name: String, dbType: DatabaseType): String = when (dbType) {
         DatabaseType.POSTGRESQL, DatabaseType.SQLITE -> "\"${name.replace("\"", "\"\"")}\""
@@ -99,12 +115,26 @@ object DataExporter {
         else -> "`${name.replace("`", "``")}`"
     }
 
-    private fun escapeSqlLiteral(value: String, dbType: DatabaseType): String {
+    private fun quoteTableName(tableName: String, dbType: DatabaseType, schema: String? = null): String {
+        if (!schema.isNullOrBlank()) {
+            return "${quoteIdentifier(schema, dbType)}.${quoteIdentifier(tableName, dbType)}"
+        }
+        if (tableName.contains('.') && tableName.none { it.isWhitespace() || it == '"' || it == '`' || it == '[' || it == ']' }) {
+            val parts = tableName.split('.')
+            if (parts.all { it.isNotEmpty() }) {
+                return parts.joinToString(".") { quoteIdentifier(it, dbType) }
+            }
+        }
+        return quoteIdentifier(tableName, dbType)
+    }
+
+    internal fun escapeSqlLiteral(value: String, dbType: DatabaseType): String {
         val escaped = when (dbType) {
             DatabaseType.MYSQL, DatabaseType.MARIADB -> value.replace("\\", "\\\\").replace("'", "''")
             else -> value.replace("'", "''")
         }
-        return "'$escaped'"
+        val prefix = if (dbType == DatabaseType.MSSQL && value.any { it.code > 0x7F }) "N" else ""
+        return "$prefix'$escaped'"
     }
 
     private fun toCsv(result: QueryResult): String {
@@ -124,6 +154,7 @@ object DataExporter {
             value.isBlank() ||
             value.equals("NULL", ignoreCase = true) ||
             value.contains(',') ||
+            value.contains(';') ||
             value.contains('"') ||
             value.contains('\n') ||
             value.contains('\r')
@@ -150,18 +181,22 @@ object DataExporter {
     private fun toSqlInserts(
         result: QueryResult,
         tableName: String,
-        dbType: DatabaseType = DatabaseType.MYSQL
+        dbType: DatabaseType = DatabaseType.MYSQL,
+        schema: String? = null
     ): String {
         val safeTable = tableName.ifBlank { "exported_table" }
         val sb = StringBuilder()
-        result.rows.forEach { row ->
+        result.rows.forEachIndexed { rowIdx, row ->
+            val rowBinaryCols = result.rowBinaryValues.getOrNull(rowIdx)?.keys ?: emptySet()
             sb.append(
                 formatSingleRowAsInsert(
                     tableName = safeTable,
                     columns = result.columns,
                     row = row,
                     dbType = dbType,
-                    binaryColumnIndices = result.binaryColumnIndices
+                    binaryColumnIndices = result.binaryColumnIndices,
+                    schema = schema,
+                    rowBinaryColumns = rowBinaryCols
                 )
             ).append("\n")
         }
@@ -215,6 +250,7 @@ object DataExporter {
                 type = format.mime
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, "$safeName.${format.ext}")
+                clipData = ClipData.newRawUri("", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }

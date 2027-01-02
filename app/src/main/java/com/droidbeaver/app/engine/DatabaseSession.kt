@@ -11,6 +11,16 @@ import com.droidbeaver.app.model.ServerMonitorData
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableUndoSafety
 
+import kotlinx.coroutines.CancellationException
+
+inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Throwable) {
+    Result.failure(e)
+}
+
 interface DatabaseSession {
     val config: ConnectionConfig
 
@@ -54,7 +64,7 @@ interface DatabaseSession {
         maxRows: Int = 500
     ): Result<List<QueryResult>> = executeQuery(sql, operationId, maxRows).map { listOf(it) }
 
-    suspend fun explainQuery(sql: String): Result<QueryResult>
+    suspend fun explainQuery(sql: String, operationId: String? = null): Result<QueryResult>
     fun cancelCurrentQuery(operationId: String? = null)
     suspend fun getColumnStats(schema: String?, table: String, column: String): Result<ColumnStats>
 
@@ -92,8 +102,8 @@ interface DatabaseSession {
         updates: Map<String, String?>,
         expectedValues: Map<String, String?>? = null,
         binaryUpdates: Map<String, ByteArray?> = emptyMap()
-    ): Result<Int> = runCatching {
-        if (updates.isEmpty() && binaryUpdates.isEmpty()) return@runCatching 0
+    ): Result<Int> = runSuspendCatching {
+        if (updates.isEmpty() && binaryUpdates.isEmpty()) return@runSuspendCatching 0
         var lastAffected = 0
         var currentPk = primaryKeys
         for ((col, newVal) in updates) {

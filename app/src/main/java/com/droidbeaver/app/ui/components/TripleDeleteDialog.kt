@@ -2,6 +2,7 @@ package com.droidbeaver.app.ui.components
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -35,12 +36,12 @@ fun TripleConfirmDeleteDialog(
 ) {
     val str = L10n
     if (confirmMode == DeleteConfirmMode.OFF && allowSkipForLocal) {
-        LaunchedEffect(Unit) { onConfirmFinal() }
+        LaunchedEffect(title, description, confirmMode) { onConfirmFinal() }
         return
     }
 
     val totalSteps = if (confirmMode == DeleteConfirmMode.SINGLE) 1 else 3
-    var step by remember { mutableIntStateOf(1) }
+    var step by remember(title, description, confirmMode) { mutableIntStateOf(1) }
 
     val isFinal = step >= totalSteps
     val stepTitle = when {
@@ -66,6 +67,7 @@ fun TripleConfirmDeleteDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = secureDialogProperties(),
         containerColor = IdeColors.Surface,
         title = {
             Text(
@@ -80,6 +82,7 @@ fun TripleConfirmDeleteDialog(
                 if (totalSteps > 1) {
                     LinearProgressIndicator(
                         progress = { step / totalSteps.toFloat() },
+                        modifier = Modifier.fillMaxWidth(),
                         color = if (isFinal) IdeColors.Error else IdeColors.Warning
                     )
                     Spacer(Modifier.height(12.dp))
@@ -94,7 +97,7 @@ fun TripleConfirmDeleteDialog(
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isFinal) IdeColors.Error else IdeColors.Warning,
-                    contentColor = Color.White
+                    contentColor = if (isFinal) Color.White else IdeColors.OnWarning
                 )
             ) {
                 Text(confirmLabel)

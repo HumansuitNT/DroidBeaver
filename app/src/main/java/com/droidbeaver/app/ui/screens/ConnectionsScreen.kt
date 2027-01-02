@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -87,15 +88,18 @@ import com.droidbeaver.app.ui.components.hyperAnchor
 import com.droidbeaver.app.ui.components.hyperTactile
 import com.droidbeaver.app.ui.components.rememberHyperAnchor
 import com.droidbeaver.app.ui.theme.IdeColors
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConnectionsScreen(
     state: AppUiState,
-    viewModel: MainViewModel
+    viewModel: MainViewModel,
+    isPreviewOnly: Boolean = false
 ) {
     val str = L10n
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isRu = state.settings.language == AppLanguage.RU
     val secureDialogs = state.settings.screenProtection || state.isAppLocked
     val liquidController = LocalLiquidFlowController.current
@@ -167,7 +171,8 @@ fun ConnectionsScreen(
     var editorAnchor by remember { mutableStateOf<HyperAnchorBounds?>(null) }
 
     var networkSnapshot by remember(context) { mutableStateOf(NetworkDiagnostics.readSnapshot(context)) }
-    DisposableEffect(context) {
+    DisposableEffect(context, isPreviewOnly) {
+        if (isPreviewOnly) return@DisposableEffect onDispose { }
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val mainExecutor = ContextCompat.getMainExecutor(context)
         val refresh = { mainExecutor.execute { networkSnapshot = NetworkDiagnostics.readSnapshot(context) } }
@@ -434,6 +439,8 @@ fun ConnectionsScreen(
                                 config = conn,
                                 anchor = cardAnchor,
                                 deleteConfirmMode = state.settings.deleteConfirmMode,
+                                isConnecting = state.isConnecting,
+                                isRu = isRu,
                                 onConnect = { viewModel.connect(conn) },
                                 onEdit = {
                                     editingConfig = conn
@@ -472,236 +479,269 @@ fun ConnectionsScreen(
         }
     }
 
-    ConnectionEditorDialog(
-        visible = showEditor,
-        anchor = editorAnchor,
-        initial = editingConfig,
-        screenProtection = secureDialogs,
-        viewModel = viewModel,
-        onDismiss = { showEditor = false },
-        onSave = { saved ->
-            viewModel.saveConnection(saved)
-            showEditor = false
-        }
-    )
-
-    deleteCandidate?.let { candidate ->
-        TripleConfirmDeleteDialog(
-            title = str.deleteConnectionTitle,
-            description = "${str.deleteConnectionDescPrefix} «${candidate.name}» (${candidate.subtitle()}) ${str.deleteConnectionDescSuffix}",
-            confirmMode = state.settings.deleteConfirmMode,
-            onConfirmFinal = {
-                viewModel.deleteConnection(candidate.id)
-                deleteCandidate = null
-            },
-            onDismiss = { deleteCandidate = null }
-        )
-    }
-
-    var lockEnabled by remember(showSecurityDialog) { mutableStateOf(state.settings.lockEnabled) }
-    var currentPin by remember(showSecurityDialog) { mutableStateOf("") }
-    var newPin by remember(showSecurityDialog) { mutableStateOf("") }
-    var securityError by remember(showSecurityDialog) { mutableStateOf<String?>(null) }
-    val hasExistingPin = state.settings.hasPin
-    HyperMorphDialog(
-        visible = showSecurityDialog,
-        anchor = securityAnchor,
-        onDismissRequest = { showSecurityDialog = false },
-        screenProtection = secureDialogs
-    ) {
-        Text(str.securityLockTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
-        Spacer(Modifier.height(12.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(str.requireUnlockOnStart, modifier = Modifier.weight(1f), fontSize = 13.sp, color = IdeColors.OnSurface)
-                Switch(
-                    checked = lockEnabled,
-                    onCheckedChange = {
-                        lockEnabled = it
-                        securityError = null
-                    }
-                )
+    if (!isPreviewOnly) {
+        ConnectionEditorDialog(
+            visible = showEditor,
+            anchor = editorAnchor,
+            initial = editingConfig,
+            screenProtection = secureDialogs,
+            isRu = isRu,
+            viewModel = viewModel,
+            onDismiss = { showEditor = false },
+            onSave = { saved ->
+                viewModel.saveConnection(saved)
+                showEditor = false
             }
-            if (hasExistingPin) {
+        )
+
+        deleteCandidate?.let { candidate ->
+            TripleConfirmDeleteDialog(
+                title = str.deleteConnectionTitle,
+                description = "${str.deleteConnectionDescPrefix} «${candidate.name}» (${candidate.subtitle()}) ${str.deleteConnectionDescSuffix}",
+                confirmMode = state.settings.deleteConfirmMode,
+                onConfirmFinal = {
+                    viewModel.deleteConnection(candidate.id)
+                    deleteCandidate = null
+                },
+                onDismiss = { deleteCandidate = null }
+            )
+        }
+
+        var lockEnabled by remember { mutableStateOf(state.settings.lockEnabled) }
+        var currentPin by remember { mutableStateOf("") }
+        var newPin by remember { mutableStateOf("") }
+        var securityError by remember { mutableStateOf<String?>(null) }
+        var isSecurityBusy by remember { mutableStateOf(false) }
+        LaunchedEffect(showSecurityDialog) {
+            if (showSecurityDialog) {
+                lockEnabled = state.settings.lockEnabled
+                currentPin = ""
+                newPin = ""
+                securityError = null
+                isSecurityBusy = false
+            }
+        }
+        val hasExistingPin = state.settings.hasPin
+        HyperMorphDialog(
+            visible = showSecurityDialog,
+            anchor = securityAnchor,
+            onDismissRequest = { if (!isSecurityBusy) showSecurityDialog = false },
+            screenProtection = secureDialogs
+        ) {
+            Text(str.securityLockTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = IdeColors.OnSurface)
+            Spacer(Modifier.height(12.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(str.requireUnlockOnStart, modifier = Modifier.weight(1f), fontSize = 13.sp, color = IdeColors.OnSurface)
+                    Switch(
+                        checked = lockEnabled,
+                        enabled = !isSecurityBusy,
+                        onCheckedChange = {
+                            lockEnabled = it
+                            securityError = null
+                        }
+                    )
+                }
+                if (hasExistingPin) {
+                    OutlinedTextField(
+                        value = currentPin,
+                        enabled = !isSecurityBusy,
+                        onValueChange = {
+                            currentPin = it.filter { ch -> ch.isDigit() }.take(8)
+                            securityError = null
+                        },
+                        label = { Text(if (isRu) "Текущий PIN-код" else "Current PIN") },
+                        supportingText = {
+                            Text(
+                                if (isRu) "Требуется для смены/удаления PIN или отключения блокировки"
+                                else "Required to change/remove PIN or disable App Lock",
+                                fontSize = 11.sp
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
                 OutlinedTextField(
-                    value = currentPin,
+                    value = newPin,
+                    enabled = !isSecurityBusy,
                     onValueChange = {
-                        currentPin = it.filter { ch -> ch.isDigit() }.take(8)
+                        newPin = it.filter { ch -> ch.isDigit() }.take(8)
                         securityError = null
                     },
-                    label = { Text(if (isRu) "Текущий PIN-код" else "Current PIN") },
+                    label = { Text(str.backupPinLabel) },
                     supportingText = {
                         Text(
-                            if (isRu) "Требуется для смены/удаления PIN или отключения блокировки"
-                            else "Required to change/remove PIN or disable App Lock",
+                            if (isRu) "Минимум 6 цифр (оставьте пустым, чтобы не менять PIN)"
+                            else "Minimum 6 digits (leave empty to keep existing PIN)",
                             fontSize = 11.sp
                         )
                     },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
-            }
-            OutlinedTextField(
-                value = newPin,
-                onValueChange = {
-                    newPin = it.filter { ch -> ch.isDigit() }.take(8)
-                    securityError = null
-                },
-                label = { Text(str.backupPinLabel) },
-                supportingText = {
-                    Text(
-                        if (isRu) "Минимум 6 цифр (оставьте пустым, чтобы не менять PIN)"
-                        else "Minimum 6 digits (leave empty to keep existing PIN)",
-                        fontSize = 11.sp
-                    )
-                },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                modifier = Modifier.fillMaxWidth()
-            )
-            securityError?.let { err ->
-                Text(err, color = IdeColors.Error, fontSize = 12.sp)
-            }
-            Text(
-                str.biometricsHint,
-                color = IdeColors.OnSurfaceMuted,
-                fontSize = 11.sp
-            )
-        }
-        Spacer(Modifier.height(16.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
-        ) {
-            if (hasExistingPin) {
-                HyperButton(
-                    enabled = currentPin.length >= 4,
-                    onClick = {
-                        if (lockEnabled && !biometricsAvailable) {
-                            securityError = if (isRu) {
-                                "Нельзя удалить PIN без настроенной биометрии при включённой блокировке"
-                            } else {
-                                "Cannot remove PIN while app lock is enabled without biometrics"
-                            }
-                            return@HyperButton
-                        }
-                        val curChars = currentPin.toCharArray()
-                        val res = try {
-                            viewModel.updatePinSecure(
-                                currentPin = curChars,
-                                newPin = CharArray(0),
-                                enableLock = lockEnabled
-                            )
-                        } finally {
-                            curChars.fill('\u0000')
-                        }
-                        res.onSuccess {
-                            showSecurityDialog = false
-                        }.onFailure { err ->
-                            securityError = err.localizedMessage
-                        }
-                    },
-                    style = HyperButtonStyle.OUTLINED
-                ) {
-                    Text(if (isRu) "Удалить PIN" else "Remove PIN", fontSize = 12.sp, color = IdeColors.Error)
+                securityError?.let { err ->
+                    Text(err, color = IdeColors.Error, fontSize = 12.sp)
                 }
+                Text(
+                    str.biometricsHint,
+                    color = IdeColors.OnSurfaceMuted,
+                    fontSize = 11.sp
+                )
             }
-            HyperButton(
-                onClick = { showSecurityDialog = false },
-                style = HyperButtonStyle.TONAL
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
             ) {
-                Text(str.cancel, fontSize = 12.sp)
-            }
-            HyperButton(
-                onClick = {
-                    val curChars = if (hasExistingPin && currentPin.isNotEmpty()) currentPin.toCharArray() else null
-                    val newChars = if (newPin.isNotEmpty()) newPin.toCharArray() else null
-                    val res = try {
-                        when {
-                            newChars != null -> {
-                                viewModel.updatePinSecure(
-                                    currentPin = curChars,
-                                    newPin = newChars,
-                                    enableLock = lockEnabled
-                                )
+                if (hasExistingPin) {
+                    HyperButton(
+                        enabled = !isSecurityBusy && currentPin.length >= 4,
+                        onClick = {
+                            if (isSecurityBusy) return@HyperButton
+                            if (lockEnabled && !biometricsAvailable) {
+                                securityError = if (isRu) {
+                                    "Нельзя удалить PIN без настроенной биометрии при включённой блокировке"
+                                } else {
+                                    "Cannot remove PIN while app lock is enabled without biometrics"
+                                }
+                                return@HyperButton
                             }
-                            lockEnabled != state.settings.lockEnabled -> {
-                                viewModel.toggleAppLock(
-                                    enabled = lockEnabled,
-                                    currentPin = curChars,
-                                    biometricsAvailable = biometricsAvailable
-                                )
+                            isSecurityBusy = true
+                            val curChars = currentPin.toCharArray()
+                            scope.launch {
+                                val res = try {
+                                    viewModel.updatePinSecure(
+                                        currentPin = curChars,
+                                        newPin = CharArray(0),
+                                        enableLock = lockEnabled
+                                    )
+                                } finally {
+                                    curChars.fill('\u0000')
+                                    isSecurityBusy = false
+                                }
+                                res.onSuccess {
+                                    showSecurityDialog = false
+                                }.onFailure { err ->
+                                    securityError = err.localizedMessage
+                                }
                             }
-                            else -> Result.success(Unit)
-                        }
-                    } finally {
-                        curChars?.fill('\u0000')
-                        newChars?.fill('\u0000')
+                        },
+                        style = HyperButtonStyle.OUTLINED
+                    ) {
+                        Text(if (isRu) "Удалить PIN" else "Remove PIN", fontSize = 12.sp, color = IdeColors.Error)
                     }
-                    res.onSuccess {
-                        showSecurityDialog = false
-                    }.onFailure { err ->
-                        securityError = err.localizedMessage
-                    }
-                },
-                style = HyperButtonStyle.FILLED
-            ) {
-                Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-    }
-
-    pendingQuickBackupUri?.let { uri ->
-        var masterPass by remember(uri) { mutableStateOf("") }
-        HyperMorphDialog(
-            visible = true,
-            onDismissRequest = { pendingQuickBackupUri = null },
-            screenProtection = secureDialogs
-        ) {
-            Text(
-                if (isRu) "Расшифровка бэкапа" else "Decrypt Backup",
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
-                color = IdeColors.OnSurface
-            )
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(
-                value = masterPass,
-                onValueChange = { masterPass = it },
-                label = { Text(if (isRu) "Введите мастер-пароль" else "Enter master password") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(14.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                HyperButton(onClick = { pendingQuickBackupUri = null }, style = HyperButtonStyle.TONAL) {
+                }
+                HyperButton(
+                    enabled = !isSecurityBusy,
+                    onClick = { showSecurityDialog = false },
+                    style = HyperButtonStyle.TONAL
+                ) {
                     Text(str.cancel, fontSize = 12.sp)
                 }
                 HyperButton(
-                    enabled = masterPass.isNotEmpty(),
+                    enabled = !isSecurityBusy,
                     onClick = {
-                        viewModel.importEncryptedBackup(uri, masterPass)
-                        pendingQuickBackupUri = null
+                        if (isSecurityBusy) return@HyperButton
+                        val curChars = if (hasExistingPin && currentPin.isNotEmpty()) currentPin.toCharArray() else null
+                        val newChars = if (newPin.isNotEmpty()) newPin.toCharArray() else null
+                        isSecurityBusy = true
+                        scope.launch {
+                            val res = try {
+                                when {
+                                    newChars != null -> {
+                                        viewModel.updatePinSecure(
+                                            currentPin = curChars,
+                                            newPin = newChars,
+                                            enableLock = lockEnabled
+                                        )
+                                    }
+                                    lockEnabled != state.settings.lockEnabled -> {
+                                        viewModel.toggleAppLock(
+                                            enabled = lockEnabled,
+                                            currentPin = curChars,
+                                            biometricsAvailable = biometricsAvailable
+                                        )
+                                    }
+                                    else -> Result.success(Unit)
+                                }
+                            } finally {
+                                curChars?.fill('\u0000')
+                                newChars?.fill('\u0000')
+                                isSecurityBusy = false
+                            }
+                            res.onSuccess {
+                                showSecurityDialog = false
+                            }.onFailure { err ->
+                                securityError = err.localizedMessage
+                            }
+                        }
                     },
                     style = HyperButtonStyle.FILLED
                 ) {
-                    Text(if (isRu) "Восстановить" else "Restore", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
-    }
 
-    state.pendingSshHostKeyPrompt?.let { prompt ->
-        SshHostKeyPromptDialog(
-            prompt = prompt,
-            screenProtection = secureDialogs,
-            onAccept = { viewModel.acceptSshHostKey() },
-            onDismiss = { viewModel.dismissSshHostKeyPrompt() }
-        )
+        pendingQuickBackupUri?.let { uri ->
+            var masterPass by remember(uri) { mutableStateOf("") }
+            HyperMorphDialog(
+                visible = true,
+                onDismissRequest = { pendingQuickBackupUri = null },
+                screenProtection = secureDialogs
+            ) {
+                Text(
+                    if (isRu) "Расшифровка бэкапа" else "Decrypt Backup",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = IdeColors.OnSurface
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = masterPass,
+                    onValueChange = { masterPass = it },
+                    label = { Text(if (isRu) "Введите мастер-пароль" else "Enter master password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Done
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                    HyperButton(onClick = { pendingQuickBackupUri = null }, style = HyperButtonStyle.TONAL) {
+                        Text(str.cancel, fontSize = 12.sp)
+                    }
+                    HyperButton(
+                        enabled = masterPass.isNotEmpty(),
+                        onClick = {
+                            viewModel.importEncryptedBackup(uri, masterPass)
+                            pendingQuickBackupUri = null
+                        },
+                        style = HyperButtonStyle.FILLED
+                    ) {
+                        Text(if (isRu) "Восстановить" else "Restore", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        state.pendingSshHostKeyPrompt?.let { prompt ->
+            SshHostKeyPromptDialog(
+                prompt = prompt,
+                screenProtection = secureDialogs,
+                onAccept = { viewModel.acceptSshHostKey() },
+                onDismiss = { viewModel.dismissSshHostKeyPrompt() }
+            )
+        }
     }
 }
 
@@ -710,6 +750,8 @@ private fun ConnectionCard(
     config: ConnectionConfig,
     anchor: HyperAnchorBounds,
     deleteConfirmMode: DeleteConfirmMode,
+    isConnecting: Boolean,
+    isRu: Boolean,
     onConnect: () -> Unit,
     onEdit: () -> Unit,
     onDeleteImmediate: () -> Unit,
@@ -738,6 +780,7 @@ private fun ConnectionCard(
                 glowShape = cardShape
             )
             .clickable(
+                enabled = !isConnecting,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) {
@@ -822,7 +865,7 @@ private fun ConnectionCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     HyperIconButton(
                         icon = Icons.Default.Edit,
-                        contentDescription = "Изменить",
+                        contentDescription = if (isRu) "Изменить" else "Edit",
                         onClick = onEdit,
                         inactiveTint = IdeColors.OnSurfaceMuted,
                         size = 34.dp,
@@ -856,8 +899,9 @@ private fun ConnectionCard(
                     }
                     HyperIconButton(
                         icon = Icons.Default.PlayArrow,
-                        contentDescription = "Подключиться",
+                        contentDescription = if (isRu) "Подключиться" else "Connect",
                         onClick = onConnect,
+                        enabled = !isConnecting,
                         active = true,
                         activeColor = IdeColors.Success,
                         size = 34.dp,
@@ -875,20 +919,21 @@ private fun ConnectionEditorDialog(
     anchor: HyperAnchorBounds?,
     initial: ConnectionConfig?,
     screenProtection: Boolean,
+    isRu: Boolean,
     viewModel: MainViewModel,
     onDismiss: () -> Unit,
     onSave: (ConnectionConfig) -> Unit
 ) {
     val str = L10n
-    var type by remember(initial?.id, visible) { mutableStateOf(initial?.type ?: DatabaseType.MYSQL) }
-    var name by remember(initial?.id, visible) { mutableStateOf(initial?.name ?: "") }
-    var host by remember(initial?.id, visible) { mutableStateOf(initial?.host ?: "127.0.0.1") }
-    var port by remember(initial?.id, visible) { mutableStateOf((initial?.port ?: (initial?.type ?: DatabaseType.MYSQL).defaultPort).toString()) }
-    var database by remember(initial?.id, visible) { mutableStateOf(initial?.database ?: "") }
-    var username by remember(initial?.id, visible) { mutableStateOf(initial?.username ?: "") }
-    var password by remember(initial?.id, visible) { mutableStateOf(initial?.password ?: "") }
-    var filePath by remember(initial?.id, visible) { mutableStateOf(initial?.filePath ?: "") }
-    var useSsl by remember(initial?.id, visible) {
+    var type by remember(initial?.id) { mutableStateOf(initial?.type ?: DatabaseType.MYSQL) }
+    var name by remember(initial?.id) { mutableStateOf(initial?.name ?: "") }
+    var host by remember(initial?.id) { mutableStateOf(initial?.host ?: "127.0.0.1") }
+    var port by remember(initial?.id) { mutableStateOf((initial?.port ?: (initial?.type ?: DatabaseType.MYSQL).defaultPort).toString()) }
+    var database by remember(initial?.id) { mutableStateOf(initial?.database ?: "") }
+    var username by remember(initial?.id) { mutableStateOf(initial?.username ?: "") }
+    var password by remember(initial?.id) { mutableStateOf(initial?.password ?: "") }
+    var filePath by remember(initial?.id) { mutableStateOf(initial?.filePath ?: "") }
+    var useSsl by remember(initial?.id) {
         mutableStateOf(
             if (initial == null) {
                 true
@@ -897,25 +942,69 @@ private fun ConnectionEditorDialog(
             }
         )
     }
-    var sslMode by remember(initial?.id, visible) {
+    var sslMode by remember(initial?.id) {
         mutableStateOf(
             initial?.effectiveSslMode()?.takeIf { it != SslMode.DISABLE } ?: SslMode.VERIFY_FULL
         )
     }
-    var readOnly by remember(initial?.id, visible) { mutableStateOf(initial?.readOnly ?: false) }
-    var envTag by remember(initial?.id, visible) { mutableStateOf(initial?.envTag ?: EnvironmentTag.NONE) }
+    var readOnly by remember(initial?.id) { mutableStateOf(initial?.readOnly ?: false) }
+    var envTag by remember(initial?.id) { mutableStateOf(initial?.envTag ?: EnvironmentTag.NONE) }
 
     // SSH Tunnel fields
-    var useSsh by remember(initial?.id, visible) { mutableStateOf(initial?.useSsh ?: false) }
-    var sshHost by remember(initial?.id, visible) { mutableStateOf(initial?.sshHost ?: "") }
-    var sshPort by remember(initial?.id, visible) { mutableStateOf((initial?.sshPort ?: 22).toString()) }
-    var sshUsername by remember(initial?.id, visible) { mutableStateOf(initial?.sshUsername ?: "root") }
-    var sshPassword by remember(initial?.id, visible) { mutableStateOf(initial?.sshPassword ?: "") }
-    var sshPrivateKey by remember(initial?.id, visible) { mutableStateOf(initial?.sshPrivateKey ?: "") }
+    var useSsh by remember(initial?.id) { mutableStateOf(initial?.useSsh ?: false) }
+    var sshHost by remember(initial?.id) { mutableStateOf(initial?.sshHost ?: "") }
+    var sshPort by remember(initial?.id) { mutableStateOf((initial?.sshPort ?: 22).toString()) }
+    var sshUsername by remember(initial?.id) { mutableStateOf(initial?.sshUsername ?: "root") }
+    var sshPassword by remember(initial?.id) { mutableStateOf(initial?.sshPassword ?: "") }
+    var sshPrivateKey by remember(initial?.id) { mutableStateOf(initial?.sshPrivateKey ?: "") }
 
-    var testing by remember(initial?.id, visible) { mutableStateOf(false) }
-    var testMessage by remember(initial?.id, visible) { mutableStateOf<String?>(null) }
-    var testSuccess by remember(initial?.id, visible) { mutableStateOf(false) }
+    var testing by remember(initial?.id) { mutableStateOf(false) }
+    var testMessage by remember(initial?.id) { mutableStateOf<String?>(null) }
+    var testSuccess by remember(initial?.id) { mutableStateOf(false) }
+    var uriInput by remember(initial?.id) { mutableStateOf("") }
+
+    LaunchedEffect(initial?.id, visible) {
+        if (visible) {
+            type = initial?.type ?: DatabaseType.MYSQL
+            name = initial?.name ?: ""
+            host = initial?.host ?: "127.0.0.1"
+            port = (initial?.port ?: (initial?.type ?: DatabaseType.MYSQL).defaultPort).toString()
+            database = initial?.database ?: ""
+            username = initial?.username ?: ""
+            password = initial?.password ?: ""
+            filePath = initial?.filePath ?: ""
+            useSsl = if (initial == null) true else initial.effectiveSslMode() != SslMode.DISABLE
+            sslMode = initial?.effectiveSslMode()?.takeIf { it != SslMode.DISABLE } ?: SslMode.VERIFY_FULL
+            readOnly = initial?.readOnly ?: false
+            envTag = initial?.envTag ?: EnvironmentTag.NONE
+            useSsh = initial?.useSsh ?: false
+            sshHost = initial?.sshHost ?: ""
+            sshPort = (initial?.sshPort ?: 22).toString()
+            sshUsername = initial?.sshUsername ?: "root"
+            sshPassword = initial?.sshPassword ?: ""
+            sshPrivateKey = initial?.sshPrivateKey ?: ""
+            testing = false
+            testMessage = null
+            testSuccess = false
+            uriInput = ""
+        }
+    }
+
+    var passwordVisible by remember(initial?.id, visible) { mutableStateOf(false) }
+    var sshPasswordVisible by remember(initial?.id, visible) { mutableStateOf(false) }
+
+    val isSqlite = type == DatabaseType.SQLITE
+    val parsedPort = port.toIntOrNull()
+    val hostError = !isSqlite && host.isBlank()
+    val portError = !isSqlite && (parsedPort == null || parsedPort !in 1..65535)
+    val parsedSshPort = sshPort.toIntOrNull()
+    val sshHostError = !isSqlite && useSsh && sshHost.isBlank()
+    val sshPortError = !isSqlite && useSsh && (parsedSshPort == null || parsedSshPort !in 1..65535)
+    val isFormValid = if (isSqlite) {
+        filePath.isNotBlank()
+    } else {
+        !hostError && !portError && !sshHostError && !sshPortError
+    }
 
     val filePickerContract = remember { ActivityResultContracts.OpenDocument() }
     val filePicker = rememberLauncherForActivityResult(
@@ -927,7 +1016,11 @@ private fun ConnectionEditorDialog(
                     filePath = path
                     if (name.isBlank()) name = path.substringAfterLast('/')
                     testSuccess = true
-                    testMessage = "Файл импортирован: ${path.substringAfterLast('/')}"
+                    testMessage = if (isRu) {
+                        "Файл импортирован: ${path.substringAfterLast('/')}"
+                    } else {
+                        "File imported: ${path.substringAfterLast('/')}"
+                    }
                 }.onFailure { err ->
                     testSuccess = false
                     testMessage = err.localizedMessage
@@ -947,7 +1040,7 @@ private fun ConnectionEditorDialog(
             name = name.ifBlank { defaultName },
             type = type,
             host = host.trim(),
-            port = port.toIntOrNull() ?: type.defaultPort,
+            port = parsedPort ?: type.defaultPort,
             database = database.trim(),
             username = username.trim(),
             password = password,
@@ -958,7 +1051,7 @@ private fun ConnectionEditorDialog(
             envTag = envTag,
             useSsh = useSsh && type != DatabaseType.SQLITE,
             sshHost = sshHost.trim(),
-            sshPort = sshPort.toIntOrNull() ?: 22,
+            sshPort = parsedSshPort ?: 22,
             sshUsername = sshUsername.trim(),
             sshPassword = sshPassword,
             sshPrivateKey = sshPrivateKey
@@ -980,7 +1073,6 @@ private fun ConnectionEditorDialog(
         Spacer(Modifier.height(10.dp))
 
         val dialogScroll = rememberScrollState()
-        var uriInput by remember(initial?.id, visible) { mutableStateOf("") }
         LaunchedEffect(testMessage, testing) {
             if (testMessage != null || testing) {
                 dialogScroll.animateScrollTo(dialogScroll.maxValue)
@@ -1027,7 +1119,11 @@ private fun ConnectionEditorDialog(
                                 name = "${parsed.type.displayName} (${parsed.database.ifBlank { parsed.host }})"
                             }
                             testSuccess = true
-                            testMessage = "URI успешно распознан (${parsed.type.displayName})"
+                            testMessage = if (isRu) {
+                                "URI успешно распознан (${parsed.type.displayName})"
+                            } else {
+                                "URI parsed (${parsed.type.displayName})"
+                            }
                             uriInput = ""
                         }.onFailure { err ->
                             testSuccess = false
@@ -1040,7 +1136,7 @@ private fun ConnectionEditorDialog(
                 }
             }
 
-            Text("Драйвер СУБД", fontSize = 12.sp, color = IdeColors.OnSurfaceMuted)
+            Text(if (isRu) "Драйвер СУБД" else "Database Driver", fontSize = 12.sp, color = IdeColors.OnSurfaceMuted)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1064,12 +1160,12 @@ private fun ConnectionEditorDialog(
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
-                label = { Text("Название подключения") },
+                label = { Text(if (isRu) "Название подключения" else "Connection name") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Text("Метка окружения и защита", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+            Text(if (isRu) "Метка окружения и защита" else "Environment tag & protection", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1080,7 +1176,7 @@ private fun ConnectionEditorDialog(
                     HyperChip(
                         selected = envTag == tag,
                         onClick = { envTag = tag },
-                        label = if (tag == EnvironmentTag.NONE) "Нет" else tag.label,
+                        label = if (tag == EnvironmentTag.NONE) (if (isRu) "Нет" else "None") else tag.label,
                         activeColor = if (tag == EnvironmentTag.NONE) IdeColors.Primary else Color(tag.colorHex),
                         fontSizeSp = 10.5f
                     )
@@ -1088,14 +1184,19 @@ private fun ConnectionEditorDialog(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = readOnly, onCheckedChange = { readOnly = it })
-                Text("Режим «Только чтение» (Read-Only / Защита PROD)", fontSize = 12.sp, color = IdeColors.OnSurface)
+                Text(
+                    if (isRu) "Режим «Только чтение» (Read-Only / Защита PROD)"
+                    else "Read-Only mode (PROD protection)",
+                    fontSize = 12.sp,
+                    color = IdeColors.OnSurface
+                )
             }
 
             if (type == DatabaseType.SQLITE) {
                 OutlinedTextField(
                     value = filePath,
                     onValueChange = { filePath = it },
-                    label = { Text("Путь к файлу .db / .sqlite") },
+                    label = { Text(if (isRu) "Путь к файлу .db / .sqlite" else "Path to .db / .sqlite file") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1111,7 +1212,7 @@ private fun ConnectionEditorDialog(
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Выбрать файл", fontSize = 12.sp)
+                        Text(if (isRu) "Выбрать файл" else "Pick file", fontSize = 12.sp)
                     }
                     HyperButton(
                         onClick = {
@@ -1119,13 +1220,13 @@ private fun ConnectionEditorDialog(
                             filePath = viewModel.createNewSqliteFile(dbName)
                             if (name.isBlank()) name = dbName
                             testSuccess = true
-                            testMessage = "Создана пустая БД SQLite"
+                            testMessage = if (isRu) "Создана пустая БД SQLite" else "Empty SQLite DB created"
                         },
                         style = HyperButtonStyle.OUTLINED,
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp)
                     ) {
-                        Text("Создать новую", fontSize = 12.sp)
+                        Text(if (isRu) "Создать новую" else "Create new", fontSize = 12.sp)
                     }
                 }
                 HyperButton(
@@ -1133,13 +1234,13 @@ private fun ConnectionEditorDialog(
                         filePath = viewModel.createDemoSqliteFile()
                         if (name.isBlank()) name = "Demo Shop (SQLite)"
                         testSuccess = true
-                        testMessage = "Подключена демо-база Demo Shop"
+                        testMessage = if (isRu) "Подключена демо-база Demo Shop" else "Demo Shop SQLite DB ready"
                     },
                     style = HyperButtonStyle.TONAL,
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    Text("Использовать встроенную Demo Shop БД", fontSize = 12.sp)
+                    Text(if (isRu) "Использовать встроенную Demo Shop БД" else "Use built-in Demo Shop DB", fontSize = 12.sp)
                 }
             } else {
                 Row(
@@ -1149,14 +1250,22 @@ private fun ConnectionEditorDialog(
                     OutlinedTextField(
                         value = host,
                         onValueChange = { host = it },
-                        label = { Text("Хост / IP") },
+                        label = { Text(if (isRu) "Хост / IP" else "Host / IP") },
+                        isError = hostError,
+                        supportingText = if (hostError) {
+                            { Text(if (isRu) "Укажите хост" else "Host required", fontSize = 10.sp) }
+                        } else null,
                         singleLine = true,
                         modifier = Modifier.weight(2f)
                     )
                     OutlinedTextField(
                         value = port,
                         onValueChange = { port = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("Порт") },
+                        label = { Text(if (isRu) "Порт" else "Port") },
+                        isError = portError,
+                        supportingText = if (portError) {
+                            { Text("1–65535", fontSize = 10.sp) }
+                        } else null,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f)
@@ -1166,7 +1275,7 @@ private fun ConnectionEditorDialog(
                 OutlinedTextField(
                     value = database,
                     onValueChange = { database = it },
-                    label = { Text("База данных (необязательно)") },
+                    label = { Text(if (isRu) "База данных (необязательно)" else "Database (optional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1174,23 +1283,27 @@ private fun ConnectionEditorDialog(
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
-                    label = { Text("Пользователь") },
+                    label = { Text(if (isRu) "Пользователь" else "Username") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                var passwordVisible by remember { mutableStateOf(false) }
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text("Пароль (шифруется в Keystore)") },
+                    label = { Text(if (isRu) "Пароль (шифруется в Keystore)" else "Password (Keystore encrypted)") },
                     singleLine = true,
                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        autoCorrectEnabled = false,
+                        imeAction = if (useSsh) ImeAction.Next else ImeAction.Done
+                    ),
                     trailingIcon = {
                         IconButton(onClick = { passwordVisible = !passwordVisible }) {
                             Icon(
                                 imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (passwordVisible) "Скрыть" else "Показать"
+                                contentDescription = if (passwordVisible) (if (isRu) "Скрыть" else "Hide") else (if (isRu) "Показать" else "Show")
                             )
                         }
                     },
@@ -1213,11 +1326,11 @@ private fun ConnectionEditorDialog(
                     Text("SSL / TLS", fontSize = 13.sp, color = IdeColors.OnSurface)
                     Spacer(Modifier.width(12.dp))
                     Checkbox(checked = useSsh, onCheckedChange = { useSsh = it })
-                    Text("SSH-туннель", fontSize = 13.sp, color = IdeColors.OnSurface)
+                    Text(if (isRu) "SSH-туннель" else "SSH Tunnel", fontSize = 13.sp, color = IdeColors.OnSurface)
                 }
 
                 if (useSsl) {
-                    Text("Режим TLS / SSL", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
+                    Text(if (isRu) "Режим TLS / SSL" else "TLS / SSL Mode", fontSize = 11.sp, color = IdeColors.OnSurfaceMuted)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1236,22 +1349,45 @@ private fun ConnectionEditorDialog(
                     }
                     if (sslMode == SslMode.REQUIRE || sslMode == SslMode.PREFER) {
                         Text(
-                            text = "⚠ Режим ${sslMode.pgValue} не проверяет сертификат сервера (риск MitM). Рекомендуется verify-full.",
+                            text = if (isRu) {
+                                "⚠ Режим ${sslMode.pgValue} не проверяет сертификат сервера (риск MitM). Рекомендуется verify-full."
+                            } else {
+                                "⚠ ${sslMode.pgValue} does not verify server certificate (MitM risk). verify-full is recommended."
+                            },
                             color = IdeColors.Warning,
                             fontSize = 11.sp
                         )
                     }
                 } else {
                     Text(
-                        text = "⚠ SSL/TLS отключён: учётные данные и запросы передаются без шифрования (используйте только в локальной сети или через SSH-туннель).",
+                        text = if (isRu) {
+                            "⚠ SSL/TLS отключён: учётные данные и запросы передаются без шифрования (используйте только в локальной сети или через SSH-туннель)."
+                        } else {
+                            "⚠ SSL/TLS disabled: credentials and queries travel unencrypted (use only on trusted LAN or via SSH tunnel)."
+                        },
                         color = IdeColors.Warning,
                         fontSize = 11.sp
                     )
                 }
 
                 if (type == DatabaseType.MSSQL) {
+                    if (useSsl && sslMode == SslMode.VERIFY_FULL) {
+                        Text(
+                            text = if (isRu) {
+                                "ℹ jTDS проверяет цепочку CA через TLS (ssl=authenticate)."
+                            } else {
+                                "ℹ jTDS validates the CA chain over TLS (ssl=authenticate)."
+                            },
+                            color = IdeColors.OnSurfaceMuted,
+                            fontSize = 11.sp
+                        )
+                    }
                     Text(
-                        text = "⚠ Драйвер jTDS (MSSQL) не проверяет имя хоста в TLS-сертификате — для внешних сетей рекомендуется SSH-туннель.",
+                        text = if (isRu) {
+                            "⚠ Драйвер jTDS (MSSQL) не проверяет имя хоста в TLS-сертификате — для внешних сетей рекомендуется SSH-туннель."
+                        } else {
+                            "⚠ jTDS (MSSQL) does not verify the TLS certificate hostname — SSH tunnel is recommended for external networks."
+                        },
                         color = IdeColors.Warning,
                         fontSize = 11.sp
                     )
@@ -1259,7 +1395,12 @@ private fun ConnectionEditorDialog(
 
                 if (useSsh) {
                     HorizontalDivider(color = IdeColors.Border)
-                    Text("Настройки SSH-туннеля", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = IdeColors.Primary)
+                    Text(
+                        if (isRu) "Настройки SSH-туннеля" else "SSH Tunnel Settings",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = IdeColors.Primary
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1267,14 +1408,22 @@ private fun ConnectionEditorDialog(
                         OutlinedTextField(
                             value = sshHost,
                             onValueChange = { sshHost = it },
-                            label = { Text("SSH Хост") },
+                            label = { Text(if (isRu) "SSH Хост" else "SSH Host") },
+                            isError = sshHostError,
+                            supportingText = if (sshHostError) {
+                                { Text(if (isRu) "Укажите SSH хост" else "SSH host required", fontSize = 10.sp) }
+                            } else null,
                             singleLine = true,
                             modifier = Modifier.weight(2f)
                         )
                         OutlinedTextField(
                             value = sshPort,
                             onValueChange = { sshPort = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("Порт") },
+                            label = { Text(if (isRu) "Порт" else "Port") },
+                            isError = sshPortError,
+                            supportingText = if (sshPortError) {
+                                { Text("1–65535", fontSize = 10.sp) }
+                            } else null,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f)
@@ -1283,23 +1432,41 @@ private fun ConnectionEditorDialog(
                     OutlinedTextField(
                         value = sshUsername,
                         onValueChange = { sshUsername = it },
-                        label = { Text("SSH Пользователь") },
+                        label = { Text(if (isRu) "SSH Пользователь" else "SSH User") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = sshPassword,
                         onValueChange = { sshPassword = it },
-                        label = { Text("SSH Пароль / Passphrase") },
+                        label = { Text(if (isRu) "SSH Пароль / Passphrase" else "SSH Password / Passphrase") },
                         singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = if (sshPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false,
+                            imeAction = ImeAction.Next
+                        ),
+                        trailingIcon = {
+                            IconButton(onClick = { sshPasswordVisible = !sshPasswordVisible }) {
+                                Icon(
+                                    imageVector = if (sshPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (sshPasswordVisible) (if (isRu) "Скрыть" else "Hide") else (if (isRu) "Показать" else "Show")
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = sshPrivateKey,
                         onValueChange = { sshPrivateKey = it },
-                        label = { Text("Приватный ключ PEM/OpenSSH (опционально)") },
+                        label = { Text(if (isRu) "Приватный ключ PEM/OpenSSH (опционально)" else "Private key PEM/OpenSSH (optional)") },
                         maxLines = 4,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false,
+                            imeAction = ImeAction.Default
+                        ),
                         textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1326,30 +1493,37 @@ private fun ConnectionEditorDialog(
             }
 
             HyperButton(
-                enabled = !testing,
+                enabled = !testing && isFormValid,
                 style = HyperButtonStyle.OUTLINED,
                 active = testing,
                 onClick = {
-                    if (type != DatabaseType.SQLITE && host.isBlank()) {
+                    if (!isFormValid) {
                         testSuccess = false
-                        testMessage = "Укажите хост / IP сервера"
+                        testMessage = when {
+                            hostError -> if (isRu) "Укажите хост / IP сервера" else "Enter server host / IP"
+                            portError -> if (isRu) "Порт должен быть от 1 до 65535" else "Port must be 1–65535"
+                            sshHostError -> if (isRu) "Укажите SSH хост" else "Enter SSH host"
+                            sshPortError -> if (isRu) "SSH порт должен быть от 1 до 65535" else "SSH port must be 1–65535"
+                            else -> if (isRu) "Проверьте поля подключения" else "Check connection fields"
+                        }
                         return@HyperButton
                     }
                     testing = true
-                    testMessage = "Подключение к ${if (type == DatabaseType.SQLITE) filePath.substringAfterLast('/') else "$host:$port"}..."
+                    val target = if (isSqlite) filePath.substringAfterLast('/') else "$host:$port"
+                    testMessage = if (isRu) "Подключение к $target..." else "Connecting to $target..."
                     testSuccess = true
                     viewModel.testConnection(buildConfig()) { res ->
                         testing = false
                         res.onSuccess { version ->
                             testSuccess = true
-                            testMessage = "✓ Успешно: $version"
+                            testMessage = if (isRu) "✓ Успешно: $version" else "✓ Connected: $version"
                         }.onFailure { err ->
                             testSuccess = false
-                            val isRu = viewModel.uiState.value.settings.language == AppLanguage.RU
-                            val msg = err.localizedMessage ?: if (isRu) "Ошибка подключения" else "Connection error"
+                            val ruNow = viewModel.uiState.value.settings.language == AppLanguage.RU
+                            val msg = err.localizedMessage ?: if (ruNow) "Ошибка подключения" else "Connection error"
                             val cause = err.cause?.localizedMessage
                             val extra = if (!cause.isNullOrBlank() && cause != msg) {
-                                (if (isRu) "\nПричина: " else "\nCause: ") + cause
+                                (if (ruNow) "\nПричина: " else "\nCause: ") + cause
                             } else ""
                             testMessage = "✕ $msg$extra"
                         }
@@ -1383,7 +1557,7 @@ private fun ConnectionEditorDialog(
             }
             HyperButton(
                 onClick = { onSave(buildConfig()) },
-                enabled = (type != DatabaseType.SQLITE || filePath.isNotBlank()),
+                enabled = isFormValid,
                 style = HyperButtonStyle.FILLED
             ) {
                 Text(str.save, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)

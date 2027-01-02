@@ -1,5 +1,6 @@
 package com.droidbeaver.app.engine
 
+import android.annotation.SuppressLint
 import com.droidbeaver.app.data.DataImporter
 import com.droidbeaver.app.model.ColumnInfo
 import com.droidbeaver.app.model.ColumnStats
@@ -15,12 +16,15 @@ import com.droidbeaver.app.model.SslMode
 import com.droidbeaver.app.model.TableInfo
 import com.droidbeaver.app.model.TableSizeInfo
 import com.droidbeaver.app.model.TableType
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import android.annotation.SuppressLint
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -28,8 +32,10 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
@@ -56,6 +62,11 @@ class RedisDatabaseSession(
         override fun toString(): String = "ERROR: $message"
     }
 
+    private data class ActiveOp(
+        val operationId: String?,
+        val socket: Socket?
+    )
+
     private class RedisChannel(initialDb: Int) {
         val lock = Any()
         @Volatile
@@ -71,8 +82,8 @@ class RedisDatabaseSession(
     private val dataChannel = RedisChannel(initialDbIndex)
     private val tunnelLock = Any()
     private val sshTunnel = SshTunnelManager(knownHostStore)
-    @Volatile
-    private var activeOperationId: String? = null
+    private val activeOp = AtomicReference<ActiveOp?>(null)
+    private val cancelScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectTimeoutMs = 10_000
     private var queryTimeoutMs = 45_000
 
@@ -161,7 +172,7 @@ class RedisDatabaseSession(
             return sslSocket
         } catch (e: IOException) {
             runCatching { sslSocket.close() }
-            throw IOException(
+            throw SSLException(
                 "Ошибка TLS-рукопожатия Redis (автоматический откат на открытый TCP запрещён для защиты AUTH): ${e.message}",
                 e
             )
@@ -185,8 +196,9 @@ class RedisDatabaseSession(
         dbIndex: Int,
         tunnel: SshTunnelManager = sshTunnel
     ): Triple<Socket, BufferedInputStream, OutputStream> {
-        val targetHost = config.host.trim()
-        require(DataImporter.isValidHost(targetHost)) { "Некорректный хост Redis: $targetHost" }
+        val rawHost = config.host.trim()
+        require(DataImporter.isValidHost(rawHost)) { "Некорректный хост Redis: $rawHost" }
+        val targetHost = rawHost.removePrefix("[").removeSuffix("]")
         val sslMode = config.effectiveSslMode()
         val sock: Socket = if (config.useSsh) {
             val port = synchronized(tunnelLock) {
@@ -194,8 +206,10 @@ class RedisDatabaseSession(
             }
             try {
                 openTransportSocket("127.0.0.1", port, targetHost, sslMode)
-            } catch (firstErr: IOException) {
-                // Reopen SSH tunnel once in case the forwarded port died while idle
+            } catch (sslErr: SSLException) {
+                // Never close or reopen the shared SSH tunnel on TLS handshake/certificate failure
+                throw sslErr
+            } catch (_: IOException) {
                 val freshPort = synchronized(tunnelLock) {
                     tunnel.openTunnel(config, connectTimeoutMs / 1000)
                 }
@@ -207,7 +221,7 @@ class RedisDatabaseSession(
         try {
             sock.soTimeout = queryTimeoutMs
             val inp = BufferedInputStream(sock.getInputStream())
-            val out = sock.getOutputStream()
+            val out = BufferedOutputStream(sock.getOutputStream())
 
             if (config.password.isNotEmpty()) {
                 if (config.username.isNotBlank()) {
@@ -266,16 +280,14 @@ class RedisDatabaseSession(
         sendCommandOnChannelLocked(dataChannel, args)
 
     private fun sendCommandOn(inp: BufferedInputStream, out: OutputStream, args: List<String>): Any? {
-        val sb = StringBuilder("*").append(args.size).append("\r\n")
+        val crlf = "\r\n".toByteArray(Charsets.US_ASCII)
+        out.write("*${args.size}\r\n".toByteArray(Charsets.US_ASCII))
         args.forEach { arg ->
             val bytes = arg.toByteArray(Charsets.UTF_8)
-            sb.append("$").append(bytes.size).append("\r\n")
-            out.write(sb.toString().toByteArray(Charsets.UTF_8))
-            sb.clear()
+            out.write("$${bytes.size}\r\n".toByteArray(Charsets.US_ASCII))
             out.write(bytes)
-            out.write("\r\n".toByteArray(Charsets.UTF_8))
+            out.write(crlf)
         }
-        if (sb.isNotEmpty()) out.write(sb.toString().toByteArray(Charsets.UTF_8))
         out.flush()
         return readResp(inp, insideArray = false, depth = 0)
     }
@@ -365,7 +377,7 @@ class RedisDatabaseSession(
     }
 
     override suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val tempTunnel = SshTunnelManager(knownHostStore)
             var sock: Socket? = null
             try {
@@ -383,12 +395,11 @@ class RedisDatabaseSession(
     }
 
     override suspend fun connect(): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val targetDb = parseDbIndex(config.database) ?: 0
             synchronized(consoleChannel.lock) {
                 consoleChannel.dbIndex = targetDb
                 ensureConnectedLocked(consoleChannel)
-                sendCommandOnChannelLocked(consoleChannel, listOf("SELECT", targetDb.toString()))
                 sendCommandOnChannelLocked(consoleChannel, listOf("PING"))
             }
             synchronized(dataChannel.lock) {
@@ -399,6 +410,7 @@ class RedisDatabaseSession(
     }
 
     override fun disconnect() {
+        activeOp.set(null)
         runCatching { consoleChannel.socket?.close() }
         runCatching { dataChannel.socket?.close() }
         synchronized(consoleChannel.lock) { closeChannelLocked(consoleChannel) }
@@ -411,7 +423,7 @@ class RedisDatabaseSession(
             (dataChannel.socket != null && dataChannel.socket?.isClosed == false)
 
     override suspend fun getSchemas(): Result<List<String>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val configured = parseDbIndex(config.database) ?: 0
             val base = (0..15).map { "db$it" }
             when {
@@ -423,7 +435,7 @@ class RedisDatabaseSession(
     }
 
     override suspend fun getTables(schema: String?): Result<List<TableInfo>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val ctx = currentCoroutineContext()
             withDataDbLock(schema) { activeDb ->
                 val keys = linkedSetOf<String>()
@@ -449,7 +461,7 @@ class RedisDatabaseSession(
 
     override suspend fun getTableColumns(schema: String?, table: String): Result<List<ColumnInfo>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 withDataDbLock(schema) {
                     val type = sendDataLocked(listOf("TYPE", table))?.toString() ?: "string"
                     when (type.lowercase()) {
@@ -484,7 +496,7 @@ class RedisDatabaseSession(
 
     override suspend fun getTableDdl(schema: String?, table: String): Result<String> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 withDataDbLock(schema) { activeDb ->
                     val type = sendDataLocked(listOf("TYPE", table))?.toString() ?: "unknown"
                     val ttl = sendDataLocked(listOf("TTL", table))?.toString() ?: "-1"
@@ -505,19 +517,25 @@ class RedisDatabaseSession(
         searchColumns: List<String>,
         searchOperator: SearchOperator
     ): Result<QueryResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
+            val safeLimit = limit.coerceAtLeast(1)
+            val safeOffset = offset.coerceAtLeast(0)
             val ctx = currentCoroutineContext()
             withDataDbLock(schema) { activeDb ->
                 val start = System.currentTimeMillis()
                 val type = sendDataLocked(listOf("TYPE", table))?.toString() ?: "none"
+                val lowerType = type.lowercase()
                 val ttl = sendDataLocked(listOf("TTL", table))?.toString() ?: "-1"
                 val q = searchQuery?.trim().orEmpty()
+                val naturalOrder = orderBy.isNullOrBlank() ||
+                    (lowerType == "list" && orderBy.equals("index", ignoreCase = true) && ascending) ||
+                    (lowerType == "zset" && orderBy.equals("score", ignoreCase = true) && ascending)
                 var prePaginated = false
                 var knownTotal: Long? = null
 
-                val (cols, rawRows) = when (type.lowercase()) {
+                val (cols, rawRows) = when (lowerType) {
                     "string" -> {
-                        val v = sendDataLocked(listOf("GET", table))?.toString()
+                        val v = sendDataLocked(listOf("GET", table))?.toString() ?: ""
                         listOf("key", "type", "ttl_sec", "value") to listOf(listOf(table, "string", ttl, v))
                     }
                     "hash" -> {
@@ -540,17 +558,16 @@ class RedisDatabaseSession(
                         listOf("field", "value") to fields.entries.map { listOf(it.key, it.value) }
                     }
                     "list" -> {
-                        if (q.isEmpty()) {
+                        if (q.isEmpty() && naturalOrder) {
                             prePaginated = true
                             knownTotal = (sendDataLocked(listOf("LLEN", table)) as? Number)?.toLong()
                             val arr = sendDataLocked(
-                                listOf("LRANGE", table, offset.toString(), (offset + limit - 1).toString())
+                                listOf("LRANGE", table, safeOffset.toString(), (safeOffset + safeLimit - 1).toString())
                             ) as? List<*> ?: emptyList<Any>()
                             listOf("index", "value") to arr.mapIndexed { idx, v ->
-                                listOf((offset + idx).toString(), v?.toString())
+                                listOf((safeOffset + idx).toString(), v?.toString())
                             }
                         } else {
-                            // Full scan in chunks until end of list (#21), bounded by MAX_SCAN_ELEMENTS
                             val rows = mutableListOf<List<String?>>()
                             var pos = 0L
                             val chunkSize = 1000L
@@ -586,11 +603,11 @@ class RedisDatabaseSession(
                         listOf("member") to members.map { listOf(it) }
                     }
                     "zset" -> {
-                        if (q.isEmpty()) {
+                        if (q.isEmpty() && naturalOrder) {
                             prePaginated = true
                             knownTotal = (sendDataLocked(listOf("ZCARD", table)) as? Number)?.toLong()
                             val arr = sendDataLocked(
-                                listOf("ZRANGE", table, offset.toString(), (offset + limit - 1).toString(), "WITHSCORES")
+                                listOf("ZRANGE", table, safeOffset.toString(), (safeOffset + safeLimit - 1).toString(), "WITHSCORES")
                             ) as? List<*> ?: emptyList<Any>()
                             val rows = mutableListOf<List<String?>>()
                             var i = 0
@@ -600,7 +617,6 @@ class RedisDatabaseSession(
                             }
                             listOf("member", "score") to rows
                         } else {
-                            // Full scan in chunks until end of zset (#21), bounded by MAX_SCAN_ELEMENTS
                             val rows = mutableListOf<List<String?>>()
                             var pos = 0L
                             val chunkSize = 1000L
@@ -643,8 +659,38 @@ class RedisDatabaseSession(
                     }
                 }
 
-                val pageRows = if (prePaginated) filtered else filtered.drop(offset).take(limit)
-                val totalCount = knownTotal ?: filtered.size.toLong()
+                val ordered = if (!prePaginated && !orderBy.isNullOrBlank()) {
+                    val orderIdx = cols.indexOfFirst { it.equals(orderBy, ignoreCase = true) }
+                    if (orderIdx >= 0) {
+                        val isNumericCol = orderBy.equals("index", ignoreCase = true) ||
+                            orderBy.equals("score", ignoreCase = true) ||
+                            orderBy.equals("ttl_sec", ignoreCase = true)
+                        val comparator = Comparator<List<String?>> { a, b ->
+                            val va = a.getOrNull(orderIdx)
+                            val vb = b.getOrNull(orderIdx)
+                            val cmp = when {
+                                va == null && vb == null -> 0
+                                va == null -> -1
+                                vb == null -> 1
+                                isNumericCol -> {
+                                    val da = va.toDoubleOrNull()
+                                    val db = vb.toDoubleOrNull()
+                                    if (da != null && db != null) da.compareTo(db) else va.compareTo(vb, ignoreCase = true)
+                                }
+                                else -> va.compareTo(vb, ignoreCase = true)
+                            }
+                            if (ascending) cmp else -cmp
+                        }
+                        filtered.sortedWith(comparator)
+                    } else {
+                        filtered
+                    }
+                } else {
+                    filtered
+                }
+
+                val pageRows = if (prePaginated) ordered else ordered.drop(safeOffset).take(safeLimit)
+                val totalCount = knownTotal ?: ordered.size.toLong()
 
                 QueryResult(
                     columns = cols,
@@ -664,7 +710,7 @@ class RedisDatabaseSession(
         operationId: String?,
         maxRows: Int
     ): Result<QueryResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val start = System.currentTimeMillis()
             val trimmed = sql.trim()
             if (config.readOnly && DataImporter.isWriteRedisCommand(trimmed)) {
@@ -672,10 +718,12 @@ class RedisDatabaseSession(
             }
             val tokens = tokenizeCommand(trimmed)
             if (tokens.isEmpty()) {
-                return@runCatching QueryResult(emptyList(), emptyList(), emptyList(), isTabular = false, message = "Пустая команда")
+                return@runSuspendCatching QueryResult(emptyList(), emptyList(), emptyList(), isTabular = false, message = "Пустая команда")
             }
             val resp = synchronized(consoleChannel.lock) {
-                activeOperationId = operationId
+                ensureConnectedLocked(consoleChannel)
+                val op = ActiveOp(operationId, consoleChannel.socket)
+                activeOp.set(op)
                 try {
                     val result = sendCommandOnChannelLocked(consoleChannel, tokens)
                     if (tokens.size >= 2 && tokens[0].equals("SELECT", ignoreCase = true)) {
@@ -683,9 +731,7 @@ class RedisDatabaseSession(
                     }
                     result
                 } finally {
-                    if (activeOperationId == operationId) {
-                        activeOperationId = null
-                    }
+                    activeOp.compareAndSet(op, null)
                 }
             }
             val elapsed = System.currentTimeMillis() - start
@@ -716,64 +762,23 @@ class RedisDatabaseSession(
         }
     }
 
-    internal fun tokenizeCommand(cmd: String): List<String> {
-        val out = mutableListOf<String>()
-        val cur = StringBuilder()
-        var inQuote = false
-        var quoteChar = '"'
-        var hasToken = false
-        var i = 0
-        while (i < cmd.length) {
-            val ch = cmd[i]
-            when {
-                inQuote -> {
-                    if (ch == '\\' && i + 1 < cmd.length) {
-                        val next = cmd[++i]
-                        when (next) {
-                            'n' -> cur.append('\n')
-                            'r' -> cur.append('\r')
-                            't' -> cur.append('\t')
-                            else -> cur.append(next)
-                        }
-                    } else if (ch == quoteChar) {
-                        inQuote = false
-                    } else {
-                        cur.append(ch)
-                    }
-                }
-                ch == '\\' && i + 1 < cmd.length -> {
-                    hasToken = true
-                    cur.append(cmd[++i])
-                }
-                ch == '"' || ch == '\'' -> {
-                    inQuote = true
-                    hasToken = true
-                    quoteChar = ch
-                }
-                ch.isWhitespace() -> {
-                    if (hasToken) {
-                        out.add(cur.toString())
-                        cur.clear()
-                        hasToken = false
-                    }
-                }
-                else -> {
-                    hasToken = true
-                    cur.append(ch)
-                }
-            }
-            i++
-        }
-        if (hasToken) out.add(cur.toString())
-        return out
-    }
+    internal fun tokenizeCommand(cmd: String): List<String> = DataImporter.tokenizeRedisCommand(cmd)
 
-    override suspend fun explainQuery(sql: String): Result<QueryResult> =
-        Result.success(QueryResult(listOf("info"), rows = listOf(listOf("Redis не использует SQL EXPLAIN — используйте INFO или MEMORY USAGE <key>")), isTabular = true))
+    override suspend fun explainQuery(sql: String, operationId: String?): Result<QueryResult> =
+        Result.success(
+            QueryResult(
+                listOf("info"),
+                rows = listOf(listOf("Redis не использует SQL EXPLAIN — используйте INFO или MEMORY USAGE <key>")),
+                isTabular = true
+            )
+        )
 
     override fun cancelCurrentQuery(operationId: String?) {
-        if (operationId == null || operationId == activeOperationId) {
-            runCatching { consoleChannel.socket?.close() }
+        val op = activeOp.get() ?: return
+        if (operationId == null || operationId == op.operationId) {
+            cancelScope.launch {
+                runCatching { op.socket?.close() }
+            }
         }
     }
 
@@ -781,7 +786,7 @@ class RedisDatabaseSession(
         Result.success(ColumnStats(column, 1, 1, 0, 1, null, null, null))
 
     override suspend fun getServerMonitorData(): Result<ServerMonitorData> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             synchronized(dataChannel.lock) {
                 val info = sendDataLocked(listOf("INFO"))?.toString().orEmpty()
                 val version = info.lines().firstOrNull { it.startsWith("redis_version:") }?.substringAfter(":") ?: ""
@@ -821,7 +826,7 @@ class RedisDatabaseSession(
     override suspend fun killProcess(processId: String): Result<Unit> {
         if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
         return withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 synchronized(dataChannel.lock) {
                     sendDataLocked(listOf("CLIENT", "KILL", "ID", processId))
                 }
@@ -847,7 +852,7 @@ class RedisDatabaseSession(
         pkValues: Map<String, String?> = emptyMap(),
         fullRow: Map<String, String?> = emptyMap()
     ): RedisKeyMeta? = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             withDataDbLock(schema) { activeDb ->
                 val realType = sendDataLocked(listOf("TYPE", key))?.toString()?.lowercase() ?: "none"
                 if (realType == "none") return@withDataDbLock null
@@ -858,8 +863,8 @@ class RedisDatabaseSession(
                     else -> null
                 }
                 val score = if (realType == "zset") {
-                    (fullRow["score"] ?: fullRow["__redis_score"])?.toDoubleOrNull()
-                        ?: member?.let { (sendDataLocked(listOf("ZSCORE", key, it)) as? String)?.toDoubleOrNull() }
+                    (fullRow["score"] ?: fullRow["__redis_score"])?.toDoubleOrNull()?.takeIf { it.isFinite() }
+                        ?: member?.let { (sendDataLocked(listOf("ZSCORE", key, it)) as? String)?.toDoubleOrNull()?.takeIf { d -> d.isFinite() } }
                 } else {
                     null
                 }
@@ -885,7 +890,7 @@ class RedisDatabaseSession(
         if (currentRaw == null) return false
         val curDouble = currentRaw.trim().toDoubleOrNull()
         val expDouble = expectedRaw?.trim()?.toDoubleOrNull()
-        return if (curDouble != null && expDouble != null) {
+        return if (curDouble != null && expDouble != null && curDouble.isFinite() && expDouble.isFinite()) {
             curDouble == expDouble
         } else {
             currentRaw == expectedRaw
@@ -912,22 +917,32 @@ class RedisDatabaseSession(
     ): Result<Int> {
         if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
         return withContext(Dispatchers.IO) {
-            runCatching {
-                if (updates.isEmpty()) return@runCatching 0
+            runSuspendCatching {
+                if (updates.isEmpty()) return@runSuspendCatching 0
                 withDataDbLock(schema) {
                     val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
                     when (type) {
                         "string" -> {
                             if (expectedValues != null && "value" in expectedValues) {
-                                val currentVal = sendDataLocked(listOf("GET", table))?.toString()
-                                if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                                val currentVal = sendDataLocked(listOf("GET", table))?.toString() ?: ""
+                                val expectedVal = expectedValues["value"] ?: ""
+                                if (currentVal != expectedVal) return@withDataDbLock 0
                             }
                             for ((column, newValue) in updates) {
                                 when (column) {
                                     "ttl_sec" -> {
-                                        val sec = newValue?.toIntOrNull() ?: -1
-                                        if (sec < 0) sendDataLocked(listOf("PERSIST", table))
-                                        else sendDataLocked(listOf("EXPIRE", table, sec.toString()))
+                                        val trimmedTtl = newValue?.trim()
+                                        if (trimmedTtl.isNullOrEmpty()) {
+                                            error("Укажите целое значение ttl_sec (-1 для снятия TTL или ≥ 1 секунд)")
+                                        }
+                                        val sec = trimmedTtl.toLongOrNull()
+                                            ?: error("Некорректное значение ttl_sec: «$trimmedTtl»")
+                                        when {
+                                            sec == -1L -> sendDataLocked(listOf("PERSIST", table))
+                                            sec < -1L -> error("ttl_sec не может быть меньше -1: $sec")
+                                            sec == 0L -> error("ttl_sec = 0 запрещён; используйте -1 для снятия TTL или ≥ 1")
+                                            else -> sendDataLocked(listOf("EXPIRE", table, sec.toString()))
+                                        }
                                     }
                                     "value" -> setStringPreservingTtlLocked(table, newValue ?: "")
                                     else -> error("Для строкового ключа Redis можно редактировать только 'value' или 'ttl_sec'")
@@ -952,7 +967,6 @@ class RedisDatabaseSession(
                                 sendDataLocked(listOf("HGET", table, field))?.toString() ?: ""
                             }
                             if (newField != field) {
-                                // Never overwrite an existing target field during rename (#3)
                                 val inserted = (sendDataLocked(listOf("HSETNX", table, newField, newValue)) as? Number)?.toLong() ?: 0L
                                 if (inserted == 0L) {
                                     error("Поле «$newField» уже существует в hash «$table»")
@@ -988,6 +1002,7 @@ class RedisDatabaseSession(
                             }
                             val scoreStr = updates["score"]?.trim()
                             val score = scoreStr?.toDoubleOrNull()
+                                ?.takeIf { it.isFinite() }
                                 ?: error("Некорректное числовое значение score: $scoreStr")
                             sendDataLocked(listOf("ZADD", table, score.toString(), member))
                             1
@@ -1004,8 +1019,10 @@ class RedisDatabaseSession(
         }
     }
 
-    override suspend fun insertRow(schema: String?, table: String, values: Map<String, String?>): Result<Int> =
-        insertRowReturningKeys(schema, table, values, emptyMap()).map { it.affectedRows }
+    override suspend fun insertRow(schema: String?, table: String, values: Map<String, String?>): Result<Int> {
+        if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
+        return insertRowReturningKeys(schema, table, values, emptyMap()).map { it.affectedRows }
+    }
 
     override suspend fun insertRowReturningKeys(
         schema: String?,
@@ -1024,7 +1041,7 @@ class RedisDatabaseSession(
     ): Result<InsertResult> {
         if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
         return withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 withDataDbLock(schema) { activeDb ->
                     val actualType = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
                     val explicitType = (values["__redis_type"] ?: values["type"])?.trim()?.lowercase()
@@ -1071,6 +1088,7 @@ class RedisDatabaseSession(
                             val m = values["member"] ?: error("Укажите member")
                             val scoreStr = values["score"]?.trim() ?: "0"
                             val score = scoreStr.toDoubleOrNull()
+                                ?.takeIf { it.isFinite() }
                                 ?: error("Некорректное числовое значение score: $scoreStr")
                             val added = (sendDataLocked(listOf("ZADD", targetKey, "NX", score.toString(), m)) as? Number)?.toLong() ?: 0L
                             if (added == 0L) error("Участник «$m» уже существует в zset «$targetKey»")
@@ -1095,7 +1113,8 @@ class RedisDatabaseSession(
                         else -> error("Вставка не поддерживается для Redis типа «$effectiveType»")
                     }
 
-                    if (pttlMs > 0L) {
+                    // Only apply restored TTL when recreating a key that did not exist before
+                    if (actualType == "none" && pttlMs > 0L) {
                         runCatching { sendDataLocked(listOf("PEXPIRE", targetKey, pttlMs.toString())) }
                     }
 
@@ -1118,7 +1137,7 @@ class RedisDatabaseSession(
     ): Result<Int> {
         if (config.readOnly) return Result.failure(SecurityException("Режим «Только чтение»"))
         return withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 withDataDbLock(schema) {
                     val type = sendDataLocked(listOf("TYPE", table))?.toString()?.lowercase() ?: "none"
                     when (type) {
@@ -1179,8 +1198,9 @@ class RedisDatabaseSession(
                         }
                         "string" -> {
                             if (expectedValues != null && "value" in expectedValues) {
-                                val currentVal = sendDataLocked(listOf("GET", table))?.toString()
-                                if (currentVal != expectedValues["value"]) return@withDataDbLock 0
+                                val currentVal = sendDataLocked(listOf("GET", table))?.toString() ?: ""
+                                val expectedVal = expectedValues["value"] ?: ""
+                                if (currentVal != expectedVal) return@withDataDbLock 0
                             }
                             ((sendDataLocked(listOf("DEL", table)) as? Number)?.toInt() ?: 0)
                         }

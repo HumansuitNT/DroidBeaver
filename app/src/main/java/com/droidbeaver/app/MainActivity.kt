@@ -9,6 +9,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -32,7 +34,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.droidbeaver.app.ui.components.LiquidFlowOverlayHost
 import com.droidbeaver.app.ui.components.LocalLiquidFlowController
+import com.droidbeaver.app.ui.components.LocalScreenProtection
 import com.droidbeaver.app.ui.components.hyperPointerTracker
+import com.droidbeaver.app.ui.components.secureDialogProperties
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -40,6 +44,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,6 +62,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.droidbeaver.app.model.ThemeMode
 import com.droidbeaver.app.ui.WorkspaceTab
 import kotlinx.coroutines.CancellationException
@@ -73,8 +81,33 @@ class MainActivity : FragmentActivity() {
 
     private val vm: MainViewModel by viewModels()
 
+    private val processLifecycleObserver = LifecycleEventObserver { _, event ->
+        when (event) {
+            Lifecycle.Event.ON_STOP -> {
+                vm.onAppBackgrounded()
+                if (vm.uiState.value.settings.lockEnabled) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+            Lifecycle.Event.ON_START -> {
+                vm.onAppForegrounded()
+                if (!vm.uiState.value.settings.screenProtection && !vm.uiState.value.isAppLocked) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+            else -> Unit
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val startupPrefs = getSharedPreferences("droidbeaver_prefs", MODE_PRIVATE)
+        val initialSecure = startupPrefs.getBoolean("settings_screen_protection", false) ||
+            startupPrefs.getBoolean("settings_lock_enabled", false)
+        if (initialSecure || vm.uiState.value.settings.screenProtection || vm.uiState.value.isAppLocked) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        ProcessLifecycleOwner.get().lifecycle.addObserver(processLifecycleObserver)
         enableEdgeToEdge()
         setContent {
             val state by vm.uiState.collectAsState()
@@ -110,6 +143,7 @@ class MainActivity : FragmentActivity() {
                 accentPreset = state.settings.accentPreset,
                 language = state.settings.language
             ) {
+                CompositionLocalProvider(LocalScreenProtection provides secureWindow) {
                 val str = L10n
 
                 val screenRoute = when {
@@ -187,7 +221,7 @@ class MainActivity : FragmentActivity() {
                             if (state.showSettingsScreen && state.activeConnection != null) {
                                 WorkspaceScreen(state = state, viewModel = vm)
                             } else {
-                                ConnectionsScreen(state = state, viewModel = vm)
+                                ConnectionsScreen(state = state, viewModel = vm, isPreviewOnly = true)
                             }
                             Box(
                                 modifier = Modifier
@@ -220,35 +254,39 @@ class MainActivity : FragmentActivity() {
                         AnimatedContent(
                             targetState = screenRoute,
                             transitionSpec = {
-                                val isForward = targetState > initialState
-                                if (isForward) {
-                                    (fadeIn(tween(240, easing = emphasizedEasing)) +
-                                        slideInHorizontally(tween(260, easing = emphasizedEasing)) { it / 12 } +
-                                        scaleIn(
-                                            initialScale = 0.96f,
-                                            animationSpec = tween(260, easing = emphasizedEasing)
-                                        ))
-                                        .togetherWith(
-                                            fadeOut(tween(180, easing = emphasizedEasing)) +
-                                                scaleOut(
-                                                    targetScale = 0.96f,
-                                                    animationSpec = tween(220, easing = emphasizedEasing)
-                                                )
-                                        )
+                                if (targetState == 0 || initialState == 0) {
+                                    EnterTransition.None togetherWith ExitTransition.None
                                 } else {
-                                    (fadeIn(tween(220, easing = emphasizedEasing)) +
-                                        scaleIn(
-                                            initialScale = 0.96f,
-                                            animationSpec = tween(240, easing = emphasizedEasing)
-                                        ))
-                                        .togetherWith(
-                                            fadeOut(tween(190, easing = emphasizedEasing)) +
-                                                slideOutHorizontally(tween(230, easing = emphasizedEasing)) { it / 12 } +
-                                                scaleOut(
-                                                    targetScale = 0.95f,
-                                                    animationSpec = tween(230, easing = emphasizedEasing)
-                                                )
-                                        )
+                                    val isForward = targetState > initialState
+                                    if (isForward) {
+                                        (fadeIn(tween(240, easing = emphasizedEasing)) +
+                                            slideInHorizontally(tween(260, easing = emphasizedEasing)) { it / 12 } +
+                                            scaleIn(
+                                                initialScale = 0.96f,
+                                                animationSpec = tween(260, easing = emphasizedEasing)
+                                            ))
+                                            .togetherWith(
+                                                fadeOut(tween(180, easing = emphasizedEasing)) +
+                                                    scaleOut(
+                                                        targetScale = 0.96f,
+                                                        animationSpec = tween(220, easing = emphasizedEasing)
+                                                    )
+                                            )
+                                    } else {
+                                        (fadeIn(tween(220, easing = emphasizedEasing)) +
+                                            scaleIn(
+                                                initialScale = 0.96f,
+                                                animationSpec = tween(240, easing = emphasizedEasing)
+                                            ))
+                                            .togetherWith(
+                                                fadeOut(tween(190, easing = emphasizedEasing)) +
+                                                    slideOutHorizontally(tween(230, easing = emphasizedEasing)) { it / 12 } +
+                                                    scaleOut(
+                                                        targetScale = 0.95f,
+                                                        animationSpec = tween(230, easing = emphasizedEasing)
+                                                    )
+                                            )
+                                    }
                                 }
                             },
                             label = "rootScreenTransition"
@@ -268,17 +306,18 @@ class MainActivity : FragmentActivity() {
                                     onClose = { vm.closeSettings() }
                                 )
                                 1 -> ConnectionsScreen(state = state, viewModel = vm)
-                                    else -> WorkspaceScreen(state = state, viewModel = vm)
-                                }
+                                else -> WorkspaceScreen(state = state, viewModel = vm)
                             }
                         }
                     }
                 }
+                }
 
                 // Android Keystore key reset warning
-                if (state.vaultKeyResetWarning) {
+                if (state.vaultKeyResetWarning && !state.isAppLocked) {
                     AlertDialog(
                         onDismissRequest = { vm.dismissVaultKeyResetWarning() },
+                        properties = secureDialogProperties(),
                         containerColor = IdeColors.Surface,
                         title = {
                             Text(
@@ -304,11 +343,12 @@ class MainActivity : FragmentActivity() {
                 }
 
                 // 1-Tap GitHub Release Auto-Update Dialog (gated by flavor BuildConfig.SELF_UPDATE_ENABLED)
-                if (BuildConfig.SELF_UPDATE_ENABLED) {
+                if (BuildConfig.SELF_UPDATE_ENABLED && !state.isAppLocked) {
                     state.availableUpdate?.let { update ->
                         val progress = state.updateDownloadProgress
                         AlertDialog(
                             onDismissRequest = { if (progress == null) vm.dismissUpdate() },
+                            properties = secureDialogProperties(),
                             containerColor = IdeColors.Surface,
                             title = {
                                 Text(
@@ -335,13 +375,22 @@ class MainActivity : FragmentActivity() {
                                     }
                                     if (progress != null) {
                                         Spacer(Modifier.height(12.dp))
-                                        Text("${str.downloadingApk}: $progress%", color = IdeColors.Success, fontSize = 12.sp)
-                                        Spacer(Modifier.height(4.dp))
-                                        LinearProgressIndicator(
-                                            progress = { progress / 100f },
-                                            modifier = Modifier.fillMaxWidth(),
-                                            color = IdeColors.Primary
-                                        )
+                                        if (progress < 0) {
+                                            Text(str.indeterminateDownloadLabel, color = IdeColors.Success, fontSize = 12.sp)
+                                            Spacer(Modifier.height(4.dp))
+                                            LinearProgressIndicator(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                color = IdeColors.Primary
+                                            )
+                                        } else {
+                                            Text("${str.downloadingApk}: $progress%", color = IdeColors.Success, fontSize = 12.sp)
+                                            Spacer(Modifier.height(4.dp))
+                                            LinearProgressIndicator(
+                                                progress = { progress / 100f },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                color = IdeColors.Primary
+                                            )
+                                        }
                                     }
                                 }
                             },
@@ -361,18 +410,14 @@ class MainActivity : FragmentActivity() {
                         )
                     }
                 }
+                }
             }
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-        vm.onAppBackgrounded()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        vm.onAppForegrounded()
+    override fun onDestroy() {
+        ProcessLifecycleOwner.get().lifecycle.removeObserver(processLifecycleObserver)
+        super.onDestroy()
     }
 
     private fun applyRefreshRateMode(highRefreshRate: Boolean) {
@@ -383,14 +428,21 @@ class MainActivity : FragmentActivity() {
                 @Suppress("DEPRECATION")
                 windowManager.defaultDisplay
             } ?: return
-            val targetMode = if (highRefreshRate) {
-                currentDisplay.supportedModes.maxByOrNull { it.refreshRate }
+            val targetModeId = if (highRefreshRate) {
+                val currentMode = currentDisplay.mode
+                val sameResModes = currentDisplay.supportedModes.filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                (sameResModes.ifEmpty { currentDisplay.supportedModes.toList() })
+                    .maxByOrNull { it.refreshRate }
+                    ?.modeId ?: 0
             } else {
-                currentDisplay.supportedModes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
-            } ?: return
+                0
+            }
             val params = window.attributes
-            if (params.preferredDisplayModeId != targetMode.modeId) {
-                params.preferredDisplayModeId = targetMode.modeId
+            if (params.preferredDisplayModeId != targetModeId) {
+                params.preferredDisplayModeId = targetModeId
                 window.attributes = params
             }
         }

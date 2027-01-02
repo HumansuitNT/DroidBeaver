@@ -9,7 +9,8 @@ import com.droidbeaver.app.model.AppUpdateInfo
 object AppUpdater {
     const val REPO_OWNER = "HumansuitNT"
     const val REPO_NAME = "DroidBeaver"
-    const val CURRENT_VERSION = "6.0.0"
+    val CURRENT_VERSION: String
+        get() = com.droidbeaver.app.BuildConfig.VERSION_NAME
     const val isSelfUpdateSupported = false
 
     fun getInstalledVersionName(context: Context): String {

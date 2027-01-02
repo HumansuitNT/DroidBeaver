@@ -5,6 +5,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import com.droidbeaver.app.model.AppLanguage
 
 data class AppStrings(
+    val isRu: Boolean,
     val appTitle: String,
     val connectionsSubtitle: String,
     val newConnection: String,
@@ -216,10 +217,43 @@ data class AppStrings(
     val copyColNewline: String,
     val copyColComma: String,
     val copyColSqlIn: String,
-    val copyColJson: String
-)
+    val copyColJson: String,
+    val tooLargeForClipboard: String,
+    val schemaDiffTitle: String,
+    val structureLabel: String,
+    val openInSqlLabel: String,
+    val confirmRemoveHostTitle: String,
+    val confirmPasswordLabel: String,
+    val passwordsDoNotMatch: String,
+    val mssqlVerifyFullHint: String,
+    val indeterminateDownloadLabel: String
+) {
+    fun rowsCount(count: Long): String {
+        val abs = kotlin.math.abs(count)
+        return if (isRu) {
+            val mod100 = abs % 100L
+            val mod10 = abs % 10L
+            val word = when {
+                mod100 in 11L..14L -> "строк"
+                mod10 == 1L -> "строка"
+                mod10 in 2L..4L -> "строки"
+                else -> "строк"
+            }
+            "$count $word"
+        } else {
+            if (abs == 1L) "$count row" else "$count rows"
+        }
+    }
+
+    fun moreColumns(count: Int): String =
+        if (isRu) "+$count ещё" else "+$count more"
+
+    fun searchColsPlaceholder(count: Int): String =
+        if (isRu) "Поиск по $count кол...." else "Search $count cols..."
+}
 
 val RuStrings = AppStrings(
+    isRu = true,
     appTitle = "DroidBeaver Pro",
     connectionsSubtitle = "Keystore AES-256 • Подключения",
     newConnection = "Новое подключение",
@@ -414,10 +448,20 @@ val RuStrings = AppStrings(
     copyColNewline = "С новой строки",
     copyColComma = "Через запятую",
     copyColSqlIn = "SQL IN (...)",
-    copyColJson = "JSON-массив"
+    copyColJson = "JSON-массив",
+    tooLargeForClipboard = "Слишком большой объём для буфера обмена — используйте экспорт",
+    schemaDiffTitle = "Сравнение схем (Schema Diff)",
+    structureLabel = "Структура",
+    openInSqlLabel = "Открыть в SQL",
+    confirmRemoveHostTitle = "Удалить доверенный SSH-хост?",
+    confirmPasswordLabel = "Подтвердите пароль",
+    passwordsDoNotMatch = "Пароли не совпадают",
+    mssqlVerifyFullHint = "Для MS SQL проверка сертификата (verify-full) требует trustServerCertificate=false и корректное имя хоста",
+    indeterminateDownloadLabel = "Загрузка APK..."
 )
 
 val EnStrings = AppStrings(
+    isRu = false,
     appTitle = "DroidBeaver Pro",
     connectionsSubtitle = "Keystore AES-256 • Connections",
     newConnection = "New Connection",
@@ -612,7 +656,16 @@ val EnStrings = AppStrings(
     copyColNewline = "One per line",
     copyColComma = "Comma-separated",
     copyColSqlIn = "SQL IN (...)",
-    copyColJson = "JSON array"
+    copyColJson = "JSON array",
+    tooLargeForClipboard = "Too large for clipboard — use Export instead",
+    schemaDiffTitle = "Schema Diff",
+    structureLabel = "Structure",
+    openInSqlLabel = "Open in SQL",
+    confirmRemoveHostTitle = "Remove trusted SSH host?",
+    confirmPasswordLabel = "Confirm password",
+    passwordsDoNotMatch = "Passwords do not match",
+    mssqlVerifyFullHint = "For MS SQL, verify-full requires matching certificate host name (trustServerCertificate=false)",
+    indeterminateDownloadLabel = "Downloading APK..."
 )
 
 val LocalAppStrings = staticCompositionLocalOf { RuStrings }

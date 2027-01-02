@@ -96,7 +96,7 @@ data class ConnectionConfig(
     val password: String = "",
     val filePath: String = "",
     val useSsl: Boolean = false,
-    val sslMode: SslMode = SslMode.DISABLE,
+    val sslMode: SslMode = if (useSsl) SslMode.VERIFY_FULL else SslMode.DISABLE,
     val readOnly: Boolean = false,
     val envTag: EnvironmentTag = EnvironmentTag.NONE,
     val useSsh: Boolean = false,
@@ -107,11 +107,7 @@ data class ConnectionConfig(
     val sshPrivateKey: String = "",
     val createdAt: Long = System.currentTimeMillis()
 ) {
-    fun effectiveSslMode(): SslMode = when {
-        sslMode != SslMode.DISABLE -> sslMode
-        useSsl -> SslMode.VERIFY_FULL
-        else -> SslMode.DISABLE
-    }
+    fun effectiveSslMode(): SslMode = sslMode
 
     fun subtitle(): String = when (type) {
         DatabaseType.SQLITE -> filePath.substringAfterLast('/').ifBlank { "Локальный файл" }
@@ -121,6 +117,17 @@ data class ConnectionConfig(
             val roBadge = if (readOnly) " [RO]" else ""
             "$host:$port$dbPart$sshBadge$roBadge"
         }
+    }
+
+    override fun toString(): String {
+        val redactedPw = if (password.isNotEmpty()) "***" else ""
+        val redactedSshPw = if (sshPassword.isNotEmpty()) "***" else ""
+        val redactedSshKey = if (sshPrivateKey.isNotEmpty()) "***" else ""
+        return "ConnectionConfig(id=$id, name=$name, type=$type, host=$host, port=$port, " +
+            "database=$database, username=$username, password=$redactedPw, filePath=$filePath, " +
+            "useSsl=$useSsl, sslMode=$sslMode, readOnly=$readOnly, envTag=$envTag, " +
+            "useSsh=$useSsh, sshHost=$sshHost, sshPort=$sshPort, sshUsername=$sshUsername, " +
+            "sshPassword=$redactedSshPw, sshPrivateKey=$redactedSshKey, createdAt=$createdAt)"
     }
 }
 
@@ -254,14 +261,24 @@ data class AppSettings(
     val sqlAutocomplete: Boolean = true,
     val historyLimit: Int = 100,
     val lockEnabled: Boolean = false,
-    val pinCode: String = "",
     val autoLockSeconds: Int = 60,
     val autoCheckUpdates: Boolean = true,
     val screenProtection: Boolean = false,
     val hasPin: Boolean = false,
     val liquidGlassStyle: LiquidGlassStyle = LiquidGlassStyle.FROSTED,
     val liquidMotionPreset: LiquidMotionPreset = LiquidMotionPreset.SMOOTH
-)
+) {
+    override fun toString(): String =
+        "AppSettings(themeMode=$themeMode, accentPreset=$accentPreset, language=$language, " +
+            "tableFontSizeSp=$tableFontSizeSp, sqlFontSizeSp=$sqlFontSizeSp, rowDensity=$rowDensity, " +
+            "highRefreshRate=$highRefreshRate, defaultPageSize=$defaultPageSize, " +
+            "nullDisplayText=$nullDisplayText, deleteConfirmMode=$deleteConfirmMode, " +
+            "connectTimeoutSec=$connectTimeoutSec, queryTimeoutSec=$queryTimeoutSec, " +
+            "sqlMaxRows=$sqlMaxRows, sqlAutocomplete=$sqlAutocomplete, historyLimit=$historyLimit, " +
+            "lockEnabled=$lockEnabled, autoLockSeconds=$autoLockSeconds, " +
+            "autoCheckUpdates=$autoCheckUpdates, screenProtection=$screenProtection, " +
+            "hasPin=$hasPin, liquidGlassStyle=$liquidGlassStyle, liquidMotionPreset=$liquidMotionPreset)"
+}
 
 data class KnownHostEntry(
     val host: String,
